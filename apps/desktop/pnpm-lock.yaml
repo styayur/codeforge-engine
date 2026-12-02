@@ -5,6 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  '@tauri-apps/plugin-dialog>@tauri-apps/api': 2.12.4
   monaco-editor>dompurify: 3.4.17
   '@typescript-eslint/typescript-estree>minimatch': 11.0.8
   cross-spawn@>=7.0.0 <7.1.0: 7.1.2
@@ -511,9 +512,6 @@ packages:
 
   '@tauri-apps/api@2.12.4':
     resolution: {integrity: sha512-pVmfis+4zT8H0Qhp3xPZx9Ju7kpzvA6rr/PSJPyuwfvucTQ8sVt61NYU9KMkK703UFlYadFmjKA4HhybOtN0gg==}
-
-  '@tauri-apps/api@2.13.0':
-    resolution: {integrity: sha512-O0uLpOZcFxbHMtkSv8sE6WNTuoUu4pOHtKQn0R6GPAFNJaOgaFa+LrR3emw1jRWA9ebVC8PZUS3Q2p881yFNrA==}
 
   '@tauri-apps/cli-darwin-arm64@2.12.4':
     resolution: {integrity: sha512-OxqKSckIkoJ6vX2AjifIJpTasFC0Hbdoo7gEiCmAjauABO3U8m2MRsLWe+QTiBwDx1mIrvgA+rvI7tvDnbnHVg==}
@@ -1672,8 +1670,6 @@ snapshots:
 
   '@tauri-apps/api@2.12.4': {}
 
-  '@tauri-apps/api@2.13.0': {}
-
   '@tauri-apps/cli-darwin-arm64@2.12.4':
     optional: true
 
@@ -1723,7 +1719,7 @@ snapshots:
 
   '@tauri-apps/plugin-dialog@2.8.4':
     dependencies:
-      '@tauri-apps/api': 2.13.0
+      '@tauri-apps/api': 2.12.4
 
   '@types/estree@1.0.11': {}
 
