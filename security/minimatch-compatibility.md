@@ -1,9 +1,10 @@
 # Development glob dependency remediation
 
-GHSA-g3hv-75wg-m249 affects minimatch >=7 and <11.0.1. Pin the affected
-TypeScript-ESLint/ESLint consumers to 11.0.4, whose Node engine is
-`20 || >=22`; the repository's Node 22/24 runners satisfy it. Existing
-minimatch 3.x CommonJS-function consumers are deliberately unchanged.
+GHSA-g3hv-75wg-m249 affects minimatch >=7 and <11.0.1. GHSA-cf2h-pxjq-68xw
+affects 11.0.0 through 11.0.6, and GHSA-c859-jr93-m5j4 affects 7.4.0 through
+11.0.7. Pin the affected TypeScript-ESLint/ESLint consumers to 11.0.8, whose
+Node engine remains `20 || >=22`; the repository's Node 22/24 runners satisfy
+it. Existing minimatch 3.x CommonJS-function consumers are deliberately unchanged.
 
 These dependencies classify checked-in source/config paths during linting and
 TypeScript project discovery; they are not imported by product runtime source.
@@ -18,4 +19,7 @@ The fixture checks wildcard matching and optimization-level-2 preprocessing.
 Each child process has a strict time limit. Run the fixture from the package
 directory after a frozen-lockfile install; the lockfile pins resolved versions.
 
-Reference: https://github.com/advisories/GHSA-g3hv-75wg-m249
+References:
+- https://github.com/advisories/GHSA-g3hv-75wg-m249
+- https://github.com/advisories/GHSA-cf2h-pxjq-68xw
+- https://github.com/advisories/GHSA-c859-jr93-m5j4
