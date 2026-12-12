@@ -1077,13 +1077,9 @@ mod tests {
 
     #[test]
     fn go_presence_check_rewrites_exact_zero_comparison() {
-        let source = "package p\n\nfunc check(s string) bool {\n\treturn strings.Index(s, \"x\") >= 0\n}\n";
-        let findings = analyze_source(
-            "go-builtin",
-            Language::Go,
-            Path::new("example.go"),
-            source,
-        );
+        let source =
+            "package p\n\nfunc check(s string) bool {\n\treturn strings.Index(s, \"x\") >= 0\n}\n";
+        let findings = analyze_source("go-builtin", Language::Go, Path::new("example.go"), source);
         let findings: Vec<_> = findings
             .iter()
             .filter(|f| f.rule_id == "GO-PERFORMANCE-001")
@@ -1108,12 +1104,8 @@ mod tests {
             "package p\n\nfunc check(s string) int {\n\treturn strings.Index(s, \"x\")\n}\n",
             "package p\n\nfunc check(s string) bool {\n\treturn 0 <= strings.Index(s, \"x\")\n}\n",
         ] {
-            let findings = analyze_source(
-                "go-builtin",
-                Language::Go,
-                Path::new("example.go"),
-                source,
-            );
+            let findings =
+                analyze_source("go-builtin", Language::Go, Path::new("example.go"), source);
             assert!(
                 !findings.iter().any(|f| f.rule_id == "GO-PERFORMANCE-001"),
                 "{source}"

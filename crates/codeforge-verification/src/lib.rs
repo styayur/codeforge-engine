@@ -49,7 +49,7 @@ impl CommandSpec {
             cwd: cwd.into(),
             timeout: Duration::from_secs(300),
             max_output_bytes: 2 * 1024 * 1024,
-            env: BTreeMap::new(),
+            env: inherited_environment_allowlist(),
         }
     }
 
@@ -185,6 +185,7 @@ impl VerificationPipeline {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
+        command.env_clear();
         for (key, value) in &spec.env {
             command.env(key, value);
         }
@@ -292,6 +293,41 @@ fn kill_tree(pid: u32) -> std::io::Result<()> {
     }
 }
 
+fn inherited_environment_allowlist() -> BTreeMap<String, String> {
+    let keys: &[&str] = if cfg!(windows) {
+        &[
+            "PATH",
+            "SystemRoot",
+            "SystemDrive",
+            "windir",
+            "USERPROFILE",
+            "TEMP",
+            "TMP",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+            "CARGO_HOME",
+        ]
+    } else {
+        &[
+            "PATH",
+            "HOME",
+            "USER",
+            "LANG",
+            "TMPDIR",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+            "CARGO_HOME",
+        ]
+    };
+    keys.iter()
+        .filter_map(|key| {
+            std::env::var_os(key)
+                .and_then(|value| value.into_string().ok())
+                .map(|value| ((*key).to_owned(), value))
+        })
+        .collect()
+}
+
 fn summarize_process(result: &ProcessResult) -> String {
     let mut summary = if result.timed_out {
         "timed out".to_owned()
@@ -372,6 +408,51 @@ mod tests {
         let result = VerificationPipeline.run_command(spec).await.expect("run");
         assert!(result.success());
         assert!(result.stdout.contains("rustc"));
+    }
+
+    #[test]
+    #[ignore = "environment fixture"]
+    fn environment_fixture() {
+        if let Ok(path) = std::env::var("CODEFORGE_ENV_OUTPUT") {
+            let mut vars = std::env::vars()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>();
+            vars.sort();
+            std::fs::write(path, vars.join("\n")).expect("write env dump");
+        }
+    }
+
+    #[tokio::test]
+    async fn child_environment_is_limited_to_allowlist_and_explicit_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = temp.path().join("env.txt");
+        let output_value = output.to_string_lossy().into_owned();
+        let mut expected = inherited_environment_allowlist()
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>();
+        expected.push(format!("CODEFORGE_ENV_OUTPUT={output_value}"));
+        expected.sort();
+
+        let spec = CommandSpec::new(
+            std::env::current_exe().expect("test exe"),
+            [
+                "--exact",
+                "tests::environment_fixture",
+                "--ignored",
+                "--nocapture",
+            ],
+            std::env::current_dir().expect("cwd"),
+        )
+        .env("CODEFORGE_ENV_OUTPUT", output_value)
+        .timeout(Duration::from_secs(10));
+        let result = VerificationPipeline.run_command(spec).await.expect("run");
+        assert!(result.success(), "{}", result.stderr);
+
+        let raw = std::fs::read_to_string(&output).expect("env dump");
+        let mut actual = raw.lines().map(str::to_owned).collect::<Vec<_>>();
+        actual.sort();
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]

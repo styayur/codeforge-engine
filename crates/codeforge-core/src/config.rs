@@ -41,15 +41,24 @@ impl CodeForgeConfig {
     }
 
     pub fn command(&self, root: &Path, id: &str) -> Option<CommandSpec> {
-        self.commands.get(id).map(|command| {
-            let cwd = if command.cwd.is_absolute() {
-                command.cwd.clone()
-            } else {
-                root.join(&command.cwd)
-            };
-            CommandSpec::new(&command.program, command.args.iter().cloned(), cwd)
-                .label(id)
-                .timeout(Duration::from_secs(command.timeout_secs.max(1)))
+        self.commands.get(id).and_then(|command| {
+            // `.codeforge.toml` ships with the repository being analyzed and is
+            // untrusted: an absolute or parent-relative cwd could direct a run
+            // outside the workspace, so such entries are ignored.
+            if command.cwd.is_absolute()
+                || command
+                    .cwd
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return None;
+            }
+            let cwd = root.join(&command.cwd);
+            Some(
+                CommandSpec::new(&command.program, command.args.iter().cloned(), cwd)
+                    .label(id)
+                    .timeout(Duration::from_secs(command.timeout_secs.max(1))),
+            )
         })
     }
 }
@@ -76,5 +85,37 @@ impl From<std::io::Error> for ConfigError {
             path: PathBuf::from(".codeforge.toml"),
             source,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(cwd: &str) -> CommandConfig {
+        CommandConfig {
+            program: "example".to_owned(),
+            args: Vec::new(),
+            cwd: PathBuf::from(cwd),
+            timeout_secs: 10,
+        }
+    }
+
+    #[test]
+    fn ignores_absolute_and_parent_relative_cwd() {
+        let absolute = if cfg!(windows) { "C:\\tmp" } else { "/tmp" };
+        let config = CodeForgeConfig {
+            commands: BTreeMap::from([
+                ("absolute".to_owned(), entry(absolute)),
+                ("parent".to_owned(), entry("../..")),
+                ("inside".to_owned(), entry("src")),
+            ]),
+        };
+        let root = Path::new("/workspace");
+        assert!(config.command(root, "absolute").is_none());
+        assert!(config.command(root, "parent").is_none());
+
+        let spec = config.command(root, "inside").expect("inside cwd");
+        assert_eq!(spec.cwd, root.join("src"));
     }
 }

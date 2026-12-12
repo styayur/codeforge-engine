@@ -337,48 +337,24 @@ impl DiscoveredTool {
     }
 }
 
-pub fn discover_tools(workspace_root: &Path) -> Vec<DiscoveredTool> {
+pub fn discover_tools(_workspace_root: &Path) -> Vec<DiscoveredTool> {
     tool_definitions()
         .iter()
         .cloned()
         .map(|definition| {
+            // Executables are resolved from the system PATH only. Discoverable
+            // binaries inside the workspace (node_modules/.bin, venv, tools) are
+            // untrusted and must not be executed, so they are never searched.
             let executable = definition
                 .executables
                 .iter()
-                .find_map(|name| find_executable_in_workspace(workspace_root, name))
-                .or_else(|| {
-                    definition
-                        .executables
-                        .iter()
-                        .find_map(|name| find_executable(name))
-                });
+                .find_map(|name| find_executable(name));
             DiscoveredTool {
                 definition,
                 executable,
             }
         })
         .collect()
-}
-
-pub fn find_executable_in_workspace(workspace_root: &Path, name: &str) -> Option<PathBuf> {
-    let extensions = executable_extensions();
-    let directories = [
-        workspace_root.join("node_modules").join(".bin"),
-        workspace_root.join("venv").join("Scripts"),
-        workspace_root.join(".venv").join("Scripts"),
-        workspace_root.join("venv").join("bin"),
-        workspace_root.join(".venv").join("bin"),
-        workspace_root.join("tools"),
-    ];
-    for directory in directories {
-        for extension in &extensions {
-            let candidate = directory.join(format!("{name}{extension}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
 
 pub fn find_executable(name: &str) -> Option<PathBuf> {

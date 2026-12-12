@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use codeforge_engines::{find_executable, find_executable_in_workspace};
+use codeforge_engines::find_executable;
 use codeforge_protocol::{
     Diagnostic, DiagnosticCategory, Language, Severity, SourceContext, SourceRange,
     ToolAdapterDescriptor, ToolCapability,
@@ -90,9 +90,8 @@ pub struct ToolAdapter {
 }
 
 impl ToolAdapter {
-    fn discover(root: &Path, spec: &'static ToolSpec) -> Self {
-        let executable = find_executable_in_workspace(root, spec.executable)
-            .or_else(|| find_executable(spec.executable));
+    fn discover(_root: &Path, spec: &'static ToolSpec) -> Self {
+        let executable = find_executable(spec.executable);
         Self { spec, executable }
     }
 
