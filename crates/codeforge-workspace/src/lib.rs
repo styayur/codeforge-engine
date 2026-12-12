@@ -38,6 +38,8 @@ pub enum WorkspaceError {
     Io(#[from] std::io::Error),
     #[error("workspace file exceeds configured limit of {limit} bytes: {path}")]
     FileTooLarge { path: PathBuf, limit: u64 },
+    #[error("path escapes the workspace: {0}")]
+    OutsideWorkspace(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +162,7 @@ impl WorkspaceManager {
                 continue;
             }
             let path = entry.path();
-            let relative_path = path.strip_prefix(&self.root).unwrap_or(path).to_path_buf();
+            let relative_path = self.relative(path);
             let language = path
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -188,16 +190,8 @@ impl WorkspaceManager {
     }
 
     pub fn refresh_file(&self, path: impl AsRef<Path>) -> Result<FileRecord, WorkspaceError> {
-        let path = path.as_ref();
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
-        };
-        let relative = absolute
-            .strip_prefix(&self.root)
-            .unwrap_or(&absolute)
-            .to_path_buf();
+        let absolute = self.resolve_checked(path)?;
+        let relative = self.relative(&absolute);
         let language = absolute
             .extension()
             .and_then(|ext| ext.to_str())
@@ -210,7 +204,7 @@ impl WorkspaceManager {
     }
 
     pub fn read_text(&self, path: impl AsRef<Path>) -> std::result::Result<String, WorkspaceError> {
-        let path = self.resolve(path);
+        let path = self.resolve_checked(path)?;
         let metadata = fs::metadata(&path)?;
         if metadata.len() > self.max_file_bytes {
             return Err(WorkspaceError::FileTooLarge {
@@ -221,18 +215,28 @@ impl WorkspaceManager {
         Ok(fs::read_to_string(path)?)
     }
 
-    pub fn resolve(&self, path: impl AsRef<Path>) -> PathBuf {
+    pub fn resolve_checked(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> std::result::Result<PathBuf, WorkspaceError> {
         let path = path.as_ref();
-        if path.is_absolute() {
+        let candidate = if path.is_absolute() {
             path.to_path_buf()
         } else {
             self.root.join(path)
+        };
+        let canonical = candidate
+            .canonicalize()
+            .map_err(|_| WorkspaceError::OutsideWorkspace(candidate.clone()))?;
+        if strip_prefix_components(&self.root, &canonical).is_none() {
+            return Err(WorkspaceError::OutsideWorkspace(candidate));
         }
+        Ok(canonical)
     }
 
     pub fn relative(&self, path: impl AsRef<Path>) -> PathBuf {
         let path = path.as_ref();
-        path.strip_prefix(&self.root).unwrap_or(path).to_path_buf()
+        strip_prefix_components(&self.root, path).unwrap_or_else(|| path.to_path_buf())
     }
 
     pub fn set_max_file_bytes(&mut self, limit: u64) {
@@ -271,6 +275,31 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
 
 pub fn hash_file(path: impl AsRef<Path>) -> std::io::Result<String> {
     Ok(hash_bytes(&fs::read(path)?))
+}
+
+fn component_eq(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+/// Strips `root` from `path` component-wise. On Windows the comparison is
+/// case-insensitive so that a case-only mismatch cannot bypass the boundary.
+fn strip_prefix_components(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut path_components = path.components();
+    for root_comp in root.components() {
+        let path_comp = path_components.next()?;
+        if !component_eq(root_comp.as_os_str(), path_comp.as_os_str()) {
+            return None;
+        }
+    }
+    Some(path_components.as_path().to_path_buf())
 }
 
 pub fn detect_languages(root: impl AsRef<Path>) -> std::io::Result<Vec<Language>> {
@@ -333,6 +362,7 @@ fn is_known_project_marker(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn indexes_supported_source_files_and_detects_project() {
@@ -357,5 +387,70 @@ mod tests {
         );
         assert_eq!(hash_bytes(b"forge"), hash_bytes(b"forge"));
         assert_ne!(hash_bytes(b"forge"), hash_bytes(b"forge2"));
+    }
+
+    #[test]
+    fn rejects_escape_through_parent_dirs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).expect("root");
+        fs::write(root.join("inside.txt"), "inside").expect("write");
+        fs::write(temp.path().join("outside.txt"), "outside").expect("write");
+        let manager = WorkspaceManager::open(&root).expect("workspace");
+        let error = manager
+            .resolve_checked(Path::new("../outside.txt"))
+            .expect_err("parent-dir escape must be rejected");
+        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+    }
+
+    #[test]
+    fn rejects_absolute_path_outside_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).expect("root");
+        fs::write(temp.path().join("outside.txt"), "outside").expect("write");
+        let manager = WorkspaceManager::open(&root).expect("workspace");
+        let error = manager
+            .resolve_checked(temp.path().join("outside.txt"))
+            .expect_err("absolute path outside the workspace must be rejected");
+        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+    }
+
+    #[test]
+    fn resolves_plain_relative_path_inside_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("inside.txt"), "inside").expect("write");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let resolved = manager
+            .resolve_checked(Path::new("inside.txt"))
+            .expect("resolve");
+        assert_eq!(resolved, temp.path().canonicalize().expect("canon").join("inside.txt"));
+        assert_eq!(manager.read_text("inside.txt").expect("read"), "inside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_escape_from_workspace() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).expect("root");
+        fs::write(temp.path().join("secret.txt"), "secret").expect("secret");
+        symlink(temp.path().join("secret.txt"), root.join("link.txt")).expect("symlink");
+        let manager = WorkspaceManager::open(&root).expect("workspace");
+        let error = manager
+            .resolve_checked(Path::new("link.txt"))
+            .expect_err("final-component symlink escape must be rejected");
+        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_is_case_insensitive_on_windows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("A.TXT"), "x").expect("write");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let lower = PathBuf::from(manager.root().to_string_lossy().to_lowercase()).join("a.txt");
+        assert_eq!(manager.relative(lower), PathBuf::from("a.txt"));
     }
 }
