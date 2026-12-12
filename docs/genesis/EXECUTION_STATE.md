@@ -6,9 +6,9 @@
 
 ## 1. 当前状态
 
-- 阶段：G1（§10 施工序步骤 1–3 已完成；步骤 4「12 工具 + 语言矩阵」进行中）。
-- 工作树：干净（截至 2026-12-13 提交 `a3485b5`）。
-- 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` 全绿（`codeforge-mcp` 15 passed）；clippy `-D warnings` 通过（仅遗留 manifest 级 unused-dependency 警告，属步骤 7 清理项）；`codeforge-mcp.exe` 端到端 stdio smoke（initialize / tools/list / tools/call / 策略拒绝 / 未知工具）通过。
+- 阶段：G1（§10 施工序步骤 1–3 已完成；步骤 4「12 工具 + 语言矩阵」、步骤 6 部分证据修复进行中）。
+- 工作树：干净（截至 2026-12-13 提交 `8804a45`）。
+- 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` 全绿（`codeforge-mcp` 15、`codeforge-fleet` 13）；clippy `-D warnings` 通过（仅遗留 manifest 级 unused-dependency 警告，属步骤 7 清理项）；`codeforge-mcp.exe` 端到端 stdio smoke 通过。
 
 ## 2. 已落地提交
 
@@ -20,6 +20,8 @@
 | `ecf227f` | GO-PERFORMANCE-001 仅精确 `>= 0` 才重写 + 反例回归 | R-08 |
 | `d6d0db1` | 子进程环境允许列表（默认清空继承）、禁用工作区内可执行发现、拒绝越界 cwd | R-03 |
 | `a3485b5` | `codeforge-mcp` crate：stdio JSON-RPC 传输、统一信封、策略闸门、12 工具 schema 与业务实现、`build_verification_plan` 公开方法 | §6 十二工具 |
+| `c7a4770` | fleet 证据修复：删除被丢弃的 `_after`、`latest()` 改为按修改时间而非 UUID 字典序 | §7 证据 |
+| `8804a45` | MCP `verification_run` 绑定 `plan_hash`（防计划调包）+ 回归测试 | §7 验证 |
 
 ## 3. §5 修复清单状态
 
@@ -30,6 +32,7 @@
 | 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；MCP 政策层已落地（`.codeforge/policy.toml` + 环境变量覆盖 + 程序允许列表）；**未做**：`codeql --program` 收紧、CE-08 发布分离 → 步骤 5/7 |
 | 进程生命周期 | ✅ 部分 | 进程树终止已做；取消令牌贯穿（CN-01…04）未做 → 步骤 6 |
 | 验证判定与误改写 | ✅ 完成 | `accepted()`、Go/C 槽位、format/lint 冒充、GO-PERFORMANCE-001 反例 |
+| 证据（§7） | ✅ 部分 | 丢弃的 `_after`、UUID 字典序 `latest()`、`verification_run` 绑定 `plan_hash` 已修；**未做**：证据未绑定到执行（结构化退出码）、取消/失败/跳过理由入证据 |
 
 ## 4. 关键决策（D-01…D-15 已由施工接管）
 

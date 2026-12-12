@@ -33,6 +33,10 @@
 | VG/VR 验证判定与槽位 | done | `accepted_requires_positive_evidence_for_required_slots`、`format_and_lint_config_do_not_impersonate_other_slots`、Go/C 槽位修正 |
 | R-08 误改写反例 | done | `go_presence_check_does_not_rewrite_index_threshold`（含 `>= 0x10`） |
 | CM-01…CM-05 并发修改 | pending | 步骤 6 |
+| EV-01 证据写出丢弃 `_after` | done | `write_evidence` 单一 `after` 参数；fleet 测试全绿 |
+| EV-02 最新证据按修改时间而非字典序 | done | `evidence::tests::latest_uses_modification_time_not_lexical_order` |
+| EV-03 证据绑定执行（结构化退出码/取消理由） | pending | 步骤 6 |
+| VH-01 验证计划防调包（plan_hash） | done | `tools::tests::verification_run_rejects_mismatched_plan_hash` |
 
 ## 2. 12 工具能力矩阵（§6）
 
