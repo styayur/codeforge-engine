@@ -554,6 +554,16 @@ impl CodeForgeEngine {
         Ok(result)
     }
 
+    pub fn build_verification_plan(&self, full: bool) -> VerificationPlan {
+        let languages = self
+            .workspace
+            .language_stats()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        self.verification_plan(&self.root, &languages, full)
+    }
+
     fn partition_cached_files(
         &self,
         files: &[PathBuf],

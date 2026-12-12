@@ -672,6 +672,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeforge-mcp"
+version = "1.1.1"
+dependencies = [
+ "codeforge-core",
+ "codeforge-engines",
+ "codeforge-git",
+ "codeforge-protocol",
+ "codeforge-transform",
+ "codeforge-verification",
+ "codeforge-workspace",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.1.6+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
 name = "codeforge-plugin"
 version = "1.1.1"
 dependencies = [

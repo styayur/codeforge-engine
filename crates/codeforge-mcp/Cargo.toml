@@ -1,0 +1,25 @@
+[package]
+name = "codeforge-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP stdio server exposing the CodeForge tool surface"
+repository.workspace = true
+
+[dependencies]
+codeforge-core.workspace = true
+codeforge-engines.workspace = true
+codeforge-git.workspace = true
+codeforge-protocol.workspace = true
+codeforge-transform.workspace = true
+codeforge-verification.workspace = true
+codeforge-workspace.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+toml.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

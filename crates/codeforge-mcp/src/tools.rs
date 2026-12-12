@@ -1,0 +1,1289 @@
+//! Tool dispatch and business implementations for the MCP surface.
+//!
+//! Read-only tools return real data with honest capability limits. Write and
+//! execute tools are gated by the policy engine before any side effect.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use codeforge_core::context::SourceGraph;
+use codeforge_core::{CodeForgeEngine, ReviewOptions};
+use codeforge_engines::find_executable;
+use codeforge_git::GitRepository;
+use codeforge_protocol::{
+    Diagnostic, FileEdit, Language, SourceRange, TextEdit, Transformation, VerificationResult,
+    VerificationStatus, diagnostics_to_sarif,
+};
+use codeforge_transform::{PreparedChange, TransactionManager};
+use codeforge_verification::VerificationPlan;
+use codeforge_workspace::{WorkspaceManager, hash_bytes};
+
+use crate::envelope::{Capability, ErrorKind, EvidenceItem, ToolError, Warning};
+use crate::policy::{PermissionLevel, PolicyEngine};
+
+const MAX_PREVIEWS: usize = 64;
+const PREVIEW_TTL: Duration = Duration::from_secs(300);
+
+struct StoredPreview {
+    root: PathBuf,
+    preview: PreparedChange,
+    created: Instant,
+}
+
+pub struct McpServer {
+    policy: PolicyEngine,
+    previews: RwLock<HashMap<String, StoredPreview>>,
+}
+
+impl Default for McpServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpServer {
+    pub fn new() -> Self {
+        Self {
+            policy: PolicyEngine,
+            previews: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn policy(&self) -> &PolicyEngine {
+        &self.policy
+    }
+
+    pub async fn handle_tool(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        match name {
+            "project_inspect" => self.project_inspect(arguments).await,
+            "project_map" => self.project_map(arguments).await,
+            "code_search" => self.code_search(arguments).await,
+            "symbol_lookup" => self.symbol_lookup(arguments).await,
+            "dependency_trace" => Err(ToolError::unavailable(
+                "CF_ANALYSIS_UNAVAILABLE",
+                "compiler-level import resolution is not implemented; no dependency edges are reported",
+            )),
+            "impact_analyze" => self.impact_analyze(arguments).await,
+            "diagnostics_run" => self.diagnostics_run(arguments).await,
+            "change_preview" => self.change_preview(arguments).await,
+            "change_apply" => self.change_apply(arguments).await,
+            "verification_plan" => self.verification_plan(arguments).await,
+            "verification_run" => self.verification_run(arguments).await,
+            "evidence_export" => self.evidence_export(arguments).await,
+            _ => Err(ToolError::invalid_input(
+                "CF_INVALID_TOOL",
+                format!("unknown tool {name}"),
+            )),
+        }
+    }
+
+    async fn project_inspect(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        self.policy
+            .require(&root_arg(arguments)?, PermissionLevel::Read, None)?;
+        let root = root_arg(arguments)?;
+        let workspace = WorkspaceManager::open(&root).map_err(workspace_error)?;
+        let include = string_list(arguments, "include");
+        let section = |name: &str| include.is_empty() || include.iter().any(|i| i == name);
+
+        let mut data =
+            json!({ "root_canonical": root, "snapshot_id": uuid::Uuid::new_v4().to_string() });
+
+        let languages = workspace
+            .language_stats()
+            .into_iter()
+            .map(|(language, stats)| {
+                json!({ "language": language.as_str(), "files": stats.files, "bytes": stats.bytes })
+            })
+            .collect::<Vec<_>>();
+        if section("languages") {
+            data["languages"] = json!(languages);
+        }
+
+        if section("config") {
+            data["config_files"] = json!(workspace.summary().project_markers);
+        }
+        if section("build") {
+            data["build_systems"] =
+                json!(detect_build_systems(&root).into_iter().collect::<Vec<_>>());
+        }
+        if section("entrypoints") {
+            data["entrypoints"] = json!(detect_entrypoints(&root).into_iter().collect::<Vec<_>>());
+        }
+        if section("tests") {
+            let test_dirs = ["tests", "test", "__tests__", "spec"]
+                .into_iter()
+                .filter(|dir| root.join(dir).is_dir())
+                .collect::<Vec<_>>();
+            data["test_layout"] = json!({ "directories": test_dirs });
+        }
+        if section("vcs")
+            && let Ok(repository) = GitRepository::discover(&root)
+        {
+            let dirty = !repository.is_clean().await.unwrap_or(true);
+            data["vcs"] = json!({
+                "branch": repository.branch().await.unwrap_or_default(),
+                "head": repository.head_commit().await.unwrap_or_default(),
+                "dirty": dirty,
+                "changed_files": repository.changed_files().await.map(|f| f.len()).unwrap_or(0),
+            });
+        }
+        if section("toolchain") {
+            let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+            data["toolchain"] = json!(
+                engine
+                    .engine_statuses()
+                    .into_iter()
+                    .map(|status| {
+                        json!({
+                            "name": status.metadata.name,
+                            "available": status.available,
+                            "reason": status.reason,
+                            "executable": status.metadata.executable,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let manifest = workspace
+            .records()
+            .iter()
+            .map(|r| format!("{}:{}", r.relative_path.display(), r.hash))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let evidence = vec![EvidenceItem::hashed(
+            "enumeration",
+            hash_bytes(manifest.as_bytes()),
+        )];
+        let capability = Capability::new(
+            "heuristic",
+            [
+                "工具链可用性仅来自本地探测，不执行项目命令",
+                "语言识别基于扩展名与内容启发式",
+            ],
+        );
+        Ok((data, capability, Vec::new(), false, evidence))
+    }
+
+    async fn project_map(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        self.policy
+            .require(&root_arg(arguments)?, PermissionLevel::Read, None)?;
+        let root = root_arg(arguments)?;
+        let workspace = WorkspaceManager::open(&root).map_err(workspace_error)?;
+        let max_nodes = usize_arg(arguments, "max_nodes")
+            .unwrap_or(500)
+            .clamp(1, 10_000);
+
+        let mut modules: BTreeMap<String, (PathBuf, usize)> = BTreeMap::new();
+        for record in workspace.records() {
+            let group = record
+                .relative_path
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .filter(|c| !c.is_empty())
+                .unwrap_or(".");
+            let entry = modules.entry(group.to_owned()).or_insert_with(|| {
+                (
+                    if group == "." {
+                        root.clone()
+                    } else {
+                        root.join(group)
+                    },
+                    0,
+                )
+            });
+            entry.1 += 1;
+        }
+        let truncated = modules.len() > max_nodes;
+        let module_list = modules
+            .into_iter()
+            .take(max_nodes)
+            .map(|(id, (path, files))| {
+                json!({ "id": id, "path": path, "kind": "directory", "files": files, "provenance": "heuristic" })
+            })
+            .collect::<Vec<_>>();
+        let warnings = vec![Warning {
+            code: "CF_NO_IMPORT_RESOLUTION".to_owned(),
+            message: "module edges are not emitted because import resolution is not implemented"
+                .to_owned(),
+        }];
+        let data = json!({
+            "modules": module_list,
+            "edges": [],
+            "unresolved": [],
+            "truncated": truncated,
+        });
+        let capability = Capability::new(
+            "heuristic",
+            ["模块边界来自目录启发式", "跨模块边不做编译器级解析"],
+        );
+        Ok((
+            data,
+            capability,
+            warnings,
+            truncated,
+            vec![EvidenceItem::new("enumeration")],
+        ))
+    }
+
+    async fn code_search(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        self.policy
+            .require(&root_arg(arguments)?, PermissionLevel::Read, None)?;
+        let root = root_arg(arguments)?;
+        let query = string_arg(arguments, "query")?;
+        if query.is_empty() {
+            return Err(ToolError::invalid_input(
+                "CF_ANALYSIS_INVALID_QUERY",
+                "query must not be empty",
+            ));
+        }
+        let mode = string_arg(arguments, "mode").unwrap_or_else(|_| "literal".to_owned());
+        let regex = match mode.as_str() {
+            "literal" => None,
+            "regex" => Some(regex::Regex::new(&query).map_err(|e| {
+                ToolError::invalid_input("CF_ANALYSIS_INVALID_QUERY", e.to_string())
+            })?),
+            other => {
+                return Err(ToolError::invalid_input(
+                    "CF_ANALYSIS_INVALID_QUERY",
+                    format!("unknown search mode {other}"),
+                ));
+            }
+        };
+        let languages = languages_arg(arguments)?;
+        let include = string_list(arguments, "include_paths");
+        let exclude = string_list(arguments, "exclude_paths");
+        let context = usize_arg(arguments, "context_lines").unwrap_or(0).min(20);
+        let max_results = usize_arg(arguments, "max_results")
+            .unwrap_or(200)
+            .clamp(1, 2000);
+
+        let mut matches = Vec::new();
+        for record in WorkspaceManager::open(&root)
+            .map_err(workspace_error)?
+            .records()
+        {
+            if !languages.is_empty()
+                && !record
+                    .language
+                    .is_some_and(|language| languages.contains(&language))
+            {
+                continue;
+            }
+            let rel = record.relative_path.to_string_lossy().replace('\\', "/");
+            if !include.is_empty() && !include.iter().any(|p| rel.starts_with(p.as_str())) {
+                continue;
+            }
+            if exclude.iter().any(|p| rel.starts_with(p.as_str())) {
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(&record.path) else {
+                continue;
+            };
+            let lines: Vec<&str> = source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                let hit = match &regex {
+                    Some(regex) => regex.find(line).map(|m| (m.start(), m.end())),
+                    None => line.find(&query).map(|s| (s, s + query.len())),
+                };
+                let Some((start, _end)) = hit else { continue };
+                if matches.len() >= max_results {
+                    break;
+                }
+                let start_line = index.saturating_sub(context);
+                let end_line = (index + context + 1).min(lines.len());
+                matches.push(json!({
+                    "path": rel,
+                    "line": index + 1,
+                    "column": line[..start].chars().count() + 1,
+                    "snippet": lines[start_line..end_line].join("\n"),
+                }));
+            }
+        }
+        let truncated = matches.len() >= max_results;
+        let data = json!({ "matches": matches, "truncated": truncated });
+        Ok((
+            data,
+            Capability::new("text", ["仅文本层面；不解析语法、不做跨语言等价"]),
+            Vec::new(),
+            truncated,
+            vec![EvidenceItem::new("search")],
+        ))
+    }
+
+    async fn symbol_lookup(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        self.policy
+            .require(&root_arg(arguments)?, PermissionLevel::Read, None)?;
+        let root = root_arg(arguments)?;
+        let name = string_arg(arguments, "name")?;
+        let exact = bool_arg(arguments, "exact").unwrap_or(false);
+        let max_results = usize_arg(arguments, "max_results")
+            .unwrap_or(100)
+            .clamp(1, 100);
+        let graph = SourceGraph::build(&root, 8192).map_err(core_error)?;
+        let mut symbols = Vec::new();
+        let mut files = std::collections::HashSet::new();
+        for symbol in graph.symbols.iter().filter(|s| {
+            if exact {
+                s.name == name
+            } else {
+                s.name.contains(&name)
+            }
+        }) {
+            if symbols.len() >= max_results {
+                break;
+            }
+            files.insert(symbol.file.clone());
+            symbols.push(json!({
+                "name": symbol.name,
+                "kind": "definition",
+                "path": symbol.file,
+                "range": symbol.range,
+                "provenance": "heuristic",
+                "test_hint": symbol.test_hint,
+            }));
+        }
+        let ambiguous = files.len() > 1;
+        let truncated = symbols.len() >= max_results;
+        let mut warnings = Vec::new();
+        if ambiguous {
+            warnings.push(Warning {
+                code: "CF_ANALYSIS_AMBIGUOUS".to_owned(),
+                message: format!(
+                    "name {:?} matches definitions in {} files",
+                    name,
+                    files.len()
+                ),
+            });
+        }
+        let data = json!({ "symbols": symbols, "truncated": truncated });
+        Ok((
+            data,
+            Capability::new(
+                "heuristic",
+                [
+                    "覆盖有限语法节点",
+                    "查找为字面子串匹配",
+                    "空结果不证明符号不存在",
+                ],
+            ),
+            warnings,
+            truncated,
+            vec![EvidenceItem::hashed(
+                "symbol_index",
+                hash_bytes(graph.symbols.len().to_string().as_bytes()),
+            )],
+        ))
+    }
+
+    async fn impact_analyze(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        self.policy
+            .require(&root_arg(arguments)?, PermissionLevel::Analyze, None)?;
+        let root = root_arg(arguments)?;
+        let depth = usize_arg(arguments, "depth").unwrap_or(4).min(32);
+        let include_tests = bool_arg(arguments, "include_tests").unwrap_or(true);
+        let targets = arguments
+            .get("targets")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ToolError::invalid_input("CF_INVALID_INPUT", "targets is required"))?;
+        let mut changed = Vec::new();
+        for target in targets {
+            let Some(path) = target.get("path").and_then(Value::as_str) else {
+                return Err(ToolError::invalid_input(
+                    "CF_INVALID_INPUT",
+                    "targets must carry repository-relative paths",
+                ));
+            };
+            changed.push(PathBuf::from(path.replace('\\', "/")));
+        }
+        let graph = SourceGraph::build(&root, 8192).map_err(core_error)?;
+        let report = graph.impact(changed, depth);
+        let impacted = report
+            .impacted_symbols
+            .into_iter()
+            .map(|symbol| {
+                json!({
+                    "id": symbol.id,
+                    "path": symbol.file,
+                    "signature": symbol.name,
+                    "range": symbol.range,
+                    "provenance": "heuristic",
+                    "confidence": if symbol.test_hint { "test" } else { "symbol" },
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut related_tests = Vec::new();
+        if include_tests {
+            related_tests = report
+                .related_tests
+                .into_iter()
+                .map(|symbol| json!({ "path": symbol.file, "signature": symbol.name, "range": symbol.range }))
+                .collect();
+        }
+        let data = json!({ "impacted": impacted, "related_tests": related_tests, "partial": report.partial, "truncated": report.partial });
+        Ok((
+            data,
+            Capability::new(
+                "heuristic",
+                [
+                    "按符号名精确字符串建边",
+                    "import/动态派发/宏/删除符号未解析",
+                    "不得作为语义影响证据",
+                ],
+            ),
+            Vec::new(),
+            report.partial,
+            vec![EvidenceItem::new("graph_build")],
+        ))
+    }
+
+    async fn diagnostics_run(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        let root = root_arg(arguments)?;
+        let include_external = bool_arg(arguments, "include_external").unwrap_or(false);
+        if include_external {
+            self.policy.require(&root, PermissionLevel::Execute, None)?;
+        } else {
+            self.policy.require(&root, PermissionLevel::Analyze, None)?;
+        }
+        let languages = languages_arg(arguments)?;
+        let engines = string_list(arguments, "engines");
+        let paths = string_list(arguments, "paths");
+        let max_findings = usize_arg(arguments, "max_findings")
+            .unwrap_or(1000)
+            .clamp(1, 10_000);
+
+        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let report = engine
+            .review(ReviewOptions {
+                languages,
+                changed_only: false,
+                include_external,
+            })
+            .await
+            .map_err(core_error)?;
+        let mut diagnostics = report.diagnostics;
+        if !engines.is_empty() {
+            diagnostics.retain(|diagnostic| {
+                engines.iter().any(|engine| {
+                    engine == "builtin"
+                        && (diagnostic.engine.contains("builtin") || diagnostic.producer.is_none())
+                        || diagnostic.engine.contains(engine.as_str())
+                })
+            });
+        }
+        if !paths.is_empty() {
+            diagnostics.retain(|diagnostic| {
+                let file = diagnostic.file.to_string_lossy().replace('\\', "/");
+                paths.iter().any(|path| file.starts_with(path.as_str()))
+            });
+        }
+        let truncated = diagnostics.len() > max_findings;
+        diagnostics.truncate(max_findings);
+        let findings = diagnostics
+            .into_iter()
+            .map(|diagnostic| finding_json(&diagnostic))
+            .collect::<Vec<_>>();
+        let evidence_hash = hash_bytes(
+            serde_json::to_string(&findings)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let data = json!({
+            "findings": findings,
+            "truncated": truncated,
+            "engines_used": report.engines_used,
+        });
+        Ok((
+            data,
+            Capability::new(
+                "heuristic",
+                [
+                    "内置规则为启发式",
+                    "外部引擎失败按 unavailable 报告，不静默吞掉",
+                ],
+            ),
+            Vec::new(),
+            truncated,
+            vec![EvidenceItem::hashed("diagnostics", evidence_hash)],
+        ))
+    }
+
+    async fn change_preview(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        self.policy
+            .require(&root_arg(arguments)?, PermissionLevel::Prepare, None)?;
+        let root = root_arg(arguments)?;
+        let source = arguments
+            .get("source")
+            .ok_or_else(|| ToolError::invalid_input("CF_INVALID_INPUT", "source is required"))?;
+        let kind = source.get("kind").and_then(Value::as_str).ok_or_else(|| {
+            ToolError::invalid_input("CF_INVALID_INPUT", "source.kind is required")
+        })?;
+        let preview = match kind {
+            "rule_fix" => self.preview_rule_fix(&root, source).await?,
+            "edits" => preview_edits(&root, source)?,
+            other => {
+                return Err(ToolError::invalid_input(
+                    "CF_INVALID_INPUT",
+                    format!("unknown preview source kind {other}"),
+                ));
+            }
+        };
+        let preview_id = uuid::Uuid::new_v4().to_string();
+        self.store_preview(preview_id.clone(), root, preview.clone());
+        let files = preview
+            .files
+            .iter()
+            .map(|file| {
+                json!({
+                    "path": file.relative_path,
+                    "before_hash": file.before_hash,
+                    "after_hash": file.after_hash,
+                    "bytes": file.after.len(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let patch_text = preview
+            .patch
+            .files
+            .iter()
+            .map(|file| file.unified_diff.clone())
+            .collect::<Vec<_>>()
+            .join("");
+        let data = json!({
+            "preview_id": preview_id,
+            "patch": patch_text,
+            "files": files,
+            "risk": "review_required",
+            "requires_approval": true,
+            "reasons": ["preview does not guarantee semantic correctness", "risk does not constitute a safety guarantee"],
+        });
+        Ok((
+            data,
+            Capability::new(
+                "preview",
+                ["预览不保证语义正确", "preview_id 有 TTL 且不可跨进程引用"],
+            ),
+            Vec::new(),
+            false,
+            vec![EvidenceItem::hashed(
+                "preview",
+                hash_bytes(patch_text.as_bytes()),
+            )],
+        ))
+    }
+
+    async fn preview_rule_fix(
+        &self,
+        root: &Path,
+        source: &Value,
+    ) -> Result<PreparedChange, ToolError> {
+        let rule_id = source
+            .get("rule_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ToolError::invalid_input("CF_INVALID_INPUT", "source.rule_id is required")
+            })?;
+        let path = source.get("path").and_then(Value::as_str).ok_or_else(|| {
+            ToolError::invalid_input("CF_INVALID_INPUT", "source.path is required")
+        })?;
+        let fix_index = source.get("fix_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let engine = CodeForgeEngine::open(root).map_err(core_error)?;
+        let language = Language::from_extension(
+            Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or(""),
+        );
+        let report = engine
+            .review(ReviewOptions {
+                languages: language.into_iter().collect(),
+                changed_only: false,
+                include_external: false,
+            })
+            .await
+            .map_err(core_error)?;
+        let diagnostic = report
+            .diagnostics
+            .into_iter()
+            .find(|diagnostic| {
+                diagnostic.rule_id == rule_id
+                    && diagnostic
+                        .file
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .ends_with(&path.replace('\\', "/"))
+            })
+            .ok_or_else(|| {
+                ToolError::invalid_input(
+                    "CF_CHANGE_NOT_APPLICABLE",
+                    "no diagnostic matches the selector",
+                )
+            })?;
+        let index = fix_index.min(diagnostic.fixes.len().saturating_sub(1));
+        let preview = engine
+            .preview_fix(&diagnostic.id, index)
+            .map_err(core_error)?
+            .preview;
+        Ok(preview)
+    }
+
+    async fn change_apply(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        let root = root_arg(arguments)?;
+        self.policy.require(&root, PermissionLevel::Write, None)?;
+        let require_verification = string_list(arguments, "require_verification");
+        if require_verification.iter().any(|slot| slot != "syntax") {
+            return Err(ToolError::unavailable(
+                "CF_VERIFY_UNAVAILABLE",
+                "only syntax verification is available for apply in this build",
+            ));
+        }
+        let preview_id = string_arg(arguments, "preview_id")?;
+        let stored = self
+            .previews
+            .read()
+            .map(|map| {
+                map.get(&preview_id)
+                    .map(|s| (s.preview.clone(), s.root.clone()))
+            })
+            .ok()
+            .flatten()
+            .filter(|(_, stored_root)| stored_root == &root)
+            .map(|(preview, _)| preview)
+            .ok_or_else(|| {
+                ToolError::invalid_input(
+                    "CF_CHANGE_STALE_PREVIEW",
+                    "preview_id is unknown or expired",
+                )
+            })?;
+
+        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let record = engine
+            .apply_preview(&stored, "MCP change_apply", false)
+            .map_err(core_error)?;
+        let applied = record
+            .files
+            .iter()
+            .map(|file| json!({ "path": file.path, "before_hash": file.before_hash, "after_hash": file.after_hash }))
+            .collect::<Vec<_>>();
+        let data = json!({ "transaction_id": record.id, "applied": applied });
+        Ok((
+            data,
+            Capability::new(
+                "transaction",
+                ["写入经事务与语法验证", "回滚与历史经统一事务接口提供"],
+            ),
+            Vec::new(),
+            false,
+            vec![EvidenceItem::new("transaction")],
+        ))
+    }
+
+    async fn verification_plan(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        self.policy
+            .require(&root_arg(arguments)?, PermissionLevel::Read, None)?;
+        let root = root_arg(arguments)?;
+        let full = bool_arg(arguments, "full").unwrap_or(true);
+        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let plan = engine.build_verification_plan(full);
+        let checks = plan_checks(&plan);
+        let plan_id = uuid::Uuid::new_v4().to_string();
+        let hash = hash_bytes(
+            serde_json::to_string(&checks)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let data = json!({ "plan_id": plan_id, "plan_hash": hash, "checks": checks });
+        Ok((
+            data,
+            Capability::new(
+                "plan",
+                [
+                    "计划来自 .codeforge.toml 与语言启发式",
+                    "不声称编译器/测试存在，除非探测成功",
+                ],
+            ),
+            Vec::new(),
+            false,
+            vec![EvidenceItem::hashed("plan", hash)],
+        ))
+    }
+
+    async fn verification_run(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        let root = root_arg(arguments)?;
+        self.policy.require(&root, PermissionLevel::Execute, None)?;
+        let full = bool_arg(arguments, "full").unwrap_or(true);
+        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let result = engine.verify(full).await.map_err(core_error)?;
+        let (results, summary) = verification_results(&result);
+        let data = json!({ "results": results, "summary": summary });
+        Ok((
+            data,
+            Capability::new(
+                "execute",
+                [
+                    "隔离级别为 process_group",
+                    "skipped/unavailable 不计为通过",
+                    "结构化退出码输出哈希待完善",
+                ],
+            ),
+            Vec::new(),
+            false,
+            vec![EvidenceItem::hashed(
+                "verification",
+                hash_bytes(
+                    serde_json::to_string(&result)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                ),
+            )],
+        ))
+    }
+
+    async fn evidence_export(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        let root = root_arg(arguments)?;
+        let destination = arguments
+            .get("destination")
+            .cloned()
+            .unwrap_or(json!({ "kind": "inline" }));
+        let kind = destination
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("inline");
+        if kind == "path" {
+            self.policy.require(&root, PermissionLevel::Write, None)?;
+        } else {
+            self.policy.require(&root, PermissionLevel::Read, None)?;
+        }
+        let format = string_arg(arguments, "format").unwrap_or_else(|_| "json".to_owned());
+        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let report = engine
+            .review(ReviewOptions {
+                languages: Vec::new(),
+                changed_only: false,
+                include_external: false,
+            })
+            .await
+            .map_err(core_error)?;
+        let diagnostics = report.diagnostics;
+        let artifacts = render_artifacts(&format, &root, &diagnostics).ok_or_else(|| {
+            ToolError::invalid_input("CF_EVIDENCE_FORMAT", "unknown export format")
+        })?;
+        let mut hashes = Vec::new();
+        for (name, content) in &artifacts {
+            hashes.push(json!({ "artifact": name, "sha256": hash_bytes(content.as_bytes()) }));
+        }
+        let warnings = vec![Warning {
+            code: "CF_EVIDENCE_UNVERIFIED".to_owned(),
+            message: "hashes are fingerprints, not signatures; bundle integrity is unverified"
+                .to_owned(),
+        }];
+        if kind == "path" {
+            let dir = root.join(".codeforge").join("evidence");
+            std::fs::create_dir_all(&dir).map_err(|e| ToolError::internal(e.to_string()))?;
+            let mut written = Vec::new();
+            for (name, content) in &artifacts {
+                let path = dir.join(name);
+                std::fs::write(&path, content).map_err(|e| ToolError::internal(e.to_string()))?;
+                written.push(path);
+            }
+            return Ok((
+                json!({ "path": written, "hashes": hashes, "integrity": "unverified", "redaction": { "applied": false, "rules": [] } }),
+                Capability::new("evidence", ["完整性为 unverified"]),
+                warnings,
+                false,
+                vec![EvidenceItem::new("evidence_export")],
+            ));
+        }
+        let inline = artifacts.into_iter().collect::<Vec<_>>();
+        Ok((
+            json!({ "bundle": json!({
+                "schema_version": 1,
+                "generated_at": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0),
+                "repository": root,
+                "diagnostics_count": diagnostics.len(),
+            }), "artifacts": inline.into_iter().map(|(name, content)| json!({ "kind": name, "content": content })).collect::<Vec<_>>(), "hashes": hashes, "integrity": "unverified", "redaction": { "applied": false, "rules": [] } }),
+            Capability::new("evidence", ["完整性为 unverified"]),
+            warnings,
+            false,
+            vec![EvidenceItem::new("evidence_export")],
+        ))
+    }
+
+    fn store_preview(&self, id: String, root: PathBuf, preview: PreparedChange) {
+        if let Ok(mut map) = self.previews.write() {
+            map.retain(|_, stored| stored.created.elapsed() < PREVIEW_TTL);
+            while map.len() >= MAX_PREVIEWS {
+                let oldest = map
+                    .iter()
+                    .min_by_key(|(_, stored)| stored.created)
+                    .map(|(id, _)| id.clone());
+                if let Some(oldest) = oldest {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            map.insert(
+                id,
+                StoredPreview {
+                    root,
+                    preview,
+                    created: Instant::now(),
+                },
+            );
+        }
+    }
+}
+
+fn plan_checks(plan: &VerificationPlan) -> Vec<Value> {
+    let slots = [
+        ("syntax", plan.syntax.as_ref(), true),
+        ("typecheck", plan.typecheck.as_ref(), true),
+        ("build", plan.build.as_ref(), true),
+        ("tests", plan.tests.as_ref(), true),
+        ("fuzz", plan.fuzz.as_ref(), false),
+        ("differential", plan.differential.as_ref(), false),
+        ("equivalence", plan.equivalence.as_ref(), false),
+        ("benchmark", plan.benchmark.as_ref(), false),
+    ];
+    slots
+        .into_iter()
+        .filter_map(|(id, spec, required)| {
+            spec.map(|spec| {
+                json!({
+                    "id": id,
+                    "kind": id,
+                    "command": { "program": spec.program, "args": spec.args, "cwd": spec.cwd },
+                    "required": required,
+                    "available": find_executable(&spec.program).is_some(),
+                })
+            })
+        })
+        .collect()
+}
+
+fn verification_results(result: &VerificationResult) -> (Vec<Value>, Value) {
+    let checks = [
+        ("syntax", &result.syntax),
+        ("typecheck", &result.typecheck),
+        ("build", &result.build),
+        ("tests", &result.tests),
+        ("fuzz", &result.fuzz),
+        ("differential", &result.differential),
+        ("equivalence", &result.equivalence),
+        ("benchmark", &result.benchmark),
+    ];
+    let mut summary =
+        json!({ "passed": 0, "failed": 0, "unavailable": 0, "skipped": 0, "not_run": 0 });
+    let items = checks
+        .into_iter()
+        .map(|(id, check)| {
+            let key = match check.status {
+                VerificationStatus::Passed => "passed",
+                VerificationStatus::Failed => "failed",
+                VerificationStatus::Unavailable => "unavailable",
+                VerificationStatus::Skipped => "skipped",
+                VerificationStatus::NotRun => "not_run",
+            };
+            summary[key] = json!(summary[key].as_i64().unwrap_or(0) + 1);
+            json!({
+                "id": id,
+                "kind": id,
+                "status": check.status,
+                "duration_ms": check.duration_ms,
+                "message": check.message,
+                "command": check.command,
+            })
+        })
+        .collect::<Vec<_>>();
+    (items, summary)
+}
+
+fn finding_json(diagnostic: &Diagnostic) -> Value {
+    json!({
+        "rule_id": diagnostic.rule_id,
+        "severity": diagnostic.severity,
+        "confidence": diagnostic.confidence,
+        "category": diagnostic.category,
+        "path": diagnostic.file,
+        "range": diagnostic.range,
+        "message": diagnostic.message,
+        "explanation": diagnostic.explanation,
+        "engine": diagnostic.engine,
+        "producer": diagnostic.producer,
+        "fix": diagnostic.fixes.first().map(|fix| json!({
+            "available": true,
+            "safe": fix.safe,
+            "requires_approval": !fix.safe,
+        })),
+    })
+}
+
+fn preview_edits(root: &Path, source: &Value) -> Result<PreparedChange, ToolError> {
+    let edits = source
+        .get("edits")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::invalid_input("CF_INVALID_INPUT", "source.edits is required"))?;
+    let workspace = WorkspaceManager::open(root).map_err(workspace_error)?;
+    let mut file_edits: BTreeMap<PathBuf, Vec<TextEdit>> = BTreeMap::new();
+    for edit in edits {
+        let path = edit
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::invalid_input("CF_INVALID_INPUT", "edit.path is required"))?;
+        let replacement = edit
+            .get("replacement")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ToolError::invalid_input("CF_INVALID_INPUT", "edit.replacement is required")
+            })?
+            .to_owned();
+        let content = workspace.read_text(path).map_err(workspace_error)?;
+        let (start_byte, end_byte) = match (edit.get("start_byte"), edit.get("end_byte")) {
+            (Some(start), Some(end)) => (
+                start
+                    .as_u64()
+                    .ok_or_else(|| ToolError::invalid_input("CF_INVALID_INPUT", "start_byte"))?
+                    as usize,
+                end.as_u64()
+                    .ok_or_else(|| ToolError::invalid_input("CF_INVALID_INPUT", "end_byte"))?
+                    as usize,
+            ),
+            _ => (0, content.len()),
+        };
+        let range = SourceRange::from_offsets(&content, start_byte, end_byte)
+            .map_err(|e| ToolError::invalid_input("CF_CHANGE_NOT_APPLICABLE", e.to_string()))?;
+        file_edits
+            .entry(PathBuf::from(path))
+            .or_default()
+            .push(TextEdit {
+                range,
+                replacement,
+                description: None,
+            });
+    }
+    let language = file_edits
+        .keys()
+        .find_map(|path| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .and_then(Language::from_extension)
+        })
+        .unwrap_or(Language::Rust);
+    let edits: Vec<FileEdit> = file_edits
+        .into_iter()
+        .map(|(file, edits)| FileEdit { file, edits })
+        .collect();
+    let transformation = Transformation::new(
+        "mcp",
+        language,
+        "MCP edits",
+        "edits requested through the MCP change_preview tool",
+        edits,
+    );
+    TransactionManager::new(root)
+        .map_err(|error| ToolError::internal(error.to_string()))?
+        .preview(&[transformation])
+        .map_err(|error| ToolError::internal(error.to_string()))
+}
+
+fn render_artifacts(
+    format: &str,
+    root: &Path,
+    diagnostics: &[Diagnostic],
+) -> Option<Vec<(String, String)>> {
+    match format {
+        "json" => Some(vec![(
+            "evidence.json".to_owned(),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "repository": root,
+                "diagnostics": diagnostics,
+            }))
+            .ok()?,
+        )]),
+        "sarif" => Some(vec![(
+            "diagnostics.sarif".to_owned(),
+            serde_json::to_string_pretty(&diagnostics_to_sarif(diagnostics)).ok()?,
+        )]),
+        "markdown" => Some(vec![(
+            "report.md".to_owned(),
+            render_markdown(root, diagnostics),
+        )]),
+        _ => None,
+    }
+}
+
+fn render_markdown(root: &Path, diagnostics: &[Diagnostic]) -> String {
+    let mut output = format!(
+        "# CodeForge Evidence Report\n\nRepository: `{}`\n\n{} diagnostics\n\n",
+        root.display(),
+        diagnostics.len()
+    );
+    for diagnostic in diagnostics.iter().take(1000) {
+        output.push_str(&format!(
+            "- {} ({:?}) in `{}`\n",
+            diagnostic.rule_id,
+            diagnostic.severity,
+            diagnostic.file.display()
+        ));
+    }
+    output
+}
+
+fn detect_build_systems(root: &Path) -> Vec<Value> {
+    [
+        ("cargo", "Cargo.toml"),
+        ("npm", "package.json"),
+        ("python", "pyproject.toml"),
+        ("python", "setup.py"),
+        ("go", "go.mod"),
+        ("maven", "pom.xml"),
+        ("gradle", "build.gradle"),
+        ("gradle", "build.gradle.kts"),
+        ("cmake", "CMakeLists.txt"),
+        ("make", "Makefile"),
+    ]
+    .into_iter()
+    .filter(|(_, file)| root.join(file).is_file())
+    .map(|(kind, file)| json!({ "kind": kind, "path": file, "provenance": "marker" }))
+    .collect()
+}
+
+fn detect_entrypoints(root: &Path) -> Vec<Value> {
+    [
+        ("rust", "src/main.rs", "main.rs"),
+        ("python", "src/main.py", "main.py"),
+        ("javascript", "src/index.ts", "index.ts"),
+        ("javascript", "src/index.js", "index.js"),
+        ("go", "main.go", "main.go"),
+        ("c", "src/main.c", "main.c"),
+    ]
+    .into_iter()
+    .filter(|(_, path, _)| root.join(path).is_file())
+    .map(|(kind, path, name)| json!({ "language": kind, "path": path, "entrypoint": name }))
+    .collect()
+}
+
+fn root_arg(arguments: &Value) -> Result<PathBuf, ToolError> {
+    let raw = arguments
+        .get("root")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::invalid_input("CF_WORKSPACE_NOT_FOUND", "root is required"))?;
+    let root = PathBuf::from(raw).canonicalize().map_err(|_| {
+        ToolError::invalid_input(
+            "CF_WORKSPACE_NOT_FOUND",
+            format!("root does not exist: {raw}"),
+        )
+    })?;
+    if !root.is_dir() {
+        return Err(ToolError::invalid_input(
+            "CF_WORKSPACE_NOT_FOUND",
+            format!("root is not a directory: {}", root.display()),
+        ));
+    }
+    Ok(root)
+}
+
+fn string_arg(arguments: &Value, name: &str) -> Result<String, ToolError> {
+    arguments
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| ToolError::invalid_input("CF_INVALID_INPUT", format!("{name} is required")))
+}
+
+fn string_list(arguments: &Value, name: &str) -> Vec<String> {
+    arguments
+        .get(name)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn bool_arg(arguments: &Value, name: &str) -> Option<bool> {
+    arguments.get(name).and_then(Value::as_bool)
+}
+
+fn usize_arg(arguments: &Value, name: &str) -> Option<usize> {
+    arguments
+        .get(name)
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+}
+
+fn languages_arg(arguments: &Value) -> Result<Vec<Language>, ToolError> {
+    string_list(arguments, "languages")
+        .into_iter()
+        .map(|name| {
+            Language::from_name(&name).map_err(|_| {
+                ToolError::invalid_input("CF_INVALID_INPUT", format!("unknown language {name}"))
+            })
+        })
+        .collect()
+}
+
+fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
+    match error {
+        codeforge_workspace::WorkspaceError::OutsideWorkspace(path) => ToolError {
+            code: "CF_PATH_ESCAPE".to_owned(),
+            kind: ErrorKind::Denied,
+            message: format!("path escapes the workspace: {}", path.display()),
+            retryable: false,
+            details: None,
+        },
+        other => ToolError::internal(other.to_string()),
+    }
+}
+
+fn core_error(error: codeforge_core::CoreError) -> ToolError {
+    let message = error.to_string();
+    if message.contains("outside the workspace") || message.contains("escapes") {
+        return ToolError {
+            code: "CF_PATH_ESCAPE".to_owned(),
+            kind: ErrorKind::Denied,
+            message,
+            retryable: false,
+            details: None,
+        };
+    }
+    if message.contains("verification failed") {
+        return ToolError {
+            code: "CF_VERIFY_REJECTED".to_owned(),
+            kind: ErrorKind::Conflict,
+            message,
+            retryable: false,
+            details: None,
+        };
+    }
+    ToolError::internal(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn code_search_finds_literal_match() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("main.rs"),
+            "fn main() {\n    let hello = 1;\n}\n",
+        )
+        .expect("write");
+        let server = McpServer::new();
+        let arguments = json!({ "root": dir.path().to_str().unwrap(), "query": "hello" });
+        let (data, _, _, _, _) = server
+            .handle_tool("code_search", &arguments)
+            .await
+            .expect("search");
+        let matches = data["matches"].as_array().expect("matches");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["path"], "main.rs");
+    }
+
+    #[tokio::test]
+    async fn project_inspect_reports_languages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.py"), "print('hi')\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({ "root": dir.path().to_str().unwrap(), "include": ["languages"] });
+        let (data, _, _, _, _) = server
+            .handle_tool("project_inspect", &arguments)
+            .await
+            .expect("inspect");
+        let languages = data["languages"].as_array().expect("languages");
+        assert!(languages.iter().any(|entry| entry["language"] == "python"));
+    }
+
+    #[tokio::test]
+    async fn change_apply_is_denied_by_default_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = McpServer::new();
+        let arguments = json!({ "root": dir.path().to_str().unwrap(), "preview_id": "missing" });
+        let error = server
+            .handle_tool("change_apply", &arguments)
+            .await
+            .expect_err("denied");
+        assert_eq!(error.code, "CF_POLICY_DENIED");
+        assert_eq!(error.kind, ErrorKind::Denied);
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_reports_invalid_input() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = McpServer::new();
+        let arguments = json!({ "root": dir.path().to_str().unwrap() });
+        let error = server
+            .handle_tool("does_not_exist", &arguments)
+            .await
+            .expect_err("unknown");
+        assert_eq!(error.code, "CF_INVALID_TOOL");
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn dependency_trace_reports_unavailable_honestly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = McpServer::new();
+        let arguments =
+            json!({ "root": dir.path().to_str().unwrap(), "from": { "path": "src/main.rs" } });
+        let error = server
+            .handle_tool("dependency_trace", &arguments)
+            .await
+            .expect_err("unavailable");
+        assert_eq!(error.code, "CF_ANALYSIS_UNAVAILABLE");
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+    }
+}
