@@ -338,6 +338,7 @@ impl McpServer {
         let root = root_arg(arguments)?;
         let name = string_arg(arguments, "name")?;
         let exact = bool_arg(arguments, "exact").unwrap_or(false);
+        let languages = languages_arg(arguments)?;
         let max_results = usize_arg(arguments, "max_results")
             .unwrap_or(100)
             .clamp(1, 100);
@@ -345,6 +346,16 @@ impl McpServer {
         let mut symbols = Vec::new();
         let mut files = std::collections::HashSet::new();
         for symbol in graph.symbols.iter().filter(|s| {
+            if !languages.is_empty()
+                && !s
+                    .file
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .and_then(Language::from_extension)
+                    .is_some_and(|language| languages.contains(&language))
+            {
+                return false;
+            }
             if exact {
                 s.name == name
             } else {
@@ -1247,6 +1258,50 @@ mod tests {
         let matches = data["matches"].as_array().expect("matches");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0]["path"], "main.rs");
+    }
+
+    #[tokio::test]
+    async fn code_search_honors_language_filter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() { let needle = 1; }").expect("rs");
+        std::fs::write(dir.path().join("main.py"), "needle = 1\n").expect("py");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "query": "needle",
+            "languages": ["python"],
+        });
+        let (data, _, _, _, _) = server
+            .handle_tool("code_search", &arguments)
+            .await
+            .expect("search");
+        let matches = data["matches"].as_array().expect("matches");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["path"], "main.py");
+    }
+
+    #[tokio::test]
+    async fn symbol_lookup_honors_language_filter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn needle() {}\n").expect("rs");
+        std::fs::write(dir.path().join("main.py"), "def needle():\n    pass\n").expect("py");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "name": "needle",
+            "languages": ["python"],
+        });
+        let (data, _, _, _, _) = server
+            .handle_tool("symbol_lookup", &arguments)
+            .await
+            .expect("lookup");
+        let symbols = data["symbols"].as_array().expect("symbols");
+        assert!(!symbols.is_empty());
+        assert!(
+            symbols
+                .iter()
+                .all(|symbol| symbol["path"].as_str().unwrap().ends_with(".py"))
+        );
     }
 
     #[tokio::test]
