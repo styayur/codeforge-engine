@@ -1,0 +1,74 @@
+# 执行状态（EXECUTION_STATE）
+
+> 本文件是施工期恢复点。每次阶段性提交后更新，不得依赖聊天记录作为唯一进度来源。
+> 分支：`genesis/g1-implementation`。审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。
+> 本地工具链：`cargo +stable-x86_64-pc-windows-gnu`（排除 `codeforge-desktop`；无 MSVC）。
+
+## 1. 当前状态
+
+- 阶段：G1（§10 施工序的步骤 1–2 已完成；步骤 3「Core API + MCP 工作流」进行中）。
+- 工作树：干净（截至 2026-12-13 提交 `d6d0db1`）。
+- 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` → 88 passed / 3 ignored / 0 failed；clippy `-D warnings` 通过（仅遗留 manifest 级 unused-dependency 警告，属步骤 7 清理项）。
+
+## 2. 已落地提交
+
+| 提交 | 内容 | 对应风险 |
+|---|---|---|
+| `04c0017` | G0 架构重置 19 份文档 | — |
+| `c96f1e1` | 工作区读写与事务历史边界校验、符号链接逃逸、条件回滚、fsync、历史 id 校验 | R-01/R-02/R-05 部分 |
+| `f0cb7a9` | 验证闸门收紧（`accepted()`）、槽位语义修正、进程树终止 | R-06/R-04 部分 |
+| `ecf227f` | GO-PERFORMANCE-001 仅精确 `>= 0` 才重写 + 反例回归 | R-08 |
+| `d6d0db1` | 子进程环境允许列表（默认清空继承）、禁用工作区内可执行发现、拒绝越界 cwd | R-03 |
+
+## 3. §5 修复清单状态
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| undo/路径边界 | ✅ 完成 | workspace `resolve_checked`；transform `resolve_and_validate` 全路径规范化；末段 symlink；历史 id/路径重校验 |
+| 变更/事务 | ✅ 部分 | temp+fsync+rename、条件回滚已完成；**未做**：工作区锁（CM-04）、历史完整性哈希（TX-04）、多文件部分失败恢复（TX-06）→ 步骤 6 |
+| 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；**未做**：CE-02 程序允许列表、`codeql --program` 收紧、CE-08 发布分离 → 步骤 3/5 |
+| 进程生命周期 | ✅ 部分 | 进程树终止已做；取消令牌贯穿（CN-01…04）未做 → 步骤 6 |
+| 验证判定与误改写 | ✅ 完成 | `accepted()`、Go/C 槽位、format/lint 冒充、GO-PERFORMANCE-001 反例 |
+
+## 4. 关键决策（D-01…D-15 已由施工接管）
+
+| 决策 | 选择 | 理由/备注 |
+|---|---|---|
+| D-01 授权来源 | D（策略文件默认 + 高危逐次审批） | 步骤 3 先落地 `Execute`/`Write` 默认拒绝与策略文件；MRTR 审批留待真实客户端验证 |
+| D-02 MCP 依赖 | 先自实现最小 stdio 适配器，不引入 `rmcp` | 避免离线构建与 MSRV 风险；协议稳定后再评估 |
+| D-03 握手 | 仅实现 2026-07-28 `initialize` | 旧握手兼容仅在目标客户端不支持时回退 |
+| D-04 长任务 | 本地句柄轮询 | Tasks 扩展延后 |
+| D-05 传输 | 仅 stdio | 不实现 Streamable HTTP |
+| D-06 枚举扩展 | 暂用附加字段，不新增枚举值 | 避免破坏性变更 |
+| D-07 plugin | 废弃（后续删除迁移路径） | 步骤 7 |
+| D-08 scheduler | 重写为取消/超时基础设施 | 步骤 6 |
+| D-09 core::ai 等 | `core::ai` 删除；`EvidenceLevel` 改为类别集合；`engine.toml` 并入 project 元数据 | 步骤 7 |
+| D-10 定位元数据 | 暂不改（公共契约，需单独授权） | 记录为「待用户授权」 |
+| D-11 路径边界 | 直接切换（已提交）+ 回归测试 | 与原「观察期」建议的偏差：破坏面由回归测试与错误信封兜底 |
+| D-12 LSP | Rust + TypeScript 起步 | G2 |
+| D-13 fleet 闸门 | 降级为复用统一政策层 | 步骤 5 |
+| D-14 证据保留 | 分级 + 归档，保留期用户可配 | G4 |
+| D-15 版本 | 语义化主版本（v2.0.0-rc.1 候选）+ 迁移说明 | 步骤 8 |
+
+## 5. 待办（按 §10 施工序）
+
+1. ✅ 恢复基线/关键决策
+2. ✅ 修复越界写入/误改写/误判验证/失控执行
+3. **进行中**：Core API + MCP 工作流（`codeforge-mcp` 新 crate；12 工具按能力矩阵分批接入；只读工具先行，Write/Execute 默认拒绝）
+4. 12 工具 + 语言矩阵（Rust/TS-JS/Python 优先；provenance 标注）
+5. CLI/fleet/desktop 统一业务路径（政策层唯一）
+6. 验证/证据/取消/恢复（计划指纹、证据哈希、工作区锁、历史哈希、取消令牌）
+7. 删除迁移后重复路径与无用依赖（unused-dependency 警告清单）
+8. 真实客户端验收 + 迁移文档 + RC 交付（v2.0.0-rc.1）
+
+## 6. 阻塞与未受影响工作
+
+- 阻塞：无硬阻塞。外部真实 Agent 客户端（§8 验收 8 场景）尚未接入；若不可用按「BLOCKED + 可复现脚本」记录，不伪造。
+- 不影响推进的前提下：桌面端 pnpm 构建未在本机复验（无 Node/MSVC 该轮未跑）。
+
+## 7. 下一具体动作
+
+1. 新建 `crates/codeforge-mcp`：JSON-RPC 2.0 stdio 传输 + `initialize`/`ping`/`tools/list`/`tools/call`/`notifications/cancelled`。
+2. 先实现只读工具：`project_inspect`、`code_search`、`symbol_lookup`、`impact_analyze`、`diagnostics_run`（内置规则）、`verification_plan`，统一信封 + capability + 截断标记。
+3. 再实现 `change_preview`/`change_apply`/`verification_run`/`evidence_export`/`project_map`/`dependency_trace`（后者以 `unavailable` 显式返回）。
+4. 每完成一个工具即补单测；政策层先以「默认拒绝 Write/Execute + 环境变量授权」实现。

@@ -1,0 +1,76 @@
+# 验收矩阵（ACCEPTANCE_MATRIX）
+
+> 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `in-progress` / `pending` / `blocked`。
+> 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
+> 更新于 2026-12-13（HEAD `d6d0db1`，分支 `genesis/g1-implementation`）。
+
+## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
+
+| 用例 | 状态 | 证据 |
+|---|---|---|
+| PB-01 拒绝绝对路径输入 | done | `codeforge-workspace` tests `rejects_absolute_path_outside_workspace`；`codeforge-transform` `undo_rejects_history_pointing_outside_workspace` |
+| PB-02 拒绝 `..` 组件 | done | `rejects_escape_through_parent_dirs` |
+| PB-03 规范化后必须在 root 前缀内 | done | `resolve_checked` 全套用例 |
+| PB-04 逐级解析符号链接（含末段） | done | `rejects_symlink_escape_from_workspace`；`preview_rejects_symlink_escape`（unix） |
+| PB-05 Windows 大小写 | done | `relative_is_case_insensitive_on_windows`（Windows CI） |
+| PB-06 Windows 保留设备名 | pending | — |
+| PB-07 所有读写走 `WorkspacePath` 类型 | pending | 现状仍以 PathBuf + 运行时校验为主 |
+| PB-08 历史/缓存路径受边界约束 | done | `undo_rejects_history_pointing_outside_workspace` |
+| TX-01 temp+fsync+rename 原子写 | done（部分） | `write_history`/`atomic_write(evidence)` 已 fsync |
+| TX-02 写入前校验 before_hash | done | transform `apply` |
+| TX-03 复核哈希后 rename | pending | 步骤 6 |
+| TX-04 历史完整性哈希 | pending | 步骤 6 |
+| TX-05 历史路径重校验 | done | transform `undo` |
+| TX-06 多文件部分失败回滚 | pending | 步骤 6（需故障注入测试） |
+| CE-01 参数数组、无 shell | done | `Command::new` 设计；verification 从不调用 shell |
+| CE-02 程序允许列表/显式授权 | in-progress | 政策层步骤 3 |
+| CE-03 禁止工作区内可执行发现 | done | `discover_tools`/`ToolAdapter::discover` 仅 PATH |
+| CE-04 环境允许列表、默认清空 | done | `run_command` `env_clear` + `inherited_environment_allowlist`；测试 `child_environment_is_limited_to_allowlist_and_explicit_entries` |
+| CE-05 cwd 必须工作区内 | done（config 层） | `config::command` 拒绝绝对/父级 cwd |
+| CE-06 超时/输出上限必填 | done | `CommandSpec` 默认 300s/2MiB |
+| CE-07 取消终止整个进程树 | done（超时路径） | `timeout_terminates_descendant_process_tree`；取消令牌路径步骤 6 |
+| CN-01…CN-04 取消贯穿 | pending | 步骤 6 |
+| VG/VR 验证判定与槽位 | done | `accepted_requires_positive_evidence_for_required_slots`、`format_and_lint_config_do_not_impersonate_other_slots`、Go/C 槽位修正 |
+| R-08 误改写反例 | done | `go_presence_check_does_not_rewrite_index_threshold`（含 `>= 0x10`） |
+| CM-01…CM-05 并发修改 | pending | 步骤 6 |
+
+## 2. 12 工具能力矩阵（§6）
+
+| 工具 | 状态 | 说明 |
+|---|---|---|
+| project_inspect | pending | 只读，首批 |
+| project_map | pending | 启发式 + provenance |
+| code_search | pending | 文本/正则，首批 |
+| symbol_lookup | pending | `heuristic` provenance，首批 |
+| dependency_trace | pending | 当前必须以 `unavailable` 返回 |
+| impact_analyze | pending | 符号名精确匹配 + `ambiguous` |
+| diagnostics_run | pending | 内置规则 `Analyze`，外部 `Execute` |
+| change_preview | pending | 阻塞项已解除（边界/事务），可暴露 |
+| change_apply | pending | 阻塞项已解除，需政策层 |
+| verification_plan | pending | 首批 |
+| verification_run | pending | 阻塞项已解除（进程树/accepted） |
+| evidence_export | pending | 哈希与结构化退出码步骤 6 |
+
+## 3. 端到端 Agent 验收（§8 8 场景）
+
+| 场景 | 状态 | 备注 |
+|---|---|---|
+| 项目视图→查询→诊断 | pending | — |
+| 变更预览→授权→应用 | pending | — |
+| 应用→验证→证据导出 | pending | — |
+| 真实客户端交互 | blocked | 本地无真实 MCP 客户端时，提供可复现脚本并标 `blocked`；不把模拟调用记为通过 |
+
+## 4. CI / 供应链（§8）
+
+| 项 | 状态 | 备注 |
+|---|---|---|
+| 本机 GNU 目标 clippy/test/fmt | done | `stable-x86_64-pc-windows-gnu`，排除 desktop |
+| 平台矩阵（ubuntu/windows/macOS） | pending | 需 CI 验证（Mac 缺 runner） |
+| `deny.toml` 接入 CI | pending | 步骤 7/8 |
+| CodeQL 7 条 dismissed 告警处置留痕 | pending | 需用户授权（`dismissal_reason` 处置） |
+| 桌面 pnpm build/启动 | blocked | 本机未复验（需 Node/MSVC 侧；本轮 GNU 排除） |
+| 发布配置（不覆盖历史资产、不改标签） | pending | 步骤 8 |
+
+## 5. 未验证 → 不得记为通过
+
+- 真实 Agent 客户端交互、MRTR 审批流、Windows symlink/junction 实测、进程残留实发率、`.codeforge.toml` 真实触发面。
