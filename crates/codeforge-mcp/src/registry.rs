@@ -217,6 +217,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                     "root": root_property(),
                     "full": { "type": "boolean" },
                     "timeout_ms": { "type": "integer", "minimum": 1 },
+                    "plan_hash": { "type": "string", "description": "Hash of the verification plan produced by verification_plan; execution is refused if the current plan hash differs." },
                 }),
                 &["root"],
             ),

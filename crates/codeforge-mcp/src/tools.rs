@@ -752,9 +752,25 @@ impl McpServer {
         self.policy.require(&root, PermissionLevel::Execute, None)?;
         let full = bool_arg(arguments, "full").unwrap_or(true);
         let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let plan = engine.build_verification_plan(full);
+        let checks = plan_checks(&plan);
+        let plan_hash = hash_bytes(
+            serde_json::to_string(&checks)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        if let Some(expected) = arguments.get("plan_hash").and_then(Value::as_str)
+            && expected != plan_hash
+        {
+            return Err(ToolError::new(
+                "CF_VERIFY_PLAN_MISMATCH",
+                ErrorKind::Conflict,
+                "verification plan changed since it was produced; re-run verification_plan",
+            ));
+        }
         let result = engine.verify(full).await.map_err(core_error)?;
         let (results, summary) = verification_results(&result);
-        let data = json!({ "results": results, "summary": summary });
+        let data = json!({ "plan_hash": plan_hash, "results": results, "summary": summary });
         Ok((
             data,
             Capability::new(
@@ -1285,5 +1301,25 @@ mod tests {
             .expect_err("unavailable");
         assert_eq!(error.code, "CF_ANALYSIS_UNAVAILABLE");
         assert_eq!(error.kind, ErrorKind::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn verification_run_rejects_mismatched_plan_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
+        std::fs::write(
+            dir.path().join(".codeforge").join("policy.toml"),
+            "[permissions]\nexecute = true\n",
+        )
+        .expect("policy");
+        let server = McpServer::new();
+        let arguments =
+            json!({ "root": dir.path().to_str().unwrap(), "plan_hash": "definitely-stale" });
+        let error = server
+            .handle_tool("verification_run", &arguments)
+            .await
+            .expect_err("plan mismatch");
+        assert_eq!(error.code, "CF_VERIFY_PLAN_MISMATCH");
+        assert_eq!(error.kind, ErrorKind::Conflict);
     }
 }
