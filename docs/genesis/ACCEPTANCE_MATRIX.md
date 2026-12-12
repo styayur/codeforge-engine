@@ -19,7 +19,7 @@
 | TX-01 temp+fsync+rename 原子写 | done（部分） | `write_history`/`atomic_write(evidence)` 已 fsync |
 | TX-02 写入前校验 before_hash | done | transform `apply` |
 | TX-03 复核哈希后 rename | pending | 步骤 6 |
-| TX-04 历史完整性哈希 | pending | 步骤 6 |
+| TX-04 历史完整性哈希 | done | `TransactionRecord.integrity` = 去除自身字段后的规范 JSON 的 SHA-256；`undo`/`history` 加载时校验；单测 `undo_rejects_tampered_history_content`（越界路径 + 合法完整性哈希仍被 `OutsideWorkspace` 拒绝） |
 | TX-05 历史路径重校验 | done | transform `undo` |
 | TX-06 多文件部分失败回滚 | pending | 步骤 6（需故障注入测试） |
 | CE-01 参数数组、无 shell | done | `Command::new` 设计；verification 从不调用 shell |

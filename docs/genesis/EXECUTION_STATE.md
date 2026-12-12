@@ -29,7 +29,7 @@
 | 项 | 状态 | 说明 |
 |---|---|---|
 | undo/路径边界 | ✅ 完成 | workspace `resolve_checked`；transform `resolve_and_validate` 全路径规范化；末段 symlink；历史 id/路径重校验 |
-| 变更/事务 | ✅ 部分 | temp+fsync+rename、条件回滚已完成；**未做**：工作区锁（CM-04）、历史完整性哈希（TX-04）、多文件部分失败恢复（TX-06）→ 步骤 6 |
+| 变更/事务 | ✅ 部分 | temp+fsync+rename、条件回滚、**历史完整性哈希（TX-04）**已完成；**未做**：工作区锁（CM-04）、多文件部分失败恢复（TX-06）→ 步骤 6 |
 | 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；政策引擎已唯一化（迁至 `codeforge-protocol`），`VerificationPipeline::run_command` 现按 `policy_root` 重新校验 `Execute` 与程序允许列表；`.codeforge.toml` 自定义命令默认绑定仓库政策（拒绝自授权）；**未做**：`codeql --program` 收紧、CE-08 发布分离 → 步骤 7；CLI/fleet 交互式写/执行仍视为操作者显式授权 |
 | 进程生命周期 | ✅ 部分 | 进程树终止已做；取消令牌贯穿（CN-01…04）未做 → 步骤 6 |
 | 验证判定与误改写 | ✅ 完成 | `accepted()`、Go/C 槽位、format/lint 冒充、GO-PERFORMANCE-001 反例 |
@@ -62,7 +62,7 @@
 3. ✅ Core API + MCP 工作流（`codeforge-mcp` crate 已落地：传输、信封、策略、12 工具、端到端 smoke）
 4. **进行中**：12 工具 + 语言矩阵（Rust/TS-JS/Python 优先；provenance 标注；`dependency_trace` 已诚实返回 unavailable）
 5. **进行中**：CLI/fleet/desktop 统一业务路径（政策层唯一）——政策引擎已迁至 `codeforge-protocol` 并接入 `run_command` 与 `.codeforge.toml` 命令；交互式入口（CLI 显式命令、fleet `--apply`）视作操作者授权，不重复叠加授权
-6. 验证/证据/取消/恢复（计划指纹、证据哈希、工作区锁、历史哈希、取消令牌）
+6. **进行中**：验证/证据/取消/恢复（历史完整性哈希 TX-04 已落地；待做：证据绑定执行、工作区锁 CM-04、取消令牌 CN-01…04、多文件部分失败回滚 TX-06）
 7. 删除迁移后重复路径与无用依赖（unused-dependency 警告清单）
 8. 真实客户端验收 + 迁移文档 + RC 交付（v2.0.0-rc.1）
 
@@ -74,6 +74,6 @@
 ## 7. 下一具体动作
 
 1. 步骤 5 收尾：确认桌面端复用 `codeforge-core` → `codeforge-protocol::policy` 无重复授权；`.codeforge.toml` 命令政策闸门的端到端冒烟（默认拒绝 → 授权通过）。
-2. 步骤 6：验证/证据/取消——证据项绑定执行请求（结构化退出码、取消/失败/跳过理由）；工作区锁（CM-04）；历史完整性哈希（TX-04）；取消令牌（CN-01…04）；多文件部分失败回滚（TX-06）。
+2. 步骤 6：验证/证据/取消——证据项绑定执行请求（结构化退出码、取消/失败/跳过理由）；工作区锁（CM-04）；取消令牌（CN-01…04）；多文件部分失败回滚（TX-06）。
 3. 步骤 7：删除迁移后重复路径与无用依赖（`toml`/`tracing`/`codeforge-plugin`/`codeforge-scheduler`/`tokio-util`/`codeforge-protocol` 按需核对）；`core::ai` 删除；plugin 废弃移除。
 4. 步骤 8：真实客户端验收记录（BLOCKED 时留脚本）+ `v2.0.0-rc.1` 候选 + Draft PR。

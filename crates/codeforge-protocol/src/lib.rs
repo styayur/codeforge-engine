@@ -1566,6 +1566,11 @@ pub struct TransactionRecord {
     pub verification: VerificationResult,
     pub benchmarks: Vec<BenchmarkResult>,
     pub files: Vec<TransactionFile>,
+    /// SHA-256 over the canonical JSON of this record with `integrity` unset.
+    /// Present on records written after the integrity gate landed; legacy
+    /// records without it are accepted but not verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

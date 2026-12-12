@@ -182,7 +182,7 @@ impl TransactionManager {
             }
         }
 
-        let transaction = TransactionRecord {
+        let mut transaction = TransactionRecord {
             id: Uuid::new_v4().to_string(),
             created_at: Utc::now(),
             title: title.into(),
@@ -200,7 +200,9 @@ impl TransactionManager {
                     after: file.after.clone(),
                 })
                 .collect(),
+            integrity: None,
         };
+        transaction.integrity = Some(integrity_of(&transaction)?);
 
         self.write_history(&transaction)?;
         let mut written = Vec::<PathBuf>::new();
@@ -269,7 +271,16 @@ impl TransactionManager {
                 continue;
             }
             match serde_json::from_str::<TransactionRecord>(&fs::read_to_string(entry.path())?) {
-                Ok(record) => records.push(record),
+                Ok(record) => {
+                    if self.verify_integrity(&record).is_ok() {
+                        records.push(record);
+                    } else {
+                        tracing::warn!(
+                            path = %entry.path().display(),
+                            "skipping transaction history with mismatched integrity hash"
+                        );
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error, path = %entry.path().display(), "skipping corrupt transaction history")
                 }
@@ -339,7 +350,17 @@ impl TransactionManager {
                 transaction_id.to_owned(),
             ));
         }
+        self.verify_integrity(&record)?;
         Ok(record)
+    }
+
+    fn verify_integrity(&self, record: &TransactionRecord) -> Result<(), TransformError> {
+        if let Some(expected) = &record.integrity
+            && integrity_of(record)? != *expected
+        {
+            return Err(TransformError::CorruptTransaction(record.id.clone()));
+        }
+        Ok(())
     }
 }
 
@@ -375,6 +396,14 @@ fn apply_edits(path: &Path, source: &str, edits: &[TextEdit]) -> Result<String, 
 fn hash_text(source: &str) -> String {
     let digest = Sha256::digest(source.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn integrity_of(record: &TransactionRecord) -> Result<String, serde_json::Error> {
+    let mut canonical = record.clone();
+    canonical.integrity = None;
+    let bytes = serde_json::to_vec(&canonical)?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn valid_transaction_id(id: &str) -> bool {
@@ -533,6 +562,9 @@ mod tests {
         let mut record: TransactionRecord =
             serde_json::from_slice(&fs::read(&history_path).expect("history")).expect("json");
         record.files[0].path = PathBuf::from("../../outside.txt");
+        // The path-boundary check is defense in depth: it must still refuse the
+        // escape even when an attacker recomputes the integrity hash.
+        record.integrity = Some(integrity_of(&record).expect("hash"));
         fs::write(
             &history_path,
             serde_json::to_vec_pretty(&record).expect("serialize"),
@@ -543,6 +575,60 @@ mod tests {
             .undo(&transaction.id)
             .expect_err("undo must refuse a history record pointing outside the workspace");
         assert!(matches!(error, TransformError::OutsideWorkspace(_)));
+        assert!(history_path.exists(), "history must not be consumed");
+    }
+
+    #[test]
+    fn undo_rejects_tampered_history_content() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("example.py");
+        fs::write(&file, "if value == None:\n    pass\n").expect("write");
+        let range =
+            SourceRange::from_offsets("if value == None:\n    pass\n", 3, 16).expect("range");
+        let transformation = Transformation::new(
+            "test",
+            Language::Python,
+            "Use is None",
+            "Python identity comparison",
+            vec![FileEdit {
+                file: PathBuf::from("example.py"),
+                edits: vec![TextEdit {
+                    range,
+                    replacement: "value is None".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let prepared = manager.preview(&[transformation]).expect("preview");
+        let verification = VerificationResult {
+            syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            ..VerificationResult::default()
+        };
+        let transaction = manager
+            .apply(
+                &prepared,
+                "test",
+                verification,
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply");
+        let history_path = manager.history_path(&transaction.id);
+        let mut record: TransactionRecord =
+            serde_json::from_slice(&fs::read(&history_path).expect("history")).expect("json");
+        record.files[0].before = "tampered content\n".to_owned();
+        fs::write(
+            &history_path,
+            serde_json::to_vec_pretty(&record).expect("serialize"),
+        )
+        .expect("tamper");
+        assert!(matches!(
+            manager.undo(&transaction.id),
+            Err(TransformError::CorruptTransaction(_))
+        ));
         assert!(history_path.exists(), "history must not be consumed");
     }
 
