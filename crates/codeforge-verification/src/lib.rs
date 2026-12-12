@@ -183,6 +183,8 @@ impl VerificationPipeline {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
         for (key, value) in &spec.env {
             command.env(key, value);
         }
@@ -214,9 +216,13 @@ impl VerificationPipeline {
                     (Some(status), stdout, stderr, false, out_cut || err_cut)
                 }
                 Err(_) => {
-                    // The direct child is killed; inherited descendants are not an
-                    // OS sandbox. Never accept incomplete output as verification.
-                    child.start_kill()?;
+                    // Terminate the whole tree, not just the direct child. The
+                    // direct child is the root of a process group on unix; on
+                    // Windows taskkill /T walks the child tree. Never accept
+                    // incomplete output as verification.
+                    if let Some(pid) = child.id() {
+                        let _ = kill_tree(pid);
+                    }
                     let status = tokio::time::timeout(Duration::from_secs(1), child.wait())
                         .await
                         .ok()
@@ -257,6 +263,33 @@ where
         }
     }
     Ok((String::from_utf8_lossy(&output).into_owned(), truncated))
+}
+
+#[cfg(windows)]
+fn kill_tree(pid: u32) -> std::io::Result<()> {
+    let output = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "taskkill failed to terminate the process tree",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn kill_tree(pid: u32) -> std::io::Result<()> {
+    let result = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 fn summarize_process(result: &ProcessResult) -> String {
@@ -350,5 +383,102 @@ mod tests {
         );
         let result = VerificationPipeline.run_optional(Some(spec)).await;
         assert_eq!(result.status, VerificationStatus::Unavailable);
+    }
+
+    #[test]
+    #[ignore = "tree-kill fixture"]
+    #[allow(clippy::zombie_processes)] // Fixture tree is killed by the timeout under test.
+    fn tree_kill_fixture() {
+        match std::env::var("CODEFORGE_TREE_ROLE").as_deref() {
+            Ok("leaf") => {
+                let pidfile = std::env::var("CODEFORGE_PIDFILE").expect("pidfile");
+                std::process::Command::new(std::env::current_exe().expect("test exe"))
+                    .args([
+                        "--exact",
+                        "tests::tree_kill_fixture",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env("CODEFORGE_TREE_ROLE", "grandchild")
+                    .env("CODEFORGE_PIDFILE", pidfile)
+                    .spawn()
+                    .expect("grandchild");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            Ok("grandchild") => {
+                let pidfile = std::env::var("CODEFORGE_PIDFILE").expect("pidfile");
+                std::fs::write(pidfile, std::process::id().to_string()).expect("pidfile");
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_terminates_descendant_process_tree() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let pidfile = temp.path().join("grandchild.pid");
+        let spec = CommandSpec::new(
+            std::env::current_exe().expect("test exe"),
+            [
+                "--exact",
+                "tests::tree_kill_fixture",
+                "--ignored",
+                "--nocapture",
+            ],
+            std::env::current_dir().expect("cwd"),
+        )
+        .env("CODEFORGE_TREE_ROLE", "leaf")
+        .env("CODEFORGE_PIDFILE", pidfile.to_string_lossy().into_owned())
+        .timeout(Duration::from_millis(800));
+        let result = VerificationPipeline.run_command(spec).await.expect("run");
+        assert!(result.timed_out);
+        assert!(result.output_truncated);
+        let pid = wait_for_pidfile(&pidfile).await;
+        assert!(
+            wait_until_gone(pid, Duration::from_secs(5)).await,
+            "descendant pid {pid} survived the timeout"
+        );
+    }
+
+    async fn wait_for_pidfile(path: &std::path::Path) -> u32 {
+        for _ in 0..50 {
+            if let Ok(content) = std::fs::read_to_string(path)
+                && let Ok(pid) = content.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("grandchild pidfile never appeared: {}", path.display());
+    }
+
+    async fn wait_until_gone(pid: u32, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if !process_alive(pid) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    fn process_alive(pid: u32) -> bool {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}")])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
 }

@@ -732,8 +732,6 @@ impl CodeForgeEngine {
             ("differential", 5),
             ("equivalence", 6),
             ("benchmark", 7),
-            ("format", 0),
-            ("lint", 1),
         ] {
             if let Some(command) = self.config.command(root, id) {
                 match field {
@@ -834,7 +832,7 @@ impl CodeForgeEngine {
                     if let Some(go) = find_executable("go") {
                         if plan.build.is_none() {
                             plan.build =
-                                Some(CommandSpec::new(go.clone(), ["test", "./..."], root));
+                                Some(CommandSpec::new(go.clone(), ["build", "./..."], root));
                         }
                         if plan.tests.is_none() {
                             plan.tests = Some(CommandSpec::new(go, ["test", "./..."], root));
@@ -848,7 +846,7 @@ impl CodeForgeEngine {
                         let build_dir = root.join(".codeforge").join("build");
                         if plan.build.is_none() {
                             plan.build = Some(CommandSpec::new(
-                                cmake.clone(),
+                                cmake,
                                 [
                                     "-S",
                                     root.to_string_lossy().as_ref(),
@@ -858,10 +856,12 @@ impl CodeForgeEngine {
                                 root,
                             ));
                         }
-                        if plan.tests.is_none() {
+                        if plan.tests.is_none()
+                            && let Some(ctest) = find_executable("ctest")
+                        {
                             plan.tests = Some(CommandSpec::new(
-                                cmake,
-                                ["--build", build_dir.to_string_lossy().as_ref()],
+                                ctest,
+                                ["--test-dir", build_dir.to_string_lossy().as_ref()],
                                 root,
                             ));
                         }
@@ -1235,7 +1235,7 @@ fn verify_prepared_syntax(preview: &PreparedChange) -> Result<VerificationResult
                     "transformation produces invalid syntax",
                     started.elapsed().as_millis(),
                 ),
-                ..VerificationResult::default()
+                ..non_syntax_skipped()
             });
         }
     }
@@ -1244,8 +1244,22 @@ fn verify_prepared_syntax(preview: &PreparedChange) -> Result<VerificationResult
             "Tree-sitter syntax check passed",
             started.elapsed().as_millis(),
         ),
-        ..VerificationResult::default()
+        ..non_syntax_skipped()
     })
+}
+
+fn non_syntax_skipped() -> VerificationResult {
+    let skipped = || VerificationCheck::skipped("single-fix apply verifies syntax only");
+    VerificationResult {
+        typecheck: skipped(),
+        build: skipped(),
+        tests: skipped(),
+        fuzz: skipped(),
+        differential: skipped(),
+        equivalence: skipped(),
+        benchmark: skipped(),
+        syntax: VerificationCheck::not_run(),
+    }
 }
 
 fn verify_syntax_files(files: &[PathBuf]) -> VerificationCheck {
@@ -1402,11 +1416,11 @@ mod tests {
         fs::write(
             temp.path().join(".codeforge.toml"),
             r#"
-[commands.format]
-program = "custom-format"
+[commands.syntax]
+program = "custom-syntax"
 
-[commands.lint]
-program = "custom-lint"
+[commands.typecheck]
+program = "custom-typecheck"
 
 [commands.build]
 program = "custom-build"
@@ -1418,9 +1432,39 @@ program = "custom-test"
         .expect("config");
         let engine = CodeForgeEngine::open(temp.path()).expect("engine");
         let plan = engine.verification_plan(temp.path(), &[Language::Rust], true);
-        assert_eq!(plan.syntax.expect("format").program, "custom-format");
-        assert_eq!(plan.typecheck.expect("lint").program, "custom-lint");
+        assert_eq!(plan.syntax.expect("syntax").program, "custom-syntax");
+        assert_eq!(
+            plan.typecheck.expect("typecheck").program,
+            "custom-typecheck"
+        );
         assert_eq!(plan.build.expect("build").program, "custom-build");
         assert_eq!(plan.tests.expect("test").program, "custom-test");
+    }
+
+    #[test]
+    fn format_and_lint_config_do_not_impersonate_other_slots() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("Cargo.toml"), "[workspace]\n").expect("cargo");
+        fs::write(
+            temp.path().join(".codeforge.toml"),
+            r#"
+[commands.format]
+program = "custom-format"
+
+[commands.lint]
+program = "custom-lint"
+"#,
+        )
+        .expect("config");
+        let engine = CodeForgeEngine::open(temp.path()).expect("engine");
+        let plan = engine.verification_plan(temp.path(), &[Language::Rust], false);
+        assert!(
+            plan.syntax.is_none(),
+            "format must not populate the syntax slot"
+        );
+        assert!(
+            plan.typecheck.is_none(),
+            "lint must not populate the typecheck slot"
+        );
     }
 }

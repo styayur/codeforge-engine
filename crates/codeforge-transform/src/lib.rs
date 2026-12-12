@@ -216,9 +216,9 @@ impl TransactionManager {
                     };
                     // Only roll back files still carrying our written content;
                     // never clobber a concurrent edit made after our write.
-                    if fs::read_to_string(&written_path).is_ok_and(|current| {
-                        hash_text(&current) == original.after_hash
-                    }) {
+                    if fs::read_to_string(&written_path)
+                        .is_ok_and(|current| hash_text(&current) == original.after_hash)
+                    {
                         let _ = fs::write(&written_path, &original.before);
                     }
                 }
@@ -293,9 +293,9 @@ impl TransactionManager {
         } else {
             self.workspace_root.join(path)
         };
-        let canonical = candidate.canonicalize().map_err(|_| {
-            TransformError::OutsideWorkspace(candidate.to_path_buf())
-        })?;
+        let canonical = candidate
+            .canonicalize()
+            .map_err(|_| TransformError::OutsideWorkspace(candidate.to_path_buf()))?;
         if !path_starts_with(&self.workspace_root, &canonical) {
             return Err(TransformError::OutsideWorkspace(candidate));
         }
@@ -378,7 +378,10 @@ fn hash_text(source: &str) -> String {
 }
 
 fn valid_transaction_id(id: &str) -> bool {
-    id.len() == 36 && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    id.len() == 36
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
 fn component_eq(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
@@ -447,6 +450,8 @@ mod tests {
         let prepared = manager.preview(&[transformation]).expect("preview");
         let verification = VerificationResult {
             syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
             ..VerificationResult::default()
         };
         let transaction = manager
@@ -511,6 +516,8 @@ mod tests {
         let prepared = manager.preview(&[transformation]).expect("preview");
         let verification = VerificationResult {
             syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
             ..VerificationResult::default()
         };
         let transaction = manager

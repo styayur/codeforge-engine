@@ -849,6 +849,15 @@ impl VerificationCheck {
             command: None,
         }
     }
+
+    pub fn skipped(message: impl Into<String>) -> Self {
+        Self {
+            status: VerificationStatus::Skipped,
+            message: Some(message.into()),
+            duration_ms: None,
+            command: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -879,11 +888,28 @@ impl Default for VerificationResult {
 }
 
 impl VerificationResult {
+    /// Whether this result satisfies the implicit apply gate.
+    ///
+    /// Syntax, build and tests are required: each must be `Passed`, or
+    /// explicitly `Skipped` by an operator who consciously declined the check.
+    /// `NotRun` and `Unavailable` never satisfy a required slot. The optional
+    /// slots (typecheck, fuzz, differential, equivalence, benchmark) only veto
+    /// on `Failed`.
     pub fn accepted(&self) -> bool {
         self.syntax.status == VerificationStatus::Passed
-            && self.build.status != VerificationStatus::Failed
-            && self.tests.status != VerificationStatus::Failed
+            && matches!(
+                self.build.status,
+                VerificationStatus::Passed | VerificationStatus::Skipped
+            )
+            && matches!(
+                self.tests.status,
+                VerificationStatus::Passed | VerificationStatus::Skipped
+            )
+            && self.typecheck.status != VerificationStatus::Failed
+            && self.fuzz.status != VerificationStatus::Failed
+            && self.differential.status != VerificationStatus::Failed
             && self.equivalence.status != VerificationStatus::Failed
+            && self.benchmark.status != VerificationStatus::Failed
     }
 
     pub fn evidence_level(&self) -> EvidenceLevel {
@@ -2111,5 +2137,37 @@ mod tests {
         assert_eq!(summary.finding_status, FindingStatus::Findings);
         assert_eq!(summary.source_findings, 3);
         assert_eq!(summary.tool_gaps.len(), 1);
+    }
+
+    #[test]
+    fn accepted_requires_positive_evidence_for_required_slots() {
+        let mut result = VerificationResult::default();
+        assert!(!result.accepted(), "all NotRun must not be accepted");
+
+        result.syntax = VerificationCheck::passed("ok", 1);
+        assert!(
+            !result.accepted(),
+            "NotRun build/tests must not satisfy required slots"
+        );
+
+        result.build = VerificationCheck::unavailable("no cargo");
+        result.tests = VerificationCheck::skipped("no tests");
+        assert!(
+            !result.accepted(),
+            "Unavailable build must not satisfy the gate"
+        );
+
+        result.build = VerificationCheck::skipped("operator declined build");
+        result.tests = VerificationCheck::skipped("operator declined tests");
+        assert!(
+            result.accepted(),
+            "explicit Skipped required slots plus passed syntax are accepted"
+        );
+
+        result.tests = VerificationCheck::passed("all tests pass", 42);
+        assert!(result.accepted());
+
+        result.equivalence = VerificationCheck::failed("not equivalent", 1);
+        assert!(!result.accepted(), "Failed optional slot vetoes the gate");
     }
 }

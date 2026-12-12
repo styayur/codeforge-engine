@@ -424,7 +424,13 @@ mod tests {
         let resolved = manager
             .resolve_checked(Path::new("inside.txt"))
             .expect("resolve");
-        assert_eq!(resolved, temp.path().canonicalize().expect("canon").join("inside.txt"));
+        assert_eq!(
+            resolved,
+            temp.path()
+                .canonicalize()
+                .expect("canon")
+                .join("inside.txt")
+        );
         assert_eq!(manager.read_text("inside.txt").expect("read"), "inside");
     }
 

@@ -228,7 +228,7 @@ fn render_markdown(
 
 fn render_verification(result: &VerificationResult) -> String {
     [
-        ("Format", &result.syntax),
+        ("Syntax", &result.syntax),
         ("Typecheck", &result.typecheck),
         ("Build", &result.build),
         ("Tests", &result.tests),
