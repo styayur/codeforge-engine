@@ -149,9 +149,15 @@ impl EvidenceWriter {
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| path.join("report.json").is_file())
+            .filter_map(|path| {
+                std::fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .map(|modified| (modified, path))
+            })
             .collect::<Vec<_>>();
-        reports.sort();
-        Ok(reports.pop())
+        reports.sort_by_key(|(modified, _)| *modified);
+        Ok(reports.pop().map(|(_, path)| path))
     }
 }
 
@@ -278,9 +284,7 @@ mod tests {
     use super::*;
     use codeforge_protocol::{VerificationCheck, VerificationStatus};
 
-    #[test]
-    fn writes_complete_evidence_bundle() {
-        let temp = tempfile::tempdir().expect("tempdir");
+    fn input(id: &str, temp: &Path) -> EvidenceInput {
         let baseline = VerificationResult {
             syntax: VerificationCheck::passed("ok", 1),
             ..VerificationResult::default()
@@ -291,35 +295,58 @@ mod tests {
             ..VerificationResult::default()
         };
         let snapshot = EvidenceSnapshot {
-            repository: temp.path().to_path_buf(),
+            repository: temp.to_path_buf(),
             diagnostics: 0,
             verification: baseline.clone(),
             files: Vec::new(),
             note: "snapshot".to_owned(),
         };
+        EvidenceInput {
+            id: id.to_owned(),
+            repository: temp.to_path_buf(),
+            commit: Some("abc".to_owned()),
+            branch: Some("main".to_owned()),
+            risk: RiskLevel::Low,
+            transformation_classes: vec![TransformationClass::StyleOnly],
+            baseline,
+            after,
+            benchmark: None,
+            patch: None,
+            diagnostics: Vec::new(),
+            before_snapshot: snapshot.clone(),
+            after_snapshot: snapshot,
+            toolchain: ToolchainSnapshot::default(),
+        }
+    }
+
+    #[test]
+    fn writes_complete_evidence_bundle() {
+        let temp = tempfile::tempdir().expect("tempdir");
         let writer = EvidenceWriter::new(temp.path().join("reports"));
-        let written = writer
-            .write(EvidenceInput {
-                id: "run-1".to_owned(),
-                repository: temp.path().to_path_buf(),
-                commit: Some("abc".to_owned()),
-                branch: Some("main".to_owned()),
-                risk: RiskLevel::Low,
-                transformation_classes: vec![TransformationClass::StyleOnly],
-                baseline,
-                after,
-                benchmark: None,
-                patch: None,
-                diagnostics: Vec::new(),
-                before_snapshot: snapshot.clone(),
-                after_snapshot: snapshot,
-                toolchain: ToolchainSnapshot::default(),
-            })
-            .expect("evidence");
+        let written = writer.write(input("run-1", temp.path())).expect("evidence");
         assert_eq!(written.bundle.evidence.tested, VerificationStatus::Passed);
         assert!(written.report_markdown.is_file());
         assert!(written.sarif.is_file());
         assert!(written.patch_diff.is_file());
         assert!(written.tools_json.is_file());
+    }
+
+    #[test]
+    fn latest_uses_modification_time_not_lexical_order() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let writer = EvidenceWriter::new(temp.path().join("reports"));
+        writer.write(input("z-old", temp.path())).expect("old");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let newer = writer.write(input("a-new", temp.path())).expect("new");
+        let latest = writer.latest().expect("latest").expect("some");
+        assert_eq!(latest, newest_report_dir(&newer));
+    }
+
+    fn newest_report_dir(written: &WrittenEvidence) -> PathBuf {
+        written
+            .report_markdown
+            .parent()
+            .expect("report parent")
+            .to_path_buf()
     }
 }

@@ -475,7 +475,6 @@ async fn verify(context: RepoExecutionContext) -> Result<RepoRunSummary, FleetEr
     let written = write_evidence(
         &context,
         verification.clone(),
-        VerificationResult::default(),
         verification.clone(),
         None,
         None,
@@ -526,7 +525,6 @@ async fn optimize(context: RepoExecutionContext) -> Result<RepoRunSummary, Fleet
     let written = write_evidence(
         &context,
         report.verification.clone(),
-        VerificationResult::default(),
         report.verification.clone(),
         benchmark.clone(),
         patch,
@@ -707,7 +705,6 @@ async fn run_formatter_pipeline(
     let written = write_evidence(
         &context,
         baseline.clone(),
-        sandbox_verification.clone(),
         sandbox_verification.clone(),
         None,
         Some(source_preview.patch.clone()),
@@ -895,7 +892,6 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
     let written = write_evidence(
         &context,
         baseline.clone(),
-        sandbox_verification.clone(),
         sandbox_verification.clone(),
         None,
         Some(source_preview.patch.clone()),
@@ -1345,8 +1341,7 @@ fn replace_paths(command: &[String], source_root: &Path, sandbox_root: &Path) ->
 fn write_evidence(
     context: &RepoExecutionContext,
     baseline: VerificationResult,
-    _after: VerificationResult,
-    evidence_after: VerificationResult,
+    after: VerificationResult,
     benchmark: Option<codeforge_protocol::BenchmarkResult>,
     patch: Option<Patch>,
     diagnostics: Vec<codeforge_protocol::Diagnostic>,
@@ -1366,7 +1361,7 @@ fn write_evidence(
             .unwrap_or(RiskLevel::Low),
         transformation_classes: classes,
         baseline,
-        after: evidence_after,
+        after,
         benchmark,
         patch,
         diagnostics,
