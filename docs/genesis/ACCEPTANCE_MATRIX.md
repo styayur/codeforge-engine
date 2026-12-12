@@ -23,7 +23,7 @@
 | TX-05 历史路径重校验 | done | transform `undo` |
 | TX-06 多文件部分失败回滚 | pending | 步骤 6（需故障注入测试） |
 | CE-01 参数数组、无 shell | done | `Command::new` 设计；verification 从不调用 shell |
-| CE-02 程序允许列表/显式授权 | in-progress | MCP 政策层已含允许列表（单测 `policy_file_grants_and_program_allowlist_filters`）；core 命令执行路径未接入政策层 → 步骤 5 |
+| CE-02 程序允许列表/显式授权 | done | 政策引擎唯一化至 `codeforge-protocol`；`VerificationPipeline::run_command` 按 `policy_root` 校验 `Execute`+允许列表；`.codeforge.toml` 自定义命令绑定仓库政策；单测 `policy_root_default_denies_execution`、`policy_root_enforces_program_allowlist` |
 | CE-03 禁止工作区内可执行发现 | done | `discover_tools`/`ToolAdapter::discover` 仅 PATH |
 | CE-04 环境允许列表、默认清空 | done | `run_command` `env_clear` + `inherited_environment_allowlist`；测试 `child_environment_is_limited_to_allowlist_and_explicit_entries` |
 | CE-05 cwd 必须工作区内 | done（config 层） | `config::command` 拒绝绝对/父级 cwd |

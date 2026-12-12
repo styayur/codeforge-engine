@@ -77,6 +77,18 @@ impl ToolError {
     }
 }
 
+impl From<codeforge_core::policy::PolicyError> for ToolError {
+    fn from(error: codeforge_core::policy::PolicyError) -> Self {
+        Self {
+            code: error.code.to_owned(),
+            kind: ErrorKind::Denied,
+            message: error.message,
+            retryable: false,
+            details: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Capability {
     pub level: String,

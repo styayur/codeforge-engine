@@ -44,7 +44,10 @@ impl CodeForgeConfig {
         self.commands.get(id).and_then(|command| {
             // `.codeforge.toml` ships with the repository being analyzed and is
             // untrusted: an absolute or parent-relative cwd could direct a run
-            // outside the workspace, so such entries are ignored.
+            // outside the workspace, so such entries are ignored. Commands that
+            // get through are still bound to the repository policy layer so the
+            // spawn path re-checks Execute authorization and the program
+            // allow-list.
             if command.cwd.is_absolute()
                 || command
                     .cwd
@@ -57,6 +60,7 @@ impl CodeForgeConfig {
             Some(
                 CommandSpec::new(&command.program, command.args.iter().cloned(), cwd)
                     .label(id)
+                    .with_policy_root(root.to_path_buf())
                     .timeout(Duration::from_secs(command.timeout_secs.max(1))),
             )
         })

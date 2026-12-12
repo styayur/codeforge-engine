@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use codeforge_protocol::policy::{PermissionLevel, PolicyEngine};
 use codeforge_protocol::{VerificationCheck, VerificationResult, VerificationStatus};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -20,6 +21,8 @@ pub enum VerificationError {
         #[source]
         source: std::io::Error,
     },
+    #[error("{code}: {message}")]
+    Denied { code: String, message: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -33,6 +36,7 @@ pub struct CommandSpec {
     pub max_output_bytes: usize,
     pub env: BTreeMap<String, String>,
     pub label: String,
+    policy_root: Option<PathBuf>,
 }
 
 impl CommandSpec {
@@ -50,6 +54,7 @@ impl CommandSpec {
             timeout: Duration::from_secs(300),
             max_output_bytes: 2 * 1024 * 1024,
             env: inherited_environment_allowlist(),
+            policy_root: None,
         }
     }
 
@@ -70,6 +75,15 @@ impl CommandSpec {
 
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Authorize this execution against the policy file rooted at `root`.
+    ///
+    /// When set, `run_command` refuses to spawn unless the policy grants
+    /// `Execute` for this program (including the program allow-list).
+    pub fn with_policy_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.policy_root = Some(root.into());
         self
     }
 
@@ -174,6 +188,15 @@ impl VerificationPipeline {
     }
 
     pub async fn run_command(&self, spec: CommandSpec) -> Result<ProcessResult, VerificationError> {
+        if let Some(root) = &spec.policy_root
+            && let Err(denied) =
+                PolicyEngine.require(root, PermissionLevel::Execute, Some(&spec.program))
+        {
+            return Err(VerificationError::Denied {
+                code: denied.code.to_owned(),
+                message: denied.message,
+            });
+        }
         let started = Instant::now();
         let mut command = Command::new(&spec.program);
         command
@@ -464,6 +487,44 @@ mod tests {
         );
         let result = VerificationPipeline.run_optional(Some(spec)).await;
         assert_eq!(result.status, VerificationStatus::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn policy_root_default_denies_execution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = CommandSpec::new(
+            "cargo",
+            std::iter::empty::<&str>(),
+            std::env::current_dir().expect("cwd"),
+        )
+        .with_policy_root(dir.path());
+        let error = match VerificationPipeline.run_command(spec).await {
+            Err(VerificationError::Denied { code, .. }) => code,
+            other => panic!("expected denied, got {other:?}"),
+        };
+        assert_eq!(error, "CF_POLICY_COMMAND_DENIED");
+    }
+
+    #[tokio::test]
+    async fn policy_root_enforces_program_allowlist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
+        std::fs::write(
+            dir.path().join(".codeforge").join("policy.toml"),
+            "allowed_programs = [\"cargo\"]\n\n[permissions]\nexecute = true\n",
+        )
+        .expect("policy");
+        let spec = CommandSpec::new(
+            "curl",
+            std::iter::empty::<&str>(),
+            std::env::current_dir().expect("cwd"),
+        )
+        .with_policy_root(dir.path());
+        let error = match VerificationPipeline.run_command(spec).await {
+            Err(VerificationError::Denied { code, .. }) => code,
+            other => panic!("expected allow-list denial, got {other:?}"),
+        };
+        assert_eq!(error, "CF_POLICY_COMMAND_DENIED");
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod ai;
 mod config;
 pub mod context;
 pub mod external;
+pub mod policy;
 mod sandbox;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

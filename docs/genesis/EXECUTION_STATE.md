@@ -6,8 +6,8 @@
 
 ## 1. 当前状态
 
-- 阶段：G1（§10 施工序步骤 1–3 已完成；步骤 4「12 工具 + 语言矩阵」、步骤 6 部分证据修复进行中）。
-- 工作树：干净（截至 2026-12-13 提交 `8804a45`）。
+- 阶段：G1（§10 施工序步骤 1–4 已完成；步骤 5「政策层唯一」进行中；步骤 6 部分证据修复进行中）。
+- 工作树：随政策层唯一化提交后转干净。
 - 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` 全绿（`codeforge-mcp` 15、`codeforge-fleet` 13）；clippy `-D warnings` 通过（仅遗留 manifest 级 unused-dependency 警告，属步骤 7 清理项）；`codeforge-mcp.exe` 端到端 stdio smoke 通过。
 
 ## 2. 已落地提交
@@ -22,6 +22,7 @@
 | `a3485b5` | `codeforge-mcp` crate：stdio JSON-RPC 传输、统一信封、策略闸门、12 工具 schema 与业务实现、`build_verification_plan` 公开方法 | §6 十二工具 |
 | `c7a4770` | fleet 证据修复：删除被丢弃的 `_after`、`latest()` 改为按修改时间而非 UUID 字典序 | §7 证据 |
 | `8804a45` | MCP `verification_run` 绑定 `plan_hash`（防计划调包）+ 回归测试 | §7 验证 |
+| （待提交） | 政策层唯一化：政策引擎迁至 `codeforge-protocol`，`run_command` 接入 `Execute`/程序允许列表闸门，`.codeforge.toml` 自定义命令绑定 `policy_root` | §5 CE-02 步骤 5 |
 
 ## 3. §5 修复清单状态
 
@@ -29,7 +30,7 @@
 |---|---|---|
 | undo/路径边界 | ✅ 完成 | workspace `resolve_checked`；transform `resolve_and_validate` 全路径规范化；末段 symlink；历史 id/路径重校验 |
 | 变更/事务 | ✅ 部分 | temp+fsync+rename、条件回滚已完成；**未做**：工作区锁（CM-04）、历史完整性哈希（TX-04）、多文件部分失败恢复（TX-06）→ 步骤 6 |
-| 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；MCP 政策层已落地（`.codeforge/policy.toml` + 环境变量覆盖 + 程序允许列表）；**未做**：`codeql --program` 收紧、CE-08 发布分离 → 步骤 5/7 |
+| 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；政策引擎已唯一化（迁至 `codeforge-protocol`），`VerificationPipeline::run_command` 现按 `policy_root` 重新校验 `Execute` 与程序允许列表；`.codeforge.toml` 自定义命令默认绑定仓库政策（拒绝自授权）；**未做**：`codeql --program` 收紧、CE-08 发布分离 → 步骤 7；CLI/fleet 交互式写/执行仍视为操作者显式授权 |
 | 进程生命周期 | ✅ 部分 | 进程树终止已做；取消令牌贯穿（CN-01…04）未做 → 步骤 6 |
 | 验证判定与误改写 | ✅ 完成 | `accepted()`、Go/C 槽位、format/lint 冒充、GO-PERFORMANCE-001 反例 |
 | 证据（§7） | ✅ 部分 | 丢弃的 `_after`、UUID 字典序 `latest()`、`verification_run` 绑定 `plan_hash` 已修；**未做**：证据未绑定到执行（结构化退出码）、取消/失败/跳过理由入证据 |
@@ -60,7 +61,7 @@
 2. ✅ 修复越界写入/误改写/误判验证/失控执行
 3. ✅ Core API + MCP 工作流（`codeforge-mcp` crate 已落地：传输、信封、策略、12 工具、端到端 smoke）
 4. **进行中**：12 工具 + 语言矩阵（Rust/TS-JS/Python 优先；provenance 标注；`dependency_trace` 已诚实返回 unavailable）
-5. CLI/fleet/desktop 统一业务路径（政策层唯一）
+5. **进行中**：CLI/fleet/desktop 统一业务路径（政策层唯一）——政策引擎已迁至 `codeforge-protocol` 并接入 `run_command` 与 `.codeforge.toml` 命令；交互式入口（CLI 显式命令、fleet `--apply`）视作操作者授权，不重复叠加授权
 6. 验证/证据/取消/恢复（计划指纹、证据哈希、工作区锁、历史哈希、取消令牌）
 7. 删除迁移后重复路径与无用依赖（unused-dependency 警告清单）
 8. 真实客户端验收 + 迁移文档 + RC 交付（v2.0.0-rc.1）
@@ -72,7 +73,7 @@
 
 ## 7. 下一具体动作
 
-1. 12 工具语言矩阵核对：`preview_rule_fix` 的 path 选择器与 `Language::from_extension` 覆盖 Rust/TS-JS/Python；为 `code_search`/`symbol_lookup` 补语言过滤回归。
-2. 步骤 5：CLI/fleet/desktop 统一业务路径——将 MCP 政策层（`.codeforge/policy.toml`）提升为唯一政策来源，删除 fleet 内重复授权逻辑；`diagnostics_run` 的 `engines` 过滤与 fleet 能力矩阵对齐。
-3. 步骤 6：验证/证据/取消——`verification_run` 绑定 `plan_hash` 防计划调包；证据项绑定执行请求；工作区锁（CM-04）；历史完整性哈希（TX-04）；删除 `uuid-lexicographic latest()` 类取最新问题（若存在）。
+1. 步骤 5 收尾：确认桌面端复用 `codeforge-core` → `codeforge-protocol::policy` 无重复授权；`.codeforge.toml` 命令政策闸门的端到端冒烟（默认拒绝 → 授权通过）。
+2. 步骤 6：验证/证据/取消——证据项绑定执行请求（结构化退出码、取消/失败/跳过理由）；工作区锁（CM-04）；历史完整性哈希（TX-04）；取消令牌（CN-01…04）；多文件部分失败回滚（TX-06）。
+3. 步骤 7：删除迁移后重复路径与无用依赖（`toml`/`tracing`/`codeforge-plugin`/`codeforge-scheduler`/`tokio-util`/`codeforge-protocol` 按需核对）；`core::ai` 删除；plugin 废弃移除。
 4. 步骤 8：真实客户端验收记录（BLOCKED 时留脚本）+ `v2.0.0-rc.1` 候选 + Draft PR。
