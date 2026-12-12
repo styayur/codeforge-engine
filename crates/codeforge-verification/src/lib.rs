@@ -149,12 +149,7 @@ impl VerificationPipeline {
 
     pub async fn run_optional(&self, command: Option<CommandSpec>) -> VerificationCheck {
         match command {
-            None => VerificationCheck {
-                status: VerificationStatus::Skipped,
-                message: Some("no verifier configured".to_owned()),
-                duration_ms: None,
-                command: None,
-            },
+            None => VerificationCheck::skipped("no verifier configured"),
             Some(command) => {
                 let command_line = command.command_line();
                 match self.run_command(command).await {
@@ -165,6 +160,8 @@ impl VerificationPipeline {
                             message: Some(summary),
                             duration_ms: Some(result.elapsed.as_millis()),
                             command: Some(command_line),
+                            exit_code: result.exit_code.or(Some(0)),
+                            reason: None,
                         }
                     }
                     Ok(result) => {
@@ -174,14 +171,24 @@ impl VerificationPipeline {
                             message: Some(summary),
                             duration_ms: Some(result.elapsed.as_millis()),
                             command: Some(command_line),
+                            exit_code: result.exit_code,
+                            reason: result.timed_out.then(|| "timeout".to_owned()),
                         }
                     }
-                    Err(error) => VerificationCheck {
-                        status: VerificationStatus::Unavailable,
-                        message: Some(error.to_string()),
-                        duration_ms: None,
-                        command: Some(command_line),
-                    },
+                    Err(error) => {
+                        let reason = match error {
+                            VerificationError::Denied { .. } => "denied",
+                            _ => "unavailable",
+                        };
+                        VerificationCheck {
+                            status: VerificationStatus::Unavailable,
+                            message: Some(error.to_string()),
+                            duration_ms: None,
+                            command: Some(command_line),
+                            exit_code: None,
+                            reason: Some(reason.to_owned()),
+                        }
+                    }
                 }
             }
         }

@@ -35,7 +35,7 @@
 | CM-01…CM-05 并发修改 | pending | 步骤 6 |
 | EV-01 证据写出丢弃 `_after` | done | `write_evidence` 单一 `after` 参数；fleet 测试全绿 |
 | EV-02 最新证据按修改时间而非字典序 | done | `evidence::tests::latest_uses_modification_time_not_lexical_order` |
-| EV-03 证据绑定执行（结构化退出码/取消理由） | pending | 步骤 6 |
+| EV-03 证据绑定执行（结构化退出码/取消理由） | done | `VerificationCheck` 增 `exit_code`/`reason`；`run_optional` 记录退出码与 `timeout`/`denied`/`unavailable` 理由；单测 `compile_failure_is_failed`、`timeout_binds_timeout_reason_and_executes_via_failed_status`、`policy_denial_binds_denied_reason` |
 | VH-01 验证计划防调包（plan_hash） | done | `tools::tests::verification_run_rejects_mismatched_plan_hash` |
 
 ## 2. 12 工具能力矩阵（§6）

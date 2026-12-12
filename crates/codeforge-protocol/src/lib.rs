@@ -813,6 +813,13 @@ pub struct VerificationCheck {
     pub duration_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+    /// Exit code of the executed command. `None` when no process ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Stable outcome token binding the check to an execution: `timeout`,
+    /// `unavailable`, `denied`, or `cancelled`. `None` for a plain run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl VerificationCheck {
@@ -822,6 +829,8 @@ impl VerificationCheck {
             message: None,
             duration_ms: None,
             command: None,
+            exit_code: None,
+            reason: None,
         }
     }
 
@@ -831,6 +840,8 @@ impl VerificationCheck {
             message: Some(message.into()),
             duration_ms: Some(duration_ms),
             command: None,
+            exit_code: Some(0),
+            reason: None,
         }
     }
 
@@ -840,6 +851,8 @@ impl VerificationCheck {
             message: Some(message.into()),
             duration_ms: Some(duration_ms),
             command: None,
+            exit_code: None,
+            reason: None,
         }
     }
 
@@ -849,6 +862,8 @@ impl VerificationCheck {
             message: Some(message.into()),
             duration_ms: None,
             command: None,
+            exit_code: None,
+            reason: Some("unavailable".to_owned()),
         }
     }
 
@@ -858,6 +873,8 @@ impl VerificationCheck {
             message: Some(message.into()),
             duration_ms: None,
             command: None,
+            exit_code: None,
+            reason: Some("skipped".to_owned()),
         }
     }
 }

@@ -1309,6 +1309,8 @@ fn verify_syntax_files(files: &[PathBuf]) -> VerificationCheck {
         message: Some(format!("{} source files parsed successfully", files.len())),
         duration_ms: Some(started.elapsed().as_millis()),
         command: None,
+        exit_code: Some(0),
+        reason: None,
     }
 }
 

@@ -22,7 +22,8 @@
 | `a3485b5` | `codeforge-mcp` crate：stdio JSON-RPC 传输、统一信封、策略闸门、12 工具 schema 与业务实现、`build_verification_plan` 公开方法 | §6 十二工具 |
 | `c7a4770` | fleet 证据修复：删除被丢弃的 `_after`、`latest()` 改为按修改时间而非 UUID 字典序 | §7 证据 |
 | `8804a45` | MCP `verification_run` 绑定 `plan_hash`（防计划调包）+ 回归测试 | §7 验证 |
-| （待提交） | 政策层唯一化：政策引擎迁至 `codeforge-protocol`，`run_command` 接入 `Execute`/程序允许列表闸门，`.codeforge.toml` 自定义命令绑定 `policy_root` | §5 CE-02 步骤 5 |
+| `c58b8fa` | 政策层唯一化：政策引擎迁至 `codeforge-protocol`，`run_command` 接入 `Execute`/程序允许列表闸门，`.codeforge.toml` 自定义命令绑定 `policy_root` | §5 CE-02 步骤 5 |
+| `0dd599e` | 事务历史完整性哈希（TX-04）：记录内规范 JSON SHA-256，`undo`/`history` 加载校验，越界路径仍由路径边界兜底 | §5 TX-04 步骤 6 |
 
 ## 3. §5 修复清单状态
 
@@ -33,7 +34,7 @@
 | 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；政策引擎已唯一化（迁至 `codeforge-protocol`），`VerificationPipeline::run_command` 现按 `policy_root` 重新校验 `Execute` 与程序允许列表；`.codeforge.toml` 自定义命令默认绑定仓库政策（拒绝自授权）；**未做**：`codeql --program` 收紧、CE-08 发布分离 → 步骤 7；CLI/fleet 交互式写/执行仍视为操作者显式授权 |
 | 进程生命周期 | ✅ 部分 | 进程树终止已做；取消令牌贯穿（CN-01…04）未做 → 步骤 6 |
 | 验证判定与误改写 | ✅ 完成 | `accepted()`、Go/C 槽位、format/lint 冒充、GO-PERFORMANCE-001 反例 |
-| 证据（§7） | ✅ 部分 | 丢弃的 `_after`、UUID 字典序 `latest()`、`verification_run` 绑定 `plan_hash` 已修；**未做**：证据未绑定到执行（结构化退出码）、取消/失败/跳过理由入证据 |
+| 证据（§7） | ✅ 部分 | 丢弃的 `_after`、UUID 字典序 `latest()`、`verification_run` 绑定 `plan_hash`、**结构化退出码/取消理由绑定执行（EV-03）**已修；**未做**：取消令牌（CN-01…04）贯穿到下钻字段、多文件部分失败恢复 |
 
 ## 4. 关键决策（D-01…D-15 已由施工接管）
 

@@ -12,6 +12,7 @@ async fn missing_executable_is_unavailable() {
     );
     let result = VerificationPipeline.run_optional(Some(spec)).await;
     assert_eq!(result.status, VerificationStatus::Unavailable);
+    assert_eq!(result.reason.as_deref(), Some("unavailable"));
 }
 
 #[tokio::test]
@@ -42,4 +43,48 @@ async fn compile_failure_is_failed() {
         .timeout(Duration::from_secs(30));
     let result = VerificationPipeline.run_optional(Some(spec)).await;
     assert_eq!(result.status, VerificationStatus::Failed);
+    assert!(
+        result.exit_code.is_some(),
+        "a failed execution must record its exit code, got {:?} ({:?})",
+        result.exit_code,
+        result.message
+    );
+}
+
+#[tokio::test]
+async fn policy_denial_binds_denied_reason() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let spec = CommandSpec::new(
+        "cargo",
+        std::iter::empty::<&str>(),
+        std::env::current_dir().expect("cwd"),
+    )
+    .with_policy_root(temp.path());
+    let result = VerificationPipeline.run_optional(Some(spec)).await;
+    assert_eq!(result.status, VerificationStatus::Unavailable);
+    assert_eq!(result.reason.as_deref(), Some("denied"));
+    assert!(
+        result
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("CF_POLICY_COMMAND_DENIED"))
+    );
+}
+
+#[tokio::test]
+async fn timeout_binds_timeout_reason_and_executes_via_failed_status() {
+    let cwd = std::env::current_dir().expect("cwd");
+    #[cfg(windows)]
+    let spec = CommandSpec::new(
+        "powershell",
+        ["-NoProfile", "-Command", "Start-Sleep -Seconds 5"],
+        cwd,
+    )
+    .timeout(Duration::from_millis(100));
+    #[cfg(unix)]
+    let spec = CommandSpec::new("sh", ["-c", "sleep 5"], cwd).timeout(Duration::from_millis(100));
+
+    let result = VerificationPipeline.run_optional(Some(spec)).await;
+    assert_eq!(result.status, VerificationStatus::Failed);
+    assert_eq!(result.reason.as_deref(), Some("timeout"));
 }
