@@ -6,9 +6,9 @@
 
 ## 1. 当前状态
 
-- 阶段：G1（§10 施工序的步骤 1–2 已完成；步骤 3「Core API + MCP 工作流」进行中）。
-- 工作树：干净（截至 2026-12-13 提交 `d6d0db1`）。
-- 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` → 88 passed / 3 ignored / 0 failed；clippy `-D warnings` 通过（仅遗留 manifest 级 unused-dependency 警告，属步骤 7 清理项）。
+- 阶段：G1（§10 施工序步骤 1–3 已完成；步骤 4「12 工具 + 语言矩阵」进行中）。
+- 工作树：干净（截至 2026-12-13 提交 `a3485b5`）。
+- 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` 全绿（`codeforge-mcp` 15 passed）；clippy `-D warnings` 通过（仅遗留 manifest 级 unused-dependency 警告，属步骤 7 清理项）；`codeforge-mcp.exe` 端到端 stdio smoke（initialize / tools/list / tools/call / 策略拒绝 / 未知工具）通过。
 
 ## 2. 已落地提交
 
@@ -19,6 +19,7 @@
 | `f0cb7a9` | 验证闸门收紧（`accepted()`）、槽位语义修正、进程树终止 | R-06/R-04 部分 |
 | `ecf227f` | GO-PERFORMANCE-001 仅精确 `>= 0` 才重写 + 反例回归 | R-08 |
 | `d6d0db1` | 子进程环境允许列表（默认清空继承）、禁用工作区内可执行发现、拒绝越界 cwd | R-03 |
+| `a3485b5` | `codeforge-mcp` crate：stdio JSON-RPC 传输、统一信封、策略闸门、12 工具 schema 与业务实现、`build_verification_plan` 公开方法 | §6 十二工具 |
 
 ## 3. §5 修复清单状态
 
@@ -26,7 +27,7 @@
 |---|---|---|
 | undo/路径边界 | ✅ 完成 | workspace `resolve_checked`；transform `resolve_and_validate` 全路径规范化；末段 symlink；历史 id/路径重校验 |
 | 变更/事务 | ✅ 部分 | temp+fsync+rename、条件回滚已完成；**未做**：工作区锁（CM-04）、历史完整性哈希（TX-04）、多文件部分失败恢复（TX-06）→ 步骤 6 |
-| 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；**未做**：CE-02 程序允许列表、`codeql --program` 收紧、CE-08 发布分离 → 步骤 3/5 |
+| 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；MCP 政策层已落地（`.codeforge/policy.toml` + 环境变量覆盖 + 程序允许列表）；**未做**：`codeql --program` 收紧、CE-08 发布分离 → 步骤 5/7 |
 | 进程生命周期 | ✅ 部分 | 进程树终止已做；取消令牌贯穿（CN-01…04）未做 → 步骤 6 |
 | 验证判定与误改写 | ✅ 完成 | `accepted()`、Go/C 槽位、format/lint 冒充、GO-PERFORMANCE-001 反例 |
 
@@ -54,8 +55,8 @@
 
 1. ✅ 恢复基线/关键决策
 2. ✅ 修复越界写入/误改写/误判验证/失控执行
-3. **进行中**：Core API + MCP 工作流（`codeforge-mcp` 新 crate；12 工具按能力矩阵分批接入；只读工具先行，Write/Execute 默认拒绝）
-4. 12 工具 + 语言矩阵（Rust/TS-JS/Python 优先；provenance 标注）
+3. ✅ Core API + MCP 工作流（`codeforge-mcp` crate 已落地：传输、信封、策略、12 工具、端到端 smoke）
+4. **进行中**：12 工具 + 语言矩阵（Rust/TS-JS/Python 优先；provenance 标注；`dependency_trace` 已诚实返回 unavailable）
 5. CLI/fleet/desktop 统一业务路径（政策层唯一）
 6. 验证/证据/取消/恢复（计划指纹、证据哈希、工作区锁、历史哈希、取消令牌）
 7. 删除迁移后重复路径与无用依赖（unused-dependency 警告清单）
@@ -68,7 +69,7 @@
 
 ## 7. 下一具体动作
 
-1. 新建 `crates/codeforge-mcp`：JSON-RPC 2.0 stdio 传输 + `initialize`/`ping`/`tools/list`/`tools/call`/`notifications/cancelled`。
-2. 先实现只读工具：`project_inspect`、`code_search`、`symbol_lookup`、`impact_analyze`、`diagnostics_run`（内置规则）、`verification_plan`，统一信封 + capability + 截断标记。
-3. 再实现 `change_preview`/`change_apply`/`verification_run`/`evidence_export`/`project_map`/`dependency_trace`（后者以 `unavailable` 显式返回）。
-4. 每完成一个工具即补单测；政策层先以「默认拒绝 Write/Execute + 环境变量授权」实现。
+1. 12 工具语言矩阵核对：`preview_rule_fix` 的 path 选择器与 `Language::from_extension` 覆盖 Rust/TS-JS/Python；为 `code_search`/`symbol_lookup` 补语言过滤回归。
+2. 步骤 5：CLI/fleet/desktop 统一业务路径——将 MCP 政策层（`.codeforge/policy.toml`）提升为唯一政策来源，删除 fleet 内重复授权逻辑；`diagnostics_run` 的 `engines` 过滤与 fleet 能力矩阵对齐。
+3. 步骤 6：验证/证据/取消——`verification_run` 绑定 `plan_hash` 防计划调包；证据项绑定执行请求；工作区锁（CM-04）；历史完整性哈希（TX-04）；删除 `uuid-lexicographic latest()` 类取最新问题（若存在）。
+4. 步骤 8：真实客户端验收记录（BLOCKED 时留脚本）+ `v2.0.0-rc.1` 候选 + Draft PR。

@@ -1,8 +1,8 @@
 # 验收矩阵（ACCEPTANCE_MATRIX）
 
-> 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `in-progress` / `pending` / `blocked`。
+> 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（HEAD `d6d0db1`，分支 `genesis/g1-implementation`）。
+> 更新于 2026-12-13（HEAD `a3485b5`，分支 `genesis/g1-implementation`）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 
@@ -23,7 +23,7 @@
 | TX-05 历史路径重校验 | done | transform `undo` |
 | TX-06 多文件部分失败回滚 | pending | 步骤 6（需故障注入测试） |
 | CE-01 参数数组、无 shell | done | `Command::new` 设计；verification 从不调用 shell |
-| CE-02 程序允许列表/显式授权 | in-progress | 政策层步骤 3 |
+| CE-02 程序允许列表/显式授权 | in-progress | MCP 政策层已含允许列表（单测 `policy_file_grants_and_program_allowlist_filters`）；core 命令执行路径未接入政策层 → 步骤 5 |
 | CE-03 禁止工作区内可执行发现 | done | `discover_tools`/`ToolAdapter::discover` 仅 PATH |
 | CE-04 环境允许列表、默认清空 | done | `run_command` `env_clear` + `inherited_environment_allowlist`；测试 `child_environment_is_limited_to_allowlist_and_explicit_entries` |
 | CE-05 cwd 必须工作区内 | done（config 层） | `config::command` 拒绝绝对/父级 cwd |
@@ -36,27 +36,29 @@
 
 ## 2. 12 工具能力矩阵（§6）
 
+> 全部 12 工具已于 `a3485b5` 登录 `codeforge-mcp`。`done` = 有单测/端到端证据；`impl` = 业务实现完整、经 stdio smoke 验证但缺专用单测。`dependency_trace` 按设计返回 `unavailable`（无编译器级 import 解析）。
+
 | 工具 | 状态 | 说明 |
 |---|---|---|
-| project_inspect | pending | 只读，首批 |
-| project_map | pending | 启发式 + provenance |
-| code_search | pending | 文本/正则，首批 |
-| symbol_lookup | pending | `heuristic` provenance，首批 |
-| dependency_trace | pending | 当前必须以 `unavailable` 返回 |
-| impact_analyze | pending | 符号名精确匹配 + `ambiguous` |
-| diagnostics_run | pending | 内置规则 `Analyze`，外部 `Execute` |
-| change_preview | pending | 阻塞项已解除（边界/事务），可暴露 |
-| change_apply | pending | 阻塞项已解除，需政策层 |
-| verification_plan | pending | 首批 |
-| verification_run | pending | 阻塞项已解除（进程树/accepted） |
-| evidence_export | pending | 哈希与结构化退出码步骤 6 |
+| project_inspect | done | 单测 `project_inspect_reports_languages`；stdio smoke 实数据（语言/工具链/VCS） |
+| project_map | impl | 目录启发式分组；空边显式告警 `CF_NO_IMPORT_RESOLUTION` |
+| code_search | done | 单测 `code_search_finds_literal_match`；文本/正则均可 |
+| symbol_lookup | impl | `SourceGraph` 字面匹配 + `heuristic` provenance |
+| dependency_trace | done | 单测 `dependency_trace_reports_unavailable_honestly`（`CF_ANALYSIS_UNAVAILABLE`） |
+| impact_analyze | impl | 符号名精确边 + `related_tests`/`partial` |
+| diagnostics_run | impl | 内置规则 = `Analyze`；`include_external` = `Execute`；引擎未能静默吞掉 |
+| change_preview | impl | `edits`/`rule_fix` 预览 + preview_id（TTL/容量限制） |
+| change_apply | done | 单测 `change_apply_is_denied_by_default_policy`；事务 via `apply_preview` + before/after 哈希 |
+| verification_plan | impl | `plan_hash` + PATH 探测（不声称未装编译器） |
+| verification_run | impl | `Execute` 门控；skipped/unavailable 不计通过 |
+| evidence_export | impl | JSON/SARIF/Markdown；哈希标注 `unverified`（指纹≠签名） |
 
 ## 3. 端到端 Agent 验收（§8 8 场景）
 
 | 场景 | 状态 | 备注 |
 |---|---|---|
-| 项目视图→查询→诊断 | pending | — |
-| 变更预览→授权→应用 | pending | — |
+| 项目视图→查询→诊断 | in-progress | stdio smoke 已覆盖 initialize/tools/list/project_inspect + 策略拒绝；code_search/诊断真实调用未纳入 smoke |
+| 变更预览→授权→应用 | in-progress | `change_apply` 默认拒绝已验证；预览→授权→应用全链未跑 |
 | 应用→验证→证据导出 | pending | — |
 | 真实客户端交互 | blocked | 本地无真实 MCP 客户端时，提供可复现脚本并标 `blocked`；不把模拟调用记为通过 |
 
@@ -74,3 +76,4 @@
 ## 5. 未验证 → 不得记为通过
 
 - 真实 Agent 客户端交互、MRTR 审批流、Windows symlink/junction 实测、进程残留实发率、`.codeforge.toml` 真实触发面。
+- 12 工具中 `project_map`/`symbol_lookup`/`impact_analyze`/`diagnostics_run`/`change_preview`/`verification_plan`/`verification_run`/`evidence_export` 缺专用单测（仅 stdio smoke 层面验证），不记为完整验收通过。
