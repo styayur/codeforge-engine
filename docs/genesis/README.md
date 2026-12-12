@@ -1,0 +1,74 @@
+# CodeForge Genesis — G0 架构重置
+
+> 状态：**G0 设计提案，未实现**。本目录所有文档描述的是**目标架构与审计结论**，不是当前实现。
+> 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。
+> 本轮**零代码变更**：未改代码、未删模块、未改公共 API、未改 tag/release、未升级依赖、未改许可证。
+
+## 1. 这套文档解决什么问题
+
+1. 用源码与测试证据说明**现状真实能力**与**宣称能力**的差距。
+2. 给出可执行、可审查的**目标架构**（六层单向分层）与**模块映射**。
+3. 给出**Agent 接口**（Core API 优先、MCP 为首选外部适配器）的可实现规格。
+4. 给出可转化为测试的**安全、验证、证据**模型。
+5. 给出 G0–G5 **路线图、迁移计划、验收标准、风险与待决策项**。
+
+## 2. 阅读顺序
+
+| 顺序 | 文档 | 作用 |
+|---|---|---|
+| 1 | [PRODUCT_POSITIONING.md](PRODUCT_POSITIONING.md) | 定位、职责边界、非目标 |
+| 2 | [DEPENDENCY_GRAPH.md](DEPENDENCY_GRAPH.md) | 现状依赖边（实证）、死边与重复边、目标分层约束 |
+| 3 | [MODULE_MAP.md](MODULE_MAP.md) | 现状 crate 清单与判定、目标模块映射、拆分依据、废弃/接入决策 |
+| 4 | [ARCHITECTURE.md](ARCHITECTURE.md) | 六层架构与每个模块的职责/输入/输出/依赖/生命周期/错误 |
+| 5 | [AGENT_INTERFACE.md](AGENT_INTERFACE.md) | 统一信封、权限等级、12 个工具规格、CLI/MCP 映射、阻塞缺口 |
+| 6 | [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md) | MCP 协议事实（2026-07-28）、分层证明、命名与 Schema 约定、决策点 |
+| 7 | [SECURITY_MODEL.md](SECURITY_MODEL.md) | 威胁模型、六级权限、路径边界、命令执行、隔离、取消、事务、并发、脱敏、注入 |
+| 8 | [VERIFICATION_MODEL.md](VERIFICATION_MODEL.md) | 证据类别、验证器、计划、执行、结果、判定语义 |
+| 9 | [EVIDENCE_MODEL.md](EVIDENCE_MODEL.md) | 记录模型、哈希链、来源、关联 ID、脱敏、导出校验 |
+| 10 | [MIGRATION_PLAN.md](MIGRATION_PLAN.md) | 阶段化迁移动作、门禁、兼容策略、依赖图门禁 |
+| 11 | [ROADMAP.md](ROADMAP.md) | G0–G5 目标/交付物/依赖/技术选择/测试/验收/风险/非目标 |
+| 12 | [ACCEPTANCE_CRITERIA.md](ACCEPTANCE_CRITERIA.md) | G0 十项验收对照、本轮实际执行的验证、交叉一致性检查 |
+| 13 | [RISKS.md](RISKS.md) | 风险登记、待用户决策项、未验证假设、风险处置规则 |
+
+决策记录（ADR）：
+
+- [adr/ADR-0001-product-boundary.md](adr/ADR-0001-product-boundary.md) — 产品边界
+- [adr/ADR-0002-core-architecture.md](adr/ADR-0002-core-architecture.md) — 六层单向分层与协议版本化
+- [adr/ADR-0003-agent-interface.md](adr/ADR-0003-agent-interface.md) — Core API 优先、MCP 为适配器
+- [adr/ADR-0004-security-model.md](adr/ADR-0004-security-model.md) — 权限、边界、命令执行、取消、事务
+- [adr/ADR-0005-evidence-model.md](adr/ADR-0005-evidence-model.md) — 证据类别不可折叠、完整性、可追溯
+
+## 3. 文档约定
+
+- **“现状缺口（已验证）”**：均附 `crate/path:line`，可回溯到源码。
+- **“未验证事项”**：每份文档单列；不得在验收中记为通过。
+- **“待决策”**：集中在 [RISKS.md](RISKS.md) §2；未决策前文档保持待决策状态。
+- 规则编号命名空间：安全 `PB/CE/CN/TX/CM/EV/SR/PI`；验证 `VC/VP/VX/VG/VR`；证据 `ER/EP/EVT`。
+- 目标模块名在全部文档中保持一致（见 ACCEPTANCE_CRITERIA §4）。
+
+## 4. 与既有 `docs/` 的关系
+
+- 既有 `docs/`（如 `docs/ARCHITECTURE.md`、`docs/EVIDENCE_MODEL.md`、`docs/VERIFICATION.md`、`docs/SECURITY.md`、`docs/protocol.md`、`docs/FLEET.md`）描述**当前实现**；本目录为 **G0 提案**。
+- 本轮**未修改**任何既有文档。审计发现的文档与代码不一致项记录在 [RISKS.md](RISKS.md) R-15，修正需授权。
+- 仓库根 `agents.md` 已声明 CodeForge 集成在活跃仓库中退役；本目录不引入任何 CodeForge PR/主干/发布检查。
+
+## 5. 本轮验证的实际状态（摘要）
+
+| 项 | 状态 |
+|---|---|
+| `cargo fmt --all -- --check` | exit 0 |
+| windows-gnu 目标 clippy（排除 desktop，`-D warnings`） | exit 0 |
+| windows-gnu 目标 test（排除 desktop） | exit 0；84 passed / 0 failed / 1 ignored |
+| MSVC 目标（含 desktop） | **未执行（本机无 MSVC 工具链）** |
+| 桌面端 `pnpm install` / `pnpm build` | 均 exit 0（详见 [ACCEPTANCE_CRITERIA.md](ACCEPTANCE_CRITERIA.md) §2.1） |
+| `cargo audit` / `gitleaks` / CodeQL | 未执行（属 CI 安全工作流） |
+
+> 以上为本机证据，**不等于 CI 证据**；平台特定用例必须在对应 runner 上执行。
+> 本机 `HEAD`（`b52f325`）落后基线 1 个提交；`crates/` 与基线**无差异**，工作流与 `Cargo.lock` 引用已对 `origin/main` 复核，差异与影响见 [ACCEPTANCE_CRITERIA.md](ACCEPTANCE_CRITERIA.md) §2.2。
+
+## 6. 本轮不做的事
+
+- 不重写核心代码、不删除现有模块、不修改公共 API。
+- 不修改 Stable Tag 或 Release、不合并 PR、不发布版本。
+- 不做大规模依赖升级、不改变许可证。
+- **不开始 G1**：G0 完成后等待下一阶段授权。

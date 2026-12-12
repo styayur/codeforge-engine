@@ -1,0 +1,205 @@
+# 安全模型（SECURITY_MODEL）
+
+> 状态：G0 设计提案。**所有“现状缺口”均为已验证的源码事实**，修复属 G1 范围，本轮不改代码。
+> 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。
+
+## 1. 威胁模型
+
+| 威胁 | 说明 | 现状 |
+|---|---|---|
+| T1 路径越界 | 通过 `..`、绝对路径、UNC、长路径写出工作区 | **存在缺口** |
+| T2 符号链接逃逸 | 工作区内符号链接指向外部，写入被跟随 | **存在缺口** |
+| T3 未授权写入 | 未经授权修改工作区 | 部分（CLI 需 `--apply`，无策略层） |
+| T4 高危命令执行 | 执行仓库声明或调用方指定的任意程序 | **存在缺口**（`.codeforge.toml` 任意命令、`codeql --program`） |
+| T5 进程逃逸/残留 | 超时或取消后子进程/孙进程继续运行 | **存在缺口** |
+| T6 事务损坏 | 崩溃或并发修改导致工作区处于中间状态 | **存在缺口** |
+| T7 证据伪造/丢失 | 证据无完整性校验，可被静默修改 | **存在缺口** |
+| T8 秘密泄漏 | 证据、报告、日志包含凭据 | 未验证（无脱敏机制） |
+| T9 提示注入 | 源码、注释、工具输出、文件名被当作指令 | 需在协议层声明（Agent 侧不可信） |
+| T10 资源耗尽 | 无上限的解析、图构建、输出采集 | 部分（有 8 MiB/16 MiB/250 条等上限，但无统一预算） |
+
+## 2. 操作权限等级
+
+| 等级 | 允许动作 | 默认策略 |
+|---|---|---|
+| `Read` | 读取工作区文件、元数据、git 只读状态 | 允许 |
+| `Analyze` | 只读分析（解析、建图、检索、内置规则） | 允许（受资源预算约束） |
+| `Prepare` | 生成补丁/计划/草稿，**不写盘、不启动进程** | 允许 |
+| `Write` | 经事务修改工作区文件 | **默认拒绝** |
+| `Execute` | 启动外部进程 | **默认拒绝** |
+| `Publish` | 工作区外可见副作用（git push、PR、导出到外部路径、网络） | **默认拒绝** |
+
+### 2.1 判定规则
+
+1. 每个工具声明**所需最高等级**；实际所需等级由参数决定（例如 `diagnostics_run` 启用外部引擎时升级为 `Execute`）。
+2. 判定必须在**任何副作用之前**完成；拒绝时不得产生写盘、进程或证据写入。
+3. 授权来源必须可追溯并写入证据（谁、何时、以何种方式授权）。
+4. 授权**不跨调用继承**（无隐式会话）；句柄不是能力凭证。
+5. `Publish` 必须单独授权，不得由 `Write` 或 `Execute` 隐含。
+
+### 2.2 授权来源（待决策）
+
+| 方案 | 优点 | 缺点 |
+|---|---|---|
+| A. 策略文件（`.codeforge/policy.toml`） | 可审计、可版本化 | 仓库内文件可被修改，需签名或只读来源 |
+| B. 启动参数 / 环境变量 | 简单、进程级 | 无法逐次审批 |
+| C. 逐次审批（MCP `input_required` / CLI 交互） | 最安全 | 自动化场景需降级 |
+| D. 组合（默认 A + 高危用 C） | 覆盖自动化与人工 | 实现复杂度高 |
+
+> 建议 D，但需用户确认（见 [RISKS.md](RISKS.md) 决策点）。
+
+## 3. Workspace Boundary 与路径校验
+
+### 3.1 规则（必须实现）
+
+| 编号 | 规则 | 测试用例 |
+|---|---|---|
+| PB-01 | 拒绝绝对路径输入（必须为工作区相对路径） | `apply` 传入 `/etc/passwd` → `CF_PATH_ESCAPE` |
+| PB-02 | 拒绝包含 `..` 组件的路径 | `../../x` → `CF_PATH_ESCAPE` |
+| PB-03 | 规范化后必须位于 `root` 的规范化前缀内 | 规范化后越界 → `CF_PATH_ESCAPE` |
+| PB-04 | 逐级解析符号链接后重新校验（含末段） | 工作区内 symlink 指向外部 → `CF_SYMLINK_ESCAPE` |
+| PB-05 | Windows：大小写不敏感比较 + UNC/长路径处理 | `C:\WS` vs `c:\ws` 视为同一；`\\?\` 前缀处理 |
+| PB-06 | 拒绝 Windows 保留设备名（`CON`、`NUL`、`COM1`…） | 写入 `NUL` → 拒绝 |
+| PB-07 | 所有读写 API 必须接受 `WorkspacePath` 类型，不接受裸 `Path` | 编译期/类型层面约束 + 审计测试 |
+| PB-08 | 历史/缓存/报告等落盘路径同样受边界约束 | 篡改 `.codeforge/history/*.json` 中的路径 → 拒绝 |
+
+### 3.2 现状缺口（已验证）
+
+| 缺口 | 证据 | 严重度 |
+|---|---|---|
+| `workspace` 层 `resolve`/`read_text`/`refresh_file` 无边界校验与规范化 | `crates/codeforge-workspace/src/lib.rs:190-233` | 高 |
+| `transform::resolve_and_validate` 只 canonicalize **父目录**，末段符号链接可逃逸 | `crates/codeforge-transform/src/lib.rs:284-301` | 高 |
+| `undo` 直接 `workspace_root.join(&file.path)`，路径来自磁盘 JSON，`load_history` 只校验 id | `transform/src/lib.rs:229,237,312-326` | **严重**（篡改历史文件可导致越界写入） |
+| 遍历层 `follow_links(false)` 但读取/写入层不复核 | `workspace/src/lib.rs:141` vs `:190-233` | 中 |
+| Windows 大小写未处理（`strip_prefix` 区分大小写） | `workspace/src/lib.rs:235-238` | 中 |
+| SARIF 导入仅对绝对路径做符号链接校验 | `crates/codeforge-core/src/external.rs:261-312` | 中 |
+
+## 4. 命令执行策略
+
+| 编号 | 规则 | 测试用例 |
+|---|---|---|
+| CE-01 | 只允许参数数组执行，禁止 shell 拼接 | 命令含 `;`、`&&`、`|` 不被解释为管道 |
+| CE-02 | 程序必须来自允许列表（策略配置）或显式授权 | 未授权程序 → `CF_POLICY_COMMAND_DENIED` |
+| CE-03 | 禁止从工作区内发现可执行文件并执行（`node_modules/.bin`、`venv`、`tools`） | 工作区植入同名可执行文件不被执行 |
+| CE-04 | 环境变量采用允许列表；默认清空 | 凭据类变量不传递给子进程 |
+| CE-05 | `cwd` 必须在工作区内 | 越界 cwd → 拒绝 |
+| CE-06 | 超时与输出上限必填 | 缺失时使用安全默认值并记录 |
+| CE-07 | 取消必须终止**整个进程树** | 杀掉父进程后孙进程不残留 |
+| CE-08 | `Execute` 与 `Publish` 分离：git push/PR 需 `Publish` | `fleet --open-pr` 未授权 → 拒绝 |
+
+### 4.1 现状缺口（已验证）
+
+| 缺口 | 证据 |
+|---|---|
+| 工作区内可执行文件发现（`node_modules/.bin`、`venv`、`.venv`、`tools`） | `crates/codeforge-engines/src/tools.rs:363-382` |
+| `.codeforge.toml` 任意命令被执行（来自被打开仓库） | `crates/codeforge-core/src/config.rs:34-54` → `verification/src/lib.rs:178` |
+| `codeql --program` 执行调用方指定的任意程序 | `crates/codeforge-cli/src/main.rs:461` |
+| git 写操作（`switch -c`/`add`/`commit`/`push`）无 dry-run、无确认、无回滚 | `crates/codeforge-git/src/lib.rs:100,117,127,133` |
+| git `discover` 同步阻塞且无超时 | `codeforge-git/src/lib.rs:58` |
+| 超时只杀直接子进程（代码注释自认） | `crates/codeforge-verification/src/lib.rs:217-219` |
+| 外部引擎失败被静默吞掉 | `crates/codeforge-core/src/lib.rs:679,710` |
+| 桌面端默认启用外部引擎 | `apps/desktop/src/App.tsx:154,214`（`runReview(false, true)`） |
+
+## 5. 进程隔离适配器
+
+设计：定义 `IsolationAdapter` 端口，按平台提供实现，**能力必须显式声明**：
+
+| 级别 | 语义 | 平台实现 | 现状 |
+|---|---|---|---|
+| `none` | 仅超时 + 杀进程树 | 通用 | 当前接近此级（且杀不干净） |
+| `process_group` | 进程组 / Windows Job Object | POSIX `setpgid` + `killpg`；Windows Job Object | **未实现** |
+| `sandbox` | 文件系统/网络限制 | 平台相关（Windows AppContainer、Linux namespaces、macOS sandbox-exec） | **未实现** |
+
+规则：工具输出必须声明当前隔离级别；`Execute` 级工具在 `none` 级别下必须在结果中标注 `isolation: "none"`，不得暗示沙箱保护。
+
+## 6. 取消
+
+| 编号 | 规则 | 测试用例 |
+|---|---|---|
+| CN-01 | 取消令牌贯穿 L1–L5（解析、建图、遍历、进程） | 取消后 200ms 内停止且无残留进程 |
+| CN-02 | 取消后不得再产生副作用（写盘、提交、推送） | 取消与写入竞态下不产生部分写入 |
+| CN-03 | 取消必须返回 `kind: "cancelled"`，不得返回成功或失败 | 断言错误类型 |
+| CN-04 | 取消后仍需记录证据（已执行部分） | 证据含 `cancelled: true` 与已完成步骤 |
+
+现状缺口：`codeforge-scheduler` 全仓零引用（已验证），其取消仅在启动前检查（`crates/codeforge-scheduler/src/lib.rs:240-241`），超时为 drop future（`:243-246`），无进程组 kill；提交通道 `mpsc::unbounded_channel()`（`:165`）无背压。
+
+## 7. 事务完整性
+
+| 编号 | 规则 | 测试用例 |
+|---|---|---|
+| TX-01 | 写入必须 `temp + fsync + rename`（原子替换） | 写入中途 kill -9 后文件为旧内容或新内容，无中间态 |
+| TX-02 | 写入前校验 `before_hash`；写入后复核 | 并发修改 → `CF_CHANGE_STALE_PREVIEW` |
+| TX-03 | 校验与写入之间的竞态必须最小化（先写临时文件，再复核哈希，再 rename） | 并发修改场景不覆盖用户改动 |
+| TX-04 | 历史记录必须含完整性哈希（内容 + 路径 + 时间） | 篡改历史 → 检测并拒绝 |
+| TX-05 | 历史记录中的路径必须重新做边界校验 | 越界路径 → `CF_PATH_ESCAPE` |
+| TX-06 | 事务要么全部应用要么全部回滚；回滚失败必须报告并保留现场 | 模拟第二个文件写入失败 |
+| TX-07 | 事务记录不得明文保存完整源码（或必须标注敏感度并支持脱敏） | 证据导出时按脱敏规则处理 |
+
+现状缺口（已验证）：写入非原子（`transform/src/lib.rs:208,238`），无 `sync_all`/fsync（全仓无匹配）；仅全文件 SHA-256 比对，无 mtime、无锁（`:178-183`）；先写历史再写文件（`:205`），中途崩溃后 `undo` 因哈希不符返回 `UndoConflict`（`:231-233`），无恢复路径；历史含完整前后源码（`protocol/src/lib.rs:1544-1550`），无加密/脱敏/完整性哈希；`undo` 成功后删除历史（`:250`），无审计留痕。
+
+## 8. 并发修改检测
+
+| 编号 | 规则 |
+|---|---|
+| CM-01 | 预览时记录每个文件的 `before_hash`（内容哈希） |
+| CM-02 | 应用前重新读取并比对；不一致 → `CF_CHANGE_STALE_PREVIEW` |
+| CM-03 | 写入后复核 `after_hash`；不一致 → 标记事务异常并保留现场 |
+| CM-04 | 同一工作区的并发事务必须串行化（工作区级锁） |
+| CM-05 | 检测到外部修改时不得自动重试覆盖 |
+
+现状：仅 CM-01/CM-02 部分实现（`transform/src/lib.rs:107,178-183`），存在 TOCTOU；无锁、无 CM-03/04/05。
+
+## 9. 证据来源与完整性
+
+| 编号 | 规则 |
+|---|---|
+| EV-01 | 每条证据含：命令 argv、cwd、env 摘要、退出码、耗时、输出哈希、工具版本、时间、`request_id` |
+| EV-02 | 证据写入后不可变；追加式存储 |
+| EV-03 | 证据包含前序哈希（哈希链）或清单签名 |
+| EV-04 | 导出时校验完整性并标注 `verified` / `unverified` |
+| EV-05 | 证据必须可关联到 `request_id` 与 `transaction_id` |
+
+现状缺口（已验证）：`EvidenceBundle` 无哈希/签名（`protocol/src/lib.rs:1335-1355`），全仓无哈希链（grep `prev_hash|hash_chain|signature|tamper|merkle` 无匹配）；`VerificationCheck`（`:806-814`）无结构化 `exit_code`/工具版本/cwd/env/输出哈希，退出码仅以自由文本出现在 message（`verification/src/lib.rs:262-281`，截断 500 字符）；`fleet` 证据落盘为 temp+rename 但无 fsync（`crates/codeforge-fleet/src/evidence.rs:256-274`）。
+
+## 10. 秘密脱敏
+
+| 编号 | 规则 |
+|---|---|
+| SR-01 | 证据、日志、报告在落盘与导出前经过脱敏管道 |
+| SR-02 | 默认脱敏：环境变量值（凭据类键名）、命令行中的 `--token`/`--password` 类参数、输出中的高熵串与已知凭据模式 |
+| SR-03 | 脱敏规则与命中数必须记录在证据中（不记录原值） |
+| SR-04 | 原始输出仅在显式授权（`Execute`+ 审计）下保留，且标注敏感度 |
+
+现状：**无任何脱敏机制**（未检索到实现）。报告可包含路径、源码与工具输出（`README.md:144-146` 已声明风险）。
+
+## 11. 提示注入与不可信数据
+
+| 编号 | 规则 |
+|---|---|
+| PI-01 | 源码、注释、文件名、目录名、工具输出、SARIF 导入内容一律视为**不可信数据** |
+| PI-02 | 工具描述与 `annotations` 不得由工作区内容影响 |
+| PI-03 | 结果中的代码片段必须以数据形式返回，不得拼接为指令文本 |
+| PI-04 | 外部 SARIF 导入必须受大小/条数/步骤上限约束（现状已实现：16 MiB / 10,000 findings / 100,000 steps） |
+
+## 12. 可转化为测试的安全验收清单
+
+| 类别 | 必测用例 |
+|---|---|
+| 路径 | PB-01…PB-08（8 条） |
+| 命令 | CE-01…CE-08（8 条） |
+| 取消 | CN-01…CN-04（4 条） |
+| 事务 | TX-01…TX-07（7 条） |
+| 并发 | CM-01…CM-05（5 条） |
+| 证据 | EV-01…EV-05（5 条） |
+| 脱敏 | SR-01…SR-04（4 条） |
+| 注入 | PI-01…PI-04（4 条） |
+| 权限 | 六等级默认拒绝 + 授权可追溯 + 拒绝无副作用（≥6 条） |
+
+平台特定用例（符号链接、UNC、长路径、Job Object）必须在 Windows 与 Linux 各自运行，不得用单一平台结果代替。
+
+## 13. 未验证事项
+
+- 未构造 PoC 验证 `undo` 越界写入（基于 `Path::join` 语义与代码路径的静态判断）。
+- 未实测 Windows 符号链接/junction 逃逸、UNC、长路径行为。
+- 未验证进程树残留的实际发生率。
+- 未评估 `.codeforge.toml` 任意命令在真实仓库中的触发面（需要真实仓库样本）。
