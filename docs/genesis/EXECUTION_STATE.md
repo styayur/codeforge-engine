@@ -25,6 +25,7 @@
 | `c58b8fa` | 政策层唯一化：政策引擎迁至 `codeforge-protocol`，`run_command` 接入 `Execute`/程序允许列表闸门，`.codeforge.toml` 自定义命令绑定 `policy_root` | §5 CE-02 步骤 5 |
 | `0dd599e` | 事务历史完整性哈希（TX-04）：记录内规范 JSON SHA-256，`undo`/`history` 加载校验，越界路径仍由路径边界兜底 | §5 TX-04 步骤 6 |
 | `8de1294` | 验证证据绑定执行：`VerificationCheck` 新增 `exit_code`/`reason`，`run_optional` 填入 `timeout`/`denied`/`unavailable` 标记 + 回归测试 | §7 EV-03 步骤 6 |
+| `66ac4e7` | 工作区排他锁：`.codeforge/workspace.lock` + `create_new` + 持有者令牌 Drop；apply/undo 抢锁 + 回归测试 | §5 CM-04 步骤 6 |
 
 ## 3. §5 修复清单状态
 
