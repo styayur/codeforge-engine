@@ -362,7 +362,9 @@ fn is_known_project_marker(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(windows)]
+    use std::path::PathBuf;
 
     #[test]
     fn indexes_supported_source_files_and_detects_project() {
