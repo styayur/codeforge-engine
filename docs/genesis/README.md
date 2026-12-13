@@ -29,6 +29,7 @@
 | 11 | [ROADMAP.md](ROADMAP.md) | G0–G5 目标/交付物/依赖/技术选择/测试/验收/风险/非目标 |
 | 12 | [ACCEPTANCE_CRITERIA.md](ACCEPTANCE_CRITERIA.md) | G0 十项验收对照、本轮实际执行的验证、交叉一致性检查 |
 | 13 | [RISKS.md](RISKS.md) | 风险登记、待用户决策项、未验证假设、风险处置规则 |
+| 14 | [MIGRATION_NOTES.md](MIGRATION_NOTES.md) | v1.1.1 → Genesis（v2.0.0-rc 候选）对外可见行为差异、破坏性移除、数据兼容与切版清单（G1 起，随施工更新） |
 
 决策记录（ADR）：
 

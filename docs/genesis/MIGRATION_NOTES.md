@@ -1,0 +1,83 @@
+# 迁移说明（MIGRATION_NOTES）：v1.1.1 → Genesis（v2.0.0-rc 候选）
+
+> 状态：**候选（candidate），未发布**。本文件描述 `genesis/g1-implementation` 分支相对已发布的 `v1.1.1`（`aaf1e13`）在**对外可见行为**上的差异，供评审与后续切版参考。
+> 分支尚未合并 `main`、未打 tag、未发布 release；下述条目以「已落地并测试」与「候选待决」两类标注。
+> 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。相关：[ACCEPTANCE_MATRIX.md](ACCEPTANCE_MATRIX.md)、[EXECUTION_STATE.md](EXECUTION_STATE.md)、[../ARCHITECTURE.md](../ARCHITECTURE.md)。
+
+## 0. 阅读前提：什么算「对外契约」
+
+本仓的对外契约有三类，迁移影响按类区分：
+
+1. **CLI 行为**（`codeforge` 子命令、参数、退出码、`--json` 字段）——对脚本/CI 消费者。
+2. **Rust 公共 API**（`codeforge-*` crate 的 `pub` 项）——对以库形式集成的消费者。
+3. **落盘数据格式**（`.codeforge/history`、`baseline`、`fleet` 报告）——对已产生的历史文件与外部读取器。
+
+新增 MCP/JSON 协议面属于**新增能力**（非破坏），但同样在此列出，因为它改变了「Agent 如何调用 CodeForge」这一对外接口。
+
+## 1. 新增能力（非破坏，仅追加）
+
+| 变更 | 对外面 | 落地 | 说明 |
+|---|---|---|---|
+| MCP stdio 适配器 `codeforge-mcp` | 新协议面 | `a3485b5` | 换行分隔 JSON-RPC 2.0；12 工具；统一信封 `{schema_version, request_id, tool, ok, data \| error{code, kind, retryable, message}}`。协议版本 `2024-11-05`（D-03：仅新握手）。这是**新增**，不影响既有 CLI。 |
+| Core API 工具面 | 新增 `pub` 方法 | `a3485b5` | `build_verification_plan` 公开；`CodeForgeEngine::verify_with_cancellation`、`ApplyOptions.cancellation`。仅追加。 |
+| 验证计划防调包 | 新输入字段 | `8804a45` | `verification_run` 可带 `plan_hash`；不匹配 → `CF_VERIFY_PLAN_MISMATCH`(conflict)。不带则不校验（向后兼容）。 |
+| 证据结构化 | 新字段 | `8de1294` | `VerificationCheck` 增可选 `exit_code`/`reason`（`timeout`/`denied`/`unavailable`/`cancelled`）；旧读取器按缺省忽略即可。 |
+
+## 2. 行为收紧（可能破坏依赖旧宽松行为的消费者）
+
+> 这些是**有意的安全/正确性收紧**。若既有工作流依赖旧的宽松行为，需要显式授权后调整。逐条给出触发条件与判定依据。
+
+| 变更 | 旧行为（≤v1.1.1） | 新行为 | 依据/测试 |
+|---|---|---|---|
+| **路径边界**（M1-6，D-11 直接切换） | 越界绝对路径/`..`/符号链接目标可被读写 | 越界一律 `OutsideWorkspace` 拒绝；逐级解析符号链接（含末段）后再复校 | `codeforge-workspace` `resolve_checked` 全套；`rejects_symlink_escape_from_workspace`；`undo_rejects_history_pointing_outside_workspace`（见 [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md) PB-01…PB-08） |
+| **执行默认拒绝** | `.codeforge.toml` 自定义命令、外部引擎可按配置执行 | 政策引擎唯一化至 `codeforge-protocol::policy`；`Execute`/`Write` **默认拒绝**；不可信仓库经 `.codeforge.toml` **无法自授权**执行；外部程序须在允许列表 | `policy_root_default_denies_execution`、`policy_root_enforces_program_allowlist`；MCP `diagnostics_run_denies_external_engine_without_execute_grant`（`c58b8fa`） |
+| **历史完整性** | `.codeforge/history` 仅按 id 匹配即信任 | 记录携带 `integrity`（去除自身字段后规范 JSON 的 SHA-256）；`undo`/`history` 加载校验，篡改即拒 | TX-04 `undo_rejects_tampered_history_content`（`0dd599e`） |
+| **原子写 + 回读** | 无 fsync、无 rename 前复核 | temp+fsync+rename；rename 前回读比对字节，不匹配丢弃 temp | TX-01/TX-03（`f498c1c`） |
+| **工作区排他锁** | 并发 apply/undo 竞争 | `.codeforge/workspace.lock` 排他；已占用 → 快速失败(Conflict)，不再静默竞写 | CM-01…CM-05 `workspace_lock_excludes_concurrent_holders_and_releases`（`66ac4e7`） |
+| **取消贯穿** | 超时仅杀直接子进程 | `CancellationToken` 贯穿 protocol→verification→transform→MCP；超时/取消终止**整个进程树**（Job Object/进程组） | CN-01…CN-04、CE-07 `timeout_terminates_descendant_process_tree`（`b6d485f`/`2412483`/`32f337d`） |
+| **验证判定** | 缺失必填槽位可被判通过；format/lint 冒充 syntax/typecheck | `accepted()` 要求必填证据为正证据；槽位语义约束；skipped/unavailable **不计通过** | VG/VR `accepted_requires_positive_evidence_for_required_slots`、`format_and_lint_config_do_not_impersonate_other_slots`（`f0cb7a9`） |
+| **规则误改写** | `GO-PERFORMANCE-001` 对含 `>= 0` 的父节点整体重写（含 `>= 0x10`）且标 `safe` | 仅精确 `>= 0` 才重写；带反例回归 | R-08 `go_presence_check_does_not_rewrite_index_threshold`（`ecf227f`） |
+| **证据取最新** | fleet `latest()` 按 UUID 字典序 | 按修改时间；被丢弃的 `_after` 写出修复 | EV-01/EV-02 `latest_uses_modification_time_not_lexical_order`（`c7a4770`） |
+| **证据哈希语义** | 指纹易被误读为签名 | 明确标注为指纹；MCP `evidence_export` 附 `CF_EVIDENCE_UNVERIFIED`，integrity=`unverified` | `evidence_export_inline_labels_integrity_unverified`（`a3485b5`+`c8f057f`） |
+
+## 3. Rust 公共 API 破坏性移除（死代码清理，D-07/D-08/D-09）
+
+以下 `pub` 项已删除。删除前已用 ripgrep 证实 **crates 内 `.rs` 零引用**；**未在 crates 之外穷尽核验外部 Rust 消费者**（诚实标注为待决风险，见 [RISKS.md](RISKS.md) §3）。若存在外部消费者，这属破坏性变更，需要主版本号迁移。
+
+| 移除对象 | crate | 提交 | 备注 |
+|---|---|---|---|
+| `codeforge-plugin`（`PluginManager`/`PluginManifest`/`discover_engine_manifests` 等） | 整 crate | `737a99f` | 仅被自身单测引用；无加载/执行/沙箱 |
+| `codeforge-scheduler`（`TaskScheduler` 等） | 整 crate | `c79a3c5` | 全仓零引用；取消/超时改由 `codeforge-protocol::CancellationToken` 承载 |
+| `core::ai`（`AiProvider`/`AiPolicy`/`DisabledAiProvider` 等 6 类型） | `codeforge-core` | `e723372` | 恒 Disabled/Unsupported，引擎从不调用；连带去 `async-trait` |
+| `protocol::TaskRecord`/`TaskStatus` | `codeforge-protocol` | `d591cb4` | scheduler 删除后无构造/读取/序列化；**保留** `EngineMetadata`/`PluginPermission`（`project_inspect` 经适配器实际返回） |
+| `engines/*/engine.toml`（6 份 manifest + 6 README） | 数据文件 | `a37666f` | 仅被已删 plugin 读取；工具元数据已在 `codeforge-engines/src/tools.rs` |
+| `[workspace.package]` 的 `authors`/`homepage`/`keywords`/`categories` | `Cargo.toml` | `c2f8176` | 从未被任何成员 crate 以 `field.workspace = true` 消费（cargo 报 unused-field 警告） |
+
+## 4. 数据格式兼容性
+
+| 文件 | 变更 | 读旧/写新策略 | 状态 |
+|---|---|---|---|
+| `.codeforge/history/*.json` | 新增 `integrity` 字段 | 加载时校验完整性 | **待核验**：旧版无 `integrity` 的历史文件在加载时的确切行为（拒绝 vs 视为可信重建）需实测确认，见 §6；未确认前不得声称「旧历史无缝兼容」 |
+| `baseline` / `fleet` 报告 | 本轮未改 schema | — | 引入 `schema_version` 属 M3/M4 计划（[MIGRATION_PLAN.md](MIGRATION_PLAN.md) §5），候选未落地 |
+
+## 5. 版本标识与切版清单（候选，未执行）
+
+发布 `v2.0.0-rc.1` 前，按 `scripts/check_release_metadata.py` 的校验，以下必须一致到 `2.0.0-rc.1`：
+
+1. `Cargo.toml` → `[workspace.package] version`（级联全部 `codeforge-*` crate）。
+2. `Cargo.lock` 中所有 `codeforge-*` 包版本（`cargo build`/`cargo metadata` 重算）。
+3. `apps/desktop/package.json` 与 `apps/desktop/src-tauri/tauri.conf.json` 的 `version`。
+4. 新建 `docs/releases/v2.0.0-rc.1.md`（`release.yml` 的 `body_path` 需要）。
+5. `CHANGELOG.md` 增 `## v2.0.0-rc.1` 小节。
+6. CLI `codeforge --version` 输出须等于 `codeforge 2.0.0-rc.1`（`release.yml` build 阶段冒烟断言）。
+7. tag `v2.0.0-rc.1` 与 `--tag` 传入值一致。
+
+> 触发链：`release.yml` 对 `push: tags: ["v*"]` 立即在 windows/linux 上全量构建并 `softprops/action-gh-release` 发布资产（`prerelease` = tag 含 `-`，`overwrite_files: true`）。因此 **push 该 tag 即等于对外发布一个 GitHub 预发布版本**，属不可逆/公开动作，须单独确认后再执行；本文件与上述 1–6 的落地可在分支上先行准备并复验（`python scripts/check_release_metadata.py --tag v2.0.0-rc.1`）。
+
+## 6. 未验证 / 待决（不得记为通过）
+
+- 外部 Rust crate 是否引用第 3 节移除的符号（仅证 crates 内零引用，见 [RISKS.md](RISKS.md) §3）。
+- 旧 `.codeforge/history` 文件在无 `integrity` 字段时的确切加载行为（拒绝 / 静默通过 / 需一次性升级命令）。
+- Windows 平台符号链接/junction/长路径/UNC、进程树残留实发率——须在 Windows runner 实测（本机 GNU 目标未覆盖，见 [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md) §4）。
+- 真实外部 MCP 客户端驱动的 8 场景端到端（本机无客户端，server-side 已由 `scripts/verify_mcp_agent_acceptance.py` 验证，外部 Agent 自主性标 BLOCKED）。
+- 桌面端 pnpm 构建/`tauri build`/`check_desktop_browser.py`（本轮 GNU 排除，未在等价环境复验）。
