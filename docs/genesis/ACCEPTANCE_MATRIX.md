@@ -2,7 +2,7 @@
 
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（HEAD `66ac4e7`，分支 `genesis/g1-implementation`）。
+> 更新于 2026-12-13（HEAD `411a728`，分支 `genesis/g1-implementation`）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 
@@ -21,7 +21,7 @@
 | TX-03 复核哈希后 rename | pending | 步骤 6 |
 | TX-04 历史完整性哈希 | done | `TransactionRecord.integrity` = 去除自身字段后的规范 JSON 的 SHA-256；`undo`/`history` 加载时校验；单测 `undo_rejects_tampered_history_content`（越界路径 + 合法完整性哈希仍被 `OutsideWorkspace` 拒绝） |
 | TX-05 历史路径重校验 | done | transform `undo` |
-| TX-06 多文件部分失败回滚 | pending | 步骤 6（需故障注入测试） |
+| TX-06 多文件部分失败回滚 | done | `apply_rolls_back_preceding_files_when_later_write_fails`（故障注入：将第二目标改为目录 → 断言首文件字节回原、历史目录无残留 `.json`） |
 | CE-01 参数数组、无 shell | done | `Command::new` 设计；verification 从不调用 shell |
 | CE-02 程序允许列表/显式授权 | done | 政策引擎唯一化至 `codeforge-protocol`；`VerificationPipeline::run_command` 按 `policy_root` 校验 `Execute`+允许列表；`.codeforge.toml` 自定义命令绑定仓库政策；单测 `policy_root_default_denies_execution`、`policy_root_enforces_program_allowlist` |
 | CE-03 禁止工作区内可执行发现 | done | `discover_tools`/`ToolAdapter::discover` 仅 PATH |
