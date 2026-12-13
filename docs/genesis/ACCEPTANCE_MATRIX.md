@@ -2,7 +2,7 @@
 
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（分支 `genesis/g1-implementation`，`v2.0.0-rc.4` 候选：rc.1 挂 Linux clippy 死 import、rc.2 挂 Windows WiX msi 拒绝字母 pre-release 版本、rc.3 改用 `--bundles nsis` 但经 bash 环境变量传给默认 PowerShell 的 Windows step 未展开致 `tauri build` 回落 `targets:"all"` 仍挂 msi，三者均未发布；`5d1590e` 修 clippy，rc.4 以 shell 无关的 GitHub expression 直接内联 `--bundles` 令其在每个 runner 生效，按不覆盖标签原则向前切 rc.4；rc.4 与 rc.1 相比除 release.yml 外无 Rust/桌面/CLI 源码差异，workspace/桌面版本、release notes、CHANGELOG 已随本候选对齐）。
+> 更新于 2026-12-14（分支 `genesis/g1-implementation`，`v2.0.0-rc.4` **已发布预发布**（run `49129538554` 四 job 全绿：Release preflight / Build windows-x64 / Build linux-x64 / Publish and verify release，`gh release` 校验 6 资产含 `checksums.txt` 全过、`_x64-setup.exe` NSIS 安装器在位且无 msi，`make_latest:false` 故 v1.1.1 仍为 Latest）。历史三次空标签：rc.1 挂 Linux clippy 死 import（`5d1590e` 修）、rc.2 挂 Windows WiX msi 拒绝字母 pre-release 版本、rc.3 改用 `--bundles nsis` 但经 bash 环境变量传给默认 PowerShell 的 Windows step 未展开致 `tauri build` 回落 `targets:"all"` 仍挂 msi；rc.4 以 shell 无关的 GitHub expression 直接内联 `--bundles` 令其在每个 runner 生效，按不覆盖标签原则向前切 rc.4。rc.4 与 rc.1 相比除 release.yml 外无 Rust/桌面/CLI 源码差异）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 
@@ -86,12 +86,13 @@
 | 项 | 状态 | 备注 |
 |---|---|---|
 | 本机 GNU 目标 clippy/test/fmt | done | `stable-x86_64-pc-windows-gnu`，排除 desktop |
-| 平台矩阵（ubuntu/windows/macOS） | pending | 需 CI 验证（Mac 缺 runner） |
-| RC 发布 preflight（rc.1 clippy → rc.2 msi → rc.3 pwsh 变量 → rc.4 expression） | in-progress（待 rc.4 tag CI 复验） | rc.1 tag ubuntu preflight 因死 import `PathBuf` 红（`5d1590e` 修，分支 CI `49116837343` 全绿）；rc.2 tag preflight + linux 构建 success，唯 windows-x64 挂于 `tauri-bundler .../windows/msi/mod.rs` 报「pre-release 段须数字且 ≤65535 for msi target」（`2.0.0-rc.N` 含字母）。rc.3（`d5558e3`）新增 bash step 用 `$TAURI_ARGS` 传 `--bundles nsis`，但「Build release bundles」step 未指定 shell，Windows runner 默认 PowerShell 不展开该 bash 变量 → `tauri build` 回落配置 `targets:"all"` → 仍报同一 msi 错，Publish 跳过、rc.1/rc.2/rc.3 三个空标签皆未产出预发布。rc.4 删除 `$TAURI_ARGS` 方案，改在 run 命令里用 shell 无关的 GitHub expression `${{ matrix.platform=='windows' && (contains(env.RELEASE_TAG,'-') && '--bundles nsis' || '--bundles msi,nsis') || matrix.tauri_args }}` 直接内联（发布 job 仍 `fail_on_unmatched_files:false`、`package_release_assets.py` 已支持 `.exe`）；除 release.yml 与版本号外无源码改动。向前切 `v2.0.0-rc.4` 待 tag CI 复验 |
-| `deny.toml` 接入 CI | pending | 步骤 7/8 |
+| 平台矩阵（ubuntu/windows/macOS） | in-progress | ubuntu + windows 已由 `v2.0.0-rc.4` release run `49129538554` 实构建出包（linux appimage/deb + windows NSIS）；macOS 仍缺 runner，未验证 |
+| RC 发布 preflight（rc.1 clippy → rc.2 msi → rc.3 pwsh 变量 → rc.4 expression） | done | rc.1 tag ubuntu preflight 因死 import `PathBuf` 红（`5d1590e` 修，分支 CI `49116837343` 全绿）；rc.2 唯 windows-x64 挂 `tauri-bundler .../windows/msi/mod.rs`「pre-release 段须数字且 ≤65535 for msi target」；rc.3（`d5558e3`）用 bash `$TAURI_ARGS` 传 `--bundles nsis`，但 Build step 默认 PowerShell 不展开该变量 → 回落 `targets:"all"` 仍挂 msi，三空标签均未发布。**rc.4 改在 run 命令内用 shell 无关 expression `${{ matrix.platform=='windows' && (contains(env.RELEASE_TAG,'-') && '--bundles nsis' || '--bundles msi,nsis') || matrix.tauri_args }}` 内联（GitHub 在交由任何 shell 前替换）**；`gh run view 49129538554` 四 job 全 success，`gh release view v2.0.0-rc.4` 预发布在位（`prerelease:true`/`draft:false`/published 2026-12-13T16:06:36Z）、`checksums.txt` 与 6 资产经 CI 发布后回读校验全过、`CodeForge.Engine_2.0.0-rc.4_x64-setup.exe`（NSIS）在位且无 msi、`make_latest:false`（v1.1.1 仍 Latest）。除 release.yml 与版本号外无源码改动 |
+| `deny.toml` 接入 CI | pending | 需用户授权（步骤 7/8） |
 | CodeQL 7 条 dismissed 告警处置留痕 | pending | 需用户授权（`dismissal_reason` 处置） |
-| 桌面 pnpm build/启动 | blocked | 本机未复验（需 Node/MSVC 侧；本轮 GNU 排除） |
-| 发布配置（不覆盖历史资产、不改标签） | pending | 步骤 8 |
+| 桌面 tauri build（CI） | done | `v2.0.0-rc.4` release run 中 Build windows-x64/linux-x64 均跑通 `beforeBuildCommand pnpm build` + `pnpm tauri build`，产出 AppImage/deb（linux）与 `setup.exe`（windows NSIS）并上传，证明桌面 **构建** 在 ubuntu/windows runner 可复现 |
+| 桌面运行时启动/交互 | blocked | 本机无 Node/MSVC 侧、release runner 无 GUI，构建成功不等于应用启动/交互可用；未实机验证 |
+| 发布配置（不覆盖历史资产、不改标签、预发布不抢 Latest） | done | rc.1→rc.4 依序向前切、未移动既有标签、未删历史资产；`v2.0.0-rc.4` 以 `prerelease:true`+`make_latest:!contains(tag,'-')` 发布，`overwrite_files:true` 仅作用于本次 rc.4 自身资产重传，Latest 仍 v1.1.1 |
 
 ## 5. 未验证 → 不得记为通过
 
