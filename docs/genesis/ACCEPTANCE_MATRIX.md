@@ -2,7 +2,7 @@
 
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（HEAD `c8f057f`，分支 `genesis/g1-implementation`）。
+> 更新于 2026-12-13（HEAD `6ebff6c`，分支 `genesis/g1-implementation`）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 
@@ -40,21 +40,21 @@
 
 ## 2. 12 工具能力矩阵（§6）
 
-> 全部 12 工具已于 `a3485b5` 登录 `codeforge-mcp`。`done` = 有单测/端到端证据；`impl` = 业务实现完整、经 stdio smoke 验证但缺专用单测。`dependency_trace` 按设计返回 `unavailable`（无编译器级 import 解析）。`c8f057f` 为六个工具补齐针对性行为单测后升为 `done`；`symbol_lookup`（未断言 provenance 标注）与 `verification_run`（未断言 skipped/unavailable 不计通过）仍为 `impl`。
+> 全部 12 工具已于 `a3485b5` 登录 `codeforge-mcp`。`done` = 有单测/端到端证据；`impl` = 业务实现完整、经 stdio smoke 验证但缺专用单测。`dependency_trace` 按设计返回 `unavailable`（无编译器级 import 解析）。经 `c8f057f`（六工具）与 `6ebff6c`（`symbol_lookup`/`verification_run`）补齐针对性行为单测后，12 工具全部为 `done`；`verification_run` 的「skipped/unavailable 不计通过」以纯 `verification_results`/`accepted()` 断言验证，未依赖真实进程执行。
 
 | 工具 | 状态 | 说明 |
 |---|---|---|
 | project_inspect | done | 单测 `project_inspect_reports_languages`；stdio smoke 实数据（语言/工具链/VCS） |
 | project_map | done | 单测 `project_map_groups_modules_without_import_edges`：目录分组 + 空边 + `CF_NO_IMPORT_RESOLUTION` 告警 |
 | code_search | done | 单测 `code_search_finds_literal_match`；文本/正则均可 |
-| symbol_lookup | impl | `SourceGraph` 字面匹配 + `heuristic` provenance |
+| symbol_lookup | done | 单测 `symbol_lookup_honors_language_filter`、`symbol_lookup_labels_heuristic_and_flags_ambiguity`（`heuristic`/`definition` provenance + 跨文件命中 `CF_ANALYSIS_AMBIGUOUS`） |
 | dependency_trace | done | 单测 `dependency_trace_reports_unavailable_honestly`（`CF_ANALYSIS_UNAVAILABLE`） |
 | impact_analyze | done | 单测 `impact_analyze_requires_targets`、`impact_analyze_returns_heuristic_envelope`（符号名精确边 + `related_tests`/`partial` + `heuristic` provenance） |
 | diagnostics_run | done | 单测 `diagnostics_run_reports_builtin_findings_envelope`、`diagnostics_run_denies_external_engine_without_execute_grant`（不可信仓库经 `include_external` 触发的 `CF_POLICY_COMMAND_DENIED`） |
 | change_preview | done | 单测 `change_preview_returns_hashed_edit_preview`、`change_preview_rejects_unknown_source_kind`（before≠after 哈希 + preview_id TTL/容量 + `requires_approval`） |
 | change_apply | done | 单测 `change_apply_is_denied_by_default_policy`；事务 via `apply_preview` + before/after 哈希 |
 | verification_plan | done | 单测 `verification_plan_binds_deterministic_plan_hash`：`plan_hash` 稳定而 `plan_id` 每次不同 + 每项 `available` PATH 探测（不声称未装编译器） |
-| verification_run | impl | `Execute` 门控；skipped/unavailable 不计通过 |
+| verification_run | done | 单测 `verification_run_rejects_mismatched_plan_hash`、`verification_summary_never_counts_skipped_or_unavailable_as_passed`（`Execute` 门控 + skipped/unavailable 不计通过、必填槽 unavailable 时 `accepted()` 为假） |
 | evidence_export | done | 单测 `evidence_export_inline_labels_integrity_unverified`、`evidence_export_rejects_unknown_format`（JSON/SARIF/Markdown + `CF_EVIDENCE_UNVERIFIED` 告警，指纹≠签名） |
 
 ## 3. 端到端 Agent 验收（§8 8 场景）
@@ -80,4 +80,4 @@
 ## 5. 未验证 → 不得记为通过
 
 - 真实 Agent 客户端交互、MRTR 审批流、Windows symlink/junction 实测、进程残留实发率、`.codeforge.toml` 真实触发面。
-- 12 工具中 `symbol_lookup`（未断言 `heuristic` provenance 标注）与 `verification_run`（未断言 skipped/unavailable 不计通过）仍缺针对性行为单测，不记为完整验收通过；其余工具已于 `c8f057f` 补齐专用单测。
+- 12 工具均已具备针对性行为单测（`c8f057f` + `6ebff6c`）；惟 `verification_run` 的 skipped/unavailable 不计通过属纯 helper 断言，未跑真实外部进程；真实外部 Agent 的端到端链路与下表 §3 场景仍待验（见 §5 首项），不记为完整验收通过。
