@@ -2,7 +2,7 @@
 
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（HEAD `2412483`，分支 `genesis/g1-implementation`）。
+> 更新于 2026-12-13（HEAD `32f337d`，分支 `genesis/g1-implementation`）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 
@@ -29,7 +29,7 @@
 | CE-05 cwd 必须工作区内 | done（config 层） | `config::command` 拒绝绝对/父级 cwd |
 | CE-06 超时/输出上限必填 | done | `CommandSpec` 默认 300s/2MiB |
 | CE-07 取消终止整个进程树 | done（超时路径） | `timeout_terminates_descendant_process_tree`；取消令牌路径步骤 6 |
-| CN-01…CN-04 取消贯穿 | impl | 验证层 CN-01/03/04：`pre_cancelled_token_short_circuits_spawn`、`cancellation_kills_child_and_marks_reason`；事务层 CN-02：`apply_refuses_to_touch_disk_when_cancellation_is_already_fired`。MCP `notifications/cancelled` 与实际工具消费尚未打通，标 `impl` |
+| CN-01…CN-04 取消贯穿 | done | 验证层：`pre_cancelled_token_short_circuits_spawn`、`cancellation_kills_child_and_marks_reason`（CN-01/03/04）；事务层：`apply_refuses_to_touch_disk_when_cancellation_is_already_fired`（CN-02）；MCP：`cancelled_notification_fires_registered_token`、`change_apply_short_circuits_on_cancelled_token`（贯穿 L1 请求表 → L3 事务/进程） |
 | VG/VR 验证判定与槽位 | done | `accepted_requires_positive_evidence_for_required_slots`、`format_and_lint_config_do_not_impersonate_other_slots`、Go/C 槽位修正 |
 | R-08 误改写反例 | done | `go_presence_check_does_not_rewrite_index_threshold`（含 `>= 0x10`） |
 | CM-01…CM-05 并发修改 | done | `.codeforge/workspace.lock` 排他锁（`create_new` + `Drop` 按持有者令牌释放）；单测 `workspace_lock_excludes_concurrent_holders_and_releases`、`apply_refuses_a_workspace_already_locked` |
