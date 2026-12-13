@@ -419,7 +419,6 @@ impl CodeForgeEngine {
             ApplyOptions {
                 force,
                 cancellation,
-                ..ApplyOptions::default()
             },
         )?)
     }

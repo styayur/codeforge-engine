@@ -363,10 +363,19 @@ impl TransactionManager {
         fs::create_dir_all(self.history_dir())?;
         let path = self.history_path(&transaction.id);
         let temporary = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(transaction)?;
         {
             let mut file = fs::File::create(&temporary)?;
-            file.write_all(&serde_json::to_vec_pretty(transaction)?)?;
+            file.write_all(&bytes)?;
             file.sync_all()?;
+        }
+        // TX-03: re-read the temp file before the atomic rename so a truncated
+        // write, a bad disk block, or a stale page cannot silently poison the
+        // transaction history.
+        let roundtrip = fs::read(&temporary)?;
+        if roundtrip != bytes {
+            let _ = fs::remove_file(&temporary);
+            return Err(TransformError::CorruptTransaction(transaction.id.clone()));
         }
         fs::rename(&temporary, &path)?;
         #[cfg(unix)]

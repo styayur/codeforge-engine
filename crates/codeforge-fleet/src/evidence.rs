@@ -274,7 +274,22 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
             .unwrap_or("report"),
         uuid::Uuid::new_v4()
     ));
-    std::fs::write(&temporary, bytes)?;
+    {
+        let mut file = std::fs::File::create(&temporary)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+    }
+    // TX-03: verify the fsynced bytes match what we intended to write before
+    // renaming the temp file into place, so a truncated or corrupted write
+    // cannot silently enter the evidence archive.
+    let roundtrip = std::fs::read(&temporary)?;
+    if roundtrip != bytes {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(FleetError::Io(std::io::Error::other(format!(
+            "evidence write roundtrip mismatch for {}",
+            path.display()
+        ))));
+    }
     std::fs::rename(&temporary, path)?;
     Ok(())
 }
