@@ -102,7 +102,7 @@
 | `codeforge-plugin` | 全仓 `.rs` 零引用（已验证）；`engines/*/engine.toml` 仅被其自身单元测试读取（`plugin/src/lib.rs:228-239`）；`permissions` 不作用于任何运行时；无加载、无执行、无沙箱 | ✅ **已删除**（`737a99f`，选 A 废弃）；`engines/*/engine.toml` 转为孤儿，留待 D-09 处置 |
 | `codeforge-scheduler` | 全仓 `.rs` 零引用（已验证）；其取消语义仅在启动前检查（`scheduler/src/lib.rs:240-241`），超时为 drop future（`:243-246`），无进程组 kill | ✅ **已删除**（`c79a3c5`）；取消/超时改由 `codeforge-protocol::CancellationToken` 承载（步骤 6 已贯穿四层） |
 | `core::ai` 模块 | `AiProvider` 仅 1 个实现 `DisabledAiProvider`（`core/src/ai.rs:37,58`），6 个 AI 类型除再导出外零外部引用，引擎从不调用 | ✅ **已删除**（`e723372`，与“不开发自有 LLM”一致；连带 `async-trait` 依赖） |
-| `protocol::TaskRecord` / `TaskStatus` | 全仓仅定义处命中（`protocol/src/lib.rs:1068,1086`） | 删除或接入长任务句柄 |
+| `protocol::TaskRecord` / `TaskStatus` | 全仓仅定义处命中，无任何构造/读取/序列化（scheduler 删除后长任务句柄无消费者） | ✅ **已删除**（`d591cb4`）；`EngineMetadata`/`PluginPermission` 保留（`project_inspect` 经适配器返回） |
 | `protocol::EvidenceLevel` | 仅 protocol 内部使用；且是“单一质量标签”的来源（`:889-903`） | **替换**为证据类别集合（见 EVIDENCE_MODEL） |
 | `engines/*/engine.toml` | 6 个目录仅含 manifest + README，无可执行物；运行时完全不生效；元数据已在 `codeforge-engines/src/tools.rs` 内实现 | ✅ **已删除**（`a37666f`，选删除；随插件系统一并清理，PLUGINS/SECURITY/README 失实表述已修正） |
 
