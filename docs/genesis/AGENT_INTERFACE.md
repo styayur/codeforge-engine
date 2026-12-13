@@ -280,7 +280,7 @@ MCP 约束（已验证，见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md)）：
 |---|---|---|
 | `change_apply` | 写入非原子、undo 无边界校验、符号链接逃逸 | `transform/src/lib.rs:208,229,237,284-301` |
 | `verification_run` | 只杀直接子进程；`accepted()` 把 skipped 视为通过 | `verification/src/lib.rs:219`；`protocol/src/lib.rs:882-887` |
-| 全部工具 | 取消令牌未接入（`codeforge-scheduler` 零引用） | 全仓 `.rs` 零命中 |
+| 全部工具 | ✅ 已修复：取消令牌接入 `codeforge-protocol::CancellationToken`，贯穿 protocol/verification/transform/MCP；`codeforge-scheduler` crate 已删（`b6d485f`/`2412483`/`32f337d`/`c79a3c5`） | 见 ACCEPTANCE_MATRIX CN-01…CN-04 |
 | 全部工具 | 统一错误信封缺失；CLI 退出码由错误文案子串决定 | `cli/src/main.rs:484-499` |
 | `evidence_export` | 无哈希、无结构化退出码、无工具版本 | `protocol/src/lib.rs:806-814,1335-1355` |
 | `diagnostics_run` | 外部引擎失败被静默吞掉 | `core/src/lib.rs:679,710` |
