@@ -6,7 +6,7 @@
 
 ## 1. 当前状态
 
-- 阶段：G1（§10 施工序步骤 1–6 已 ✅ 完成；步骤 7 已完成依赖边+工作区元数据（`c2f8176`）、`core::ai` 删除（`e723372`）、`codeforge-plugin` crate 删除（`737a99f`）、`codeforge-scheduler` crate 删除（`c79a3c5`）；步骤 7 死代码清理全部完成，仅剩 D-09 余下 `EvidenceLevel`→类别集合与孤儿 `engines/*/engine.toml` 处置；步骤 8 客户端验收未启动）。
+- 阶段：G1（§10 施工序步骤 1–6 已 ✅ 完成；步骤 7 死代码清理已全部落地——依赖边+工作区元数据（`c2f8176`）、`core::ai`（`e723372`）、`codeforge-plugin` crate（`737a99f`）、`codeforge-scheduler` crate（`c79a3c5`）、孤儿 `engines/*/engine.toml`（`a37666f`）。步骤 7 仅余 D-09 的 `EvidenceLevel`→类别集合（阻塞 G4，建议与证据模型同批落地）；步骤 8 客户端验收/迁移文档/RC 候选未启动）。
 - 工作树：随依赖清理提交后转干净。
 - 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` 全绿（`codeforge-mcp` 18、`codeforge-fleet` 13）；clippy `-D warnings` 通过且 workspace manifest unused 警告已归零；`codeforge-mcp.exe` 端到端 stdio smoke 通过。
 
@@ -35,6 +35,7 @@
 | `e723372` | 删除 `core::ai`（D-09）：`ai.rs` 仅有恒返回 Disabled/Unsupported 的 `DisabledAiProvider`，六个 AI 类型除再导出外零消费者，引擎从不调用；移除 `mod ai`+再导出+随之失效的 `async-trait` 依赖。131 测试全绿 | D-09 步骤 7 |
 | `737a99f` | 删除 `codeforge-plugin` crate（D-07）：core 掉依赖后全仓零 `.rs`/零 manifest 引用，仅有仅被自身单测调用的 `PluginManager`/`PluginManifest`，无加载/执行/沙箱；移除 workspace 成员、随之失效的 `semver` 工作区依赖，并删 ARCHITECTURE 行。`engines/*/engine.toml` 转为孤儿，留待 D-09。128 测试全绿 | D-07 步骤 7 |
 | `c79a3c5` | 删除 `codeforge-scheduler` crate（D-08）：`TaskScheduler`（优先级/键控去抖/有界并发）零引用，其 `CancellationToken` 与 `codeforge-protocol` 版本重复；进程内任务编排超出定位（外部 Agent 驱动）。移除 workspace 成员与 ARCHITECTURE 行；取消/超时仍由 `protocol::CancellationToken` 覆盖。126 测试全绿 | D-08 步骤 7 |
+| `a37666f` | 删除孤儿 `engines/*/engine.toml`（6 份 + 6 README，D-09）：仅被已删的 `codeforge-plugin` 读取，工具元数据已在 `codeforge-engines/src/tools.rs` 内实现；连带把 `docs/PLUGINS.md` 从「manifest 契约」改写为引擎扩展/适配器说明，修正 `docs/SECURITY.md`/`README.md` 里「manifest 权限校验」失实表述与残留 Plugins 链接文案。无 crate 变更，build/clippy(-D warnings)/fmt 全绿，126 测试 | D-09 步骤 7 |
 
 ## 3. §5 修复清单状态
 
@@ -59,7 +60,7 @@
 | D-06 枚举扩展 | 暂用附加字段，不新增枚举值 | 避免破坏性变更 |
 | D-07 plugin | 废弃（后续删除迁移路径） | 步骤 7 |
 | D-08 scheduler | 重写为取消/超时基础设施 | 步骤 6 |
-| D-09 core::ai 等 | `core::ai` 删除；`EvidenceLevel` 改为类别集合；`engine.toml` 并入 project 元数据 | 步骤 7 |
+| D-09 core::ai 等 | `core::ai` ✅ 删除（`e723372`）；孤儿 `engines/*/engine.toml` ✅ 删除（`a37666f`，元数据已在 `codeforge-engines/src/tools.rs`）；`EvidenceLevel` 改为类别集合（待，阻塞 G4）；`TaskRecord`/`TaskStatus` 零引用待处置 | 步骤 7 |
 | D-10 定位元数据 | 暂不改（公共契约，需单独授权） | 记录为「待用户授权」 |
 | D-11 路径边界 | 直接切换（已提交）+ 回归测试 | 与原「观察期」建议的偏差：破坏面由回归测试与错误信封兜底 |
 | D-12 LSP | Rust + TypeScript 起步 | G2 |
@@ -75,7 +76,7 @@
 4. **进行中**：12 工具 + 语言矩阵（Rust/TS-JS/Python 优先；provenance 标注；`dependency_trace` 已诚实返回 unavailable）
 5. **进行中**：CLI/fleet/desktop 统一业务路径（政策层唯一）——政策引擎已迁至 `codeforge-protocol` 并接入 `run_command` 与 `.codeforge.toml` 命令；交互式入口（CLI 显式命令、fleet `--apply`）视作操作者授权，不重复叠加授权
 6. **✅ 完成**：验证/证据/取消/恢复（TX-03/04/06、EV-03、CM-04、CN-01…CN-04 全部落地并有回归测试）
-7. **进行中**：删除迁移后重复路径与无用依赖（unused-dependency 警告清单）——已清 ✅：benchmark/plugin/git 的 `tracing`、core 的 `codeforge-plugin`/`codeforge-scheduler`、git 的 `codeforge-protocol`、scheduler 的 `tokio-util`、engines 的 `tokio`→dev-deps，并去掉随之失效的 `[workspace.dependencies]` 项与 `authors`/`homepage`/`keywords`/`categories`（`c2f8176`）；`core::ai` 删除（D-09，含 `async-trait`）（`e723372`）；`codeforge-plugin` crate 删除（D-07，连带 `semver` 工作区依赖）（`737a99f`）；`codeforge-scheduler` crate 删除（D-08，取消/超时由 `protocol::CancellationToken` 承载）（`c79a3c5`）；**待做（D-09 余下）**：孤儿 `engines/*/engine.toml` 清理或并入 `project` 元数据、`EvidenceLevel`→类别集合（后者阻塞 G4）。
+7. **进行中**：删除迁移后重复路径与无用依赖（unused-dependency 警告清单）——已清 ✅：benchmark/plugin/git 的 `tracing`、core 的 `codeforge-plugin`/`codeforge-scheduler`、git 的 `codeforge-protocol`、scheduler 的 `tokio-util`、engines 的 `tokio`→dev-deps，并去掉随之失效的 `[workspace.dependencies]` 项与 `authors`/`homepage`/`keywords`/`categories`（`c2f8176`）；`core::ai` 删除（D-09，含 `async-trait`）（`e723372`）；`codeforge-plugin` crate 删除（D-07，连带 `semver` 工作区依赖）（`737a99f`）；`codeforge-scheduler` crate 删除（D-08，取消/超时由 `protocol::CancellationToken` 承载）（`c79a3c5`）；孤儿 `engines/*/engine.toml` 删除 + PLUGINS/SECURITY/README 失实文档修正（D-09）（`a37666f`）；**待做（D-09 末项）**：`EvidenceLevel`→类别集合（阻塞 G4，可与证据模型同批）。
 8. 真实客户端验收 + 迁移文档 + RC 交付（v2.0.0-rc.1）
 
 ## 6. 阻塞与未受影响工作
@@ -87,5 +88,5 @@
 
 1. 步骤 5 收尾：确认桌面端复用 `codeforge-core` → `codeforge-protocol::policy` 无重复授权；`.codeforge.toml` 命令政策闸门的端到端冒烟（默认拒绝 → 授权通过）。
 2. 步骤 6 收尾：TX-03/04/06、CM-04、CN-01…CN-04 全部落地；步骤 6 视为 ✅ 完成。下一步进入步骤 7 依赖清理。
-3. 步骤 7 死代码清理已全部落地：依赖边+工作区元数据（`c2f8176`）、`core::ai`（`e723372`）、`codeforge-plugin` crate（`737a99f`）、`codeforge-scheduler` crate（`c79a3c5`）。步骤 7 剩余归入 D-09：孤儿 `engines/*/engine.toml`（插件删除后无读者，6 个目录仅 manifest+README，运行时不生效）→ 清理或并入 `project_inspect` 工具元数据；`EvidenceLevel` 单一质量标签 → 类别集合（阻塞 G4，可与证据模型同批）。下一步（§10 步骤 8）：真实客户端 8 场景验收（无客户端则 BLOCKED+可复现脚本）+ `v2.0.0-rc.1` 候选 + 迁移文档。
+3. 步骤 7 死代码清理已全部落地：依赖边+工作区元数据（`c2f8176`）、`core::ai`（`e723372`）、`codeforge-plugin` crate（`737a99f`）、`codeforge-scheduler` crate（`c79a3c5`）、孤儿 `engines/*/engine.toml`（`a37666f`）。步骤 7 唯一余项为 D-09 的 `EvidenceLevel` 单一质量标签 → 证据类别集合（阻塞 G4，宜与证据模型同批处理，非 G1 关键路径）。下一步转入 §10 步骤 8：真实客户端 8 场景验收（无客户端则 BLOCKED + 可复现脚本，禁止把模拟当作真过）+ `v2.0.0-rc.1` 候选（先查 tag，勿覆盖历史）+ 迁移文档 + 更新 Draft PR #89。
 4. 步骤 8：真实客户端验收记录（BLOCKED 时留脚本）+ `v2.0.0-rc.1` 候选 + Draft PR。

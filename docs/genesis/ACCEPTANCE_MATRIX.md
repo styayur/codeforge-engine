@@ -2,7 +2,7 @@
 
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（HEAD `c79a3c5`，分支 `genesis/g1-implementation`）。
+> 更新于 2026-12-13（HEAD `a37666f`，分支 `genesis/g1-implementation`）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 

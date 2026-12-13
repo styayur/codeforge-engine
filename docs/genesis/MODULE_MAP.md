@@ -104,7 +104,7 @@
 | `core::ai` 模块 | `AiProvider` 仅 1 个实现 `DisabledAiProvider`（`core/src/ai.rs:37,58`），6 个 AI 类型除再导出外零外部引用，引擎从不调用 | ✅ **已删除**（`e723372`，与“不开发自有 LLM”一致；连带 `async-trait` 依赖） |
 | `protocol::TaskRecord` / `TaskStatus` | 全仓仅定义处命中（`protocol/src/lib.rs:1068,1086`） | 删除或接入长任务句柄 |
 | `protocol::EvidenceLevel` | 仅 protocol 内部使用；且是“单一质量标签”的来源（`:889-903`） | **替换**为证据类别集合（见 EVIDENCE_MODEL） |
-| `engines/*/engine.toml` | 6 个目录仅含 manifest + README，无可执行物；运行时完全不生效 | 删除，或并入 `project` 的工具元数据 |
+| `engines/*/engine.toml` | 6 个目录仅含 manifest + README，无可执行物；运行时完全不生效；元数据已在 `codeforge-engines/src/tools.rs` 内实现 | ✅ **已删除**（`a37666f`，选删除；随插件系统一并清理，PLUGINS/SECURITY/README 失实表述已修正） |
 
 ## 5. 建议的 crate 划分（逻辑模块 → 物理 crate）
 

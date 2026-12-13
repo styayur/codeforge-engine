@@ -110,7 +110,7 @@ M1 明确不做：不暴露 `change_apply`；不引入 LSP；不重写 `verifica
 |---|---|---|
 | M5-1 | `fleet` 降级为批量编排：单仓库操作必须经 `agent` + `policy`，移除自带闸门与重复实现 | 行为等价 + 闸门唯一性断言 |
 | M5-2 | 死依赖清理（`core → plugin`、`core → scheduler`）：接入或删除，需授权 | 依赖图断言 |
-| M5-3 | `core::ai`、`protocol::TaskRecord`/`TaskStatus`、`protocol::EvidenceLevel`、`engines/*/engine.toml` 处置（需授权） | 引用扫描为零 + 编译通过 |
+| M5-3 | `core::ai`、`protocol::TaskRecord`/`TaskStatus`、`protocol::EvidenceLevel`、`engines/*/engine.toml` 处置（需授权） | `core::ai`/`plugin`/`scheduler`/`engine.toml` 已删（`e723372`/`737a99f`/`c79a3c5`/`a37666f`）；余 `TaskRecord`/`EvidenceLevel` 待处置 |
 | M5-4 | JSON-RPC 适配器、Streamable HTTP（按需） | 能力集合对齐测试 |
 | M5-5 | 桌面端维护模式：只跟随 Core API，不新增能力 | 桌面端构建与既有功能回归 |
 
