@@ -2,7 +2,7 @@
 
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（HEAD `6ebff6c`，分支 `genesis/g1-implementation`）。
+> 更新于 2026-12-13（HEAD `f711055`，分支 `genesis/g1-implementation`）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 
@@ -61,10 +61,25 @@
 
 | 场景 | 状态 | 备注 |
 |---|---|---|
-| 项目视图→查询→诊断 | in-progress | 单元层已覆盖 project_inspect/code_search/diagnostics_run/project_map（`c8f057f`）；stdio smoke 已跑 initialize/tools/list/project_inspect + 策略拒绝；真实外部 Agent 的全链调用仍未纳入 |
-| 变更预览→授权→应用 | in-progress | `change_apply` 默认拒绝已验证；预览→授权→应用全链未跑 |
+| 项目视图→查询→诊断 | in-progress | **server-side 已通**：`scripts/verify_mcp_agent_acceptance.py`（`f711055`）经真实 stdio 跑通 initialize→tools/list(12)→project_inspect/code_search/symbol_lookup/diagnostics_run/verification_plan 全 `ok:true`；真实**外部 Agent** 自主决策链仍未纳入（见 §3.1） |
+| 变更预览→授权→应用 | in-progress | server-side：`change_preview`（默认 Prepare 通过）与 `change_apply` 默认拒绝（`CF_POLICY_DENIED`）已由 `f711055` harness 跑通且工作区哈希不变；「授权→应用」需真实外部 Agent 显式 Write 授权，未纳入 |
 | 应用→验证→证据导出 | pending | — |
-| 真实客户端交互 | blocked | 本地无真实 MCP 客户端时，提供可复现脚本并标 `blocked`；不把模拟调用记为通过 |
+| 真实客户端交互 | blocked | 本机无外部 MCP 客户端；已提供可复现 stdio 脚本 `scripts/verify_mcp_agent_acceptance.py`（`f711055`）覆盖 server-side 条件 3–8；外部 Agent 自主条件 1–2 仍标 `blocked`，不把脚本运行记为真过 |
+
+### 3.1 本机 stdio 验收脚本（server-side，非外部 Agent）
+
+`scripts/verify_mcp_agent_acceptance.py`（`f711055`，离线、仅标准库）以真实子进程 stdio 驱动 `codeforge-mcp`，逐条机械验证 ROADMAP §G1 的 server-side 条件；本机 `stable-x86_64-pc-windows-gnu` 调试二进制实跑结果（exit 0）：
+
+| G1 条件 | 脚本检查 | 结果 |
+|---|---|---|
+| #3 只读链 | project_inspect / code_search / symbol_lookup / diagnostics_run(builtin) / verification_plan 均 `ok:true`；tools/list = 12 | PASS |
+| #4 拒绝先于副作用 | change_apply→`CF_POLICY_DENIED`(denied)、verification_run→`CF_POLICY_COMMAND_DENIED`(denied)，且工作区哈希集合前后一致 | PASS |
+| #5 能力边界 | dependency_trace→`CF_ANALYSIS_UNAVAILABLE`(unavailable) | PASS |
+| #6 取消可存活 | `notifications/cancelled` 后 `ping` 仍应答（顺序单管道无法抢占在飞调用） | PASS（抢占竞态见下） |
+| #7 全程不写盘 | workspace 文件 sha256 集合 before == after | PASS |
+| #8 验收记录 | 脚本输出结构化 JSON（调用序列 / 请求响应样本 / 错误样本 / 未验证项） | PASS |
+
+> **不得据此宣称 G1 达成**：#1/#2（真实外部 Agent 自主选择工具并据结果调整）需外部 MCP 客户端，本机未接入，标 BLOCKED；#6 的「取消在副作用之前触发」由 Rust 单测（`cancelled_notification_fires_registered_token`、`change_apply_short_cuits_on_cancelled_token`）证明，非本脚本。
 
 ## 4. CI / 供应链（§8）
 
