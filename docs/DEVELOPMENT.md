@@ -38,7 +38,7 @@ Keep native language semantics in adapters and shared orchestration in the core.
 Preserve protocol compatibility, transactions, rollback and evidence provenance.
 Cover diagnostics and transformations with meaningful fixtures; test malformed
 output, unavailable tools and timeout behavior at external boundaries.
-See [Plugins](PLUGINS.md) before adding an adapter.
+See [Engine extensions and adapters](PLUGINS.md) before adding an adapter.
 
 Use [Documentation checks](DOCUMENTATION_CHECKS.md) for documentation-only work.
 Do not update dependency lockfiles or runtime code as a side effect of editing

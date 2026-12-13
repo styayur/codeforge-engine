@@ -44,11 +44,12 @@ there is no complete secret scanner or universal redaction. Review and restrict
 access to these files before uploading them. A reviewed baseline is an audit
 record of findings, not a security exemption or proof of safety.
 
-## Plugins and external evidence
+## Engine adapters and external evidence
 
-Manifest permission checks validate declarations; they are not an OS sandbox.
-Only run trusted executables under an appropriately restricted account or your
-own isolation environment. [Plugins](PLUGINS.md) explains the implemented scope.
+Adapters run external executables through the bounded process runner; a process
+limit is not an OS sandbox. Only run trusted executables under an appropriately
+restricted account or your own isolation environment.
+[Engine extensions and adapters](PLUGINS.md) explains the implemented scope.
 
 SARIF is untrusted producer input. The importer bounds input size/counts and
 rejects unsupported or escaping paths; imported fixes never authorize application.

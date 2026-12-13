@@ -149,8 +149,9 @@ is explicit through Fleet PR mode. See [Security](docs/SECURITY.md) and
 ## Engine extensions and development
 
 Reuse native parsers and the existing protocol, process runner and transaction
-boundaries. [Plugins](docs/PLUGINS.md) distinguishes manifest validation from
-actual process isolation; arbitrary manifest installation is not a complete SDK.
+boundaries. [Engine extensions and adapters](docs/PLUGINS.md) explain that adding
+a tool means extending `codeforge-engines`; declaring a tool authorizes nothing by
+itself and there is no arbitrary-plugin SDK.
 [Development](docs/DEVELOPMENT.md) lists CI checks, and
 [Roadmap](docs/ROADMAP.md) separates release gates from future work.
 
