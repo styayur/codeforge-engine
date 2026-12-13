@@ -1114,34 +1114,6 @@ fn default_timestamp() -> DateTime<Utc> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskRecord {
-    pub id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<Language>,
-    pub priority: i32,
-    pub status: TaskStatus,
-    pub submitted_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Queued,
-    Running,
-    Completed,
-    Cancelled,
-    Failed,
-    TimedOut,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineMetadata {
     pub id: String,
     pub name: String,
