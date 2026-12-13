@@ -31,7 +31,6 @@ criterion = { version = "0.8", features = ["html_reports"] }
 ignore = "0.4"
 globset = "0.4"
 regex = "1.11"
-semver = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 sha2 = "0.11"

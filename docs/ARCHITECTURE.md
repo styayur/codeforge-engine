@@ -34,7 +34,6 @@ promise incremental Tree-sitter caching or semantic resolution.
 | `codeforge-scheduler` | Task priority, cancellation and bounded scheduling |
 | `codeforge-transform` | Patch preview, transaction history, apply and undo |
 | `codeforge-verification`, `codeforge-benchmark` | Bounded process execution and measured results |
-| `codeforge-plugin` | Declarative metadata and manifest validation |
 | `codeforge-core` | Single-workspace orchestration and on-demand context |
 | `codeforge-fleet` | Repository policy, stable tasks, reports and optional PR publication |
 
