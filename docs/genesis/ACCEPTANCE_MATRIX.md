@@ -87,6 +87,7 @@
 |---|---|---|
 | 本机 GNU 目标 clippy/test/fmt | done | `stable-x86_64-pc-windows-gnu`，排除 desktop |
 | 平台矩阵（ubuntu/windows/macOS） | pending | 需 CI 验证（Mac 缺 runner） |
+| RC `v2.0.0-rc.1` 发布 preflight | in-progress（修复待复验） | 首跑 ubuntu `Release preflight` 因 `codeforge-workspace` 测试模块死 import `PathBuf`（仅 `#[cfg(windows)]` 用例消费）触 `-D unused-imports` 红，Build/Publish 跳过、未产出预发布；`5d1590e` 将 `PathBuf` 收敛至 `#[cfg(windows)]`，本机 GNU fmt/clippy/test 全绿，待 PR #89 ubuntu+windows CI 复验。tag 处置（rc.2 或重建 rc.1）待授权 |
 | `deny.toml` 接入 CI | pending | 步骤 7/8 |
 | CodeQL 7 条 dismissed 告警处置留痕 | pending | 需用户授权（`dismissal_reason` 处置） |
 | 桌面 pnpm build/启动 | blocked | 本机未复验（需 Node/MSVC 侧；本轮 GNU 排除） |
