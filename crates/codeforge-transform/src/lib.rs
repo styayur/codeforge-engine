@@ -42,6 +42,8 @@ pub enum TransformError {
     UndoConflict(PathBuf),
     #[error("transaction data is corrupt: {0}")]
     CorruptTransaction(String),
+    #[error("workspace is busy with another transaction: {0}")]
+    WorkspaceBusy(PathBuf),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -175,6 +177,8 @@ impl TransactionManager {
             return Err(TransformError::VerificationRejected);
         }
 
+        let _lock = WorkspaceLock::acquire(&self.workspace_root)?;
+
         for file in &prepared.files {
             let current = fs::read_to_string(&file.path)?;
             if hash_text(&current) != file.before_hash {
@@ -233,6 +237,7 @@ impl TransactionManager {
     }
 
     pub fn undo(&self, transaction_id: &str) -> Result<TransactionRecord, TransformError> {
+        let _lock = WorkspaceLock::acquire(&self.workspace_root)?;
         let transaction = self.load_history(transaction_id)?;
         let mut targets = Vec::<(PathBuf, TransactionFile)>::new();
         for file in &transaction.files {
@@ -361,6 +366,47 @@ impl TransactionManager {
             return Err(TransformError::CorruptTransaction(record.id.clone()));
         }
         Ok(())
+    }
+}
+
+/// Exclusive workspace lock serializing `apply` and `undo` on a single
+/// workspace. The lock file is created with `create_new` so a second holder
+/// fails fast instead of interleaving writes. A process crash leaves the lock
+/// behind, which is a deliberate fail-closed choice: the operator has to
+/// remove the stale file and audit the workspace before retrying.
+struct WorkspaceLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl WorkspaceLock {
+    fn acquire(workspace_root: &Path) -> Result<Self, TransformError> {
+        let path = workspace_root.join(".codeforge").join("workspace.lock");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let token = format!("{}-{}", std::process::id(), Uuid::new_v4());
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        match options.open(&path) {
+            Ok(mut file) => {
+                file.write_all(token.as_bytes())?;
+                file.sync_all()?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(TransformError::WorkspaceBusy(path));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(Self { path, token })
+    }
+}
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        if fs::read_to_string(&self.path).is_ok_and(|content| content == self.token) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -630,6 +676,76 @@ mod tests {
             Err(TransformError::CorruptTransaction(_))
         ));
         assert!(history_path.exists(), "history must not be consumed");
+    }
+
+    #[test]
+    fn workspace_lock_excludes_concurrent_holders_and_releases() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let root = manager.workspace_root.clone();
+        let lock = WorkspaceLock::acquire(&root).expect("first lock");
+        assert!(matches!(
+            WorkspaceLock::acquire(&root),
+            Err(TransformError::WorkspaceBusy(_))
+        ));
+        drop(lock);
+        WorkspaceLock::acquire(&root).expect("re-acquire after release");
+    }
+
+    #[test]
+    fn apply_refuses_a_workspace_already_locked() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("example.py");
+        fs::write(&file, "value = 1\n").expect("write");
+        let range = SourceRange::from_offsets("value = 1\n", 0, 7).expect("range");
+        let transformation = Transformation::new(
+            "test",
+            Language::Python,
+            "rename",
+            "rename",
+            vec![FileEdit {
+                file: PathBuf::from("example.py"),
+                edits: vec![TextEdit {
+                    range,
+                    replacement: "value = 2".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let prepared = manager.preview(&[transformation]).expect("preview");
+        let lock = WorkspaceLock::acquire(&manager.workspace_root).expect("lock");
+        let verification = VerificationResult {
+            syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            ..VerificationResult::default()
+        };
+        let error = manager
+            .apply(
+                &prepared,
+                "rename",
+                verification,
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect_err("apply must refuse a busy workspace");
+        assert!(matches!(error, TransformError::WorkspaceBusy(_)));
+        drop(lock);
+        manager
+            .apply(
+                &prepared,
+                "rename",
+                VerificationResult {
+                    syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+                    build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+                    tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+                    ..VerificationResult::default()
+                },
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply after release");
     }
 
     #[cfg(unix)]

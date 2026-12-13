@@ -24,13 +24,14 @@
 | `8804a45` | MCP `verification_run` 绑定 `plan_hash`（防计划调包）+ 回归测试 | §7 验证 |
 | `c58b8fa` | 政策层唯一化：政策引擎迁至 `codeforge-protocol`，`run_command` 接入 `Execute`/程序允许列表闸门，`.codeforge.toml` 自定义命令绑定 `policy_root` | §5 CE-02 步骤 5 |
 | `0dd599e` | 事务历史完整性哈希（TX-04）：记录内规范 JSON SHA-256，`undo`/`history` 加载校验，越界路径仍由路径边界兜底 | §5 TX-04 步骤 6 |
+| `8de1294` | 验证证据绑定执行：`VerificationCheck` 新增 `exit_code`/`reason`，`run_optional` 填入 `timeout`/`denied`/`unavailable` 标记 + 回归测试 | §7 EV-03 步骤 6 |
 
 ## 3. §5 修复清单状态
 
 | 项 | 状态 | 说明 |
 |---|---|---|
 | undo/路径边界 | ✅ 完成 | workspace `resolve_checked`；transform `resolve_and_validate` 全路径规范化；末段 symlink；历史 id/路径重校验 |
-| 变更/事务 | ✅ 部分 | temp+fsync+rename、条件回滚、**历史完整性哈希（TX-04）**已完成；**未做**：工作区锁（CM-04）、多文件部分失败恢复（TX-06）→ 步骤 6 |
+| 变更/事务 | ✅ 部分 | temp+fsync+rename、条件回滚、**历史完整性哈希（TX-04）**、**工作区排他锁（CM-04）**已完成；**未做**：多文件部分失败回滚（TX-06）→ 步骤 6 |
 | 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；政策引擎已唯一化（迁至 `codeforge-protocol`），`VerificationPipeline::run_command` 现按 `policy_root` 重新校验 `Execute` 与程序允许列表；`.codeforge.toml` 自定义命令默认绑定仓库政策（拒绝自授权）；**未做**：`codeql --program` 收紧、CE-08 发布分离 → 步骤 7；CLI/fleet 交互式写/执行仍视为操作者显式授权 |
 | 进程生命周期 | ✅ 部分 | 进程树终止已做；取消令牌贯穿（CN-01…04）未做 → 步骤 6 |
 | 验证判定与误改写 | ✅ 完成 | `accepted()`、Go/C 槽位、format/lint 冒充、GO-PERFORMANCE-001 反例 |
