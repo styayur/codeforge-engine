@@ -6,9 +6,9 @@
 
 ## 1. 当前状态
 
-- 阶段：G1（§10 施工序步骤 1–4 已完成；步骤 5「政策层唯一」已完成；步骤 6 验证/证据/取消/恢复已 ✅ 完成，剩余进入步骤 7 依赖清理与步骤 8 客户端验收）。
-- 工作树：随政策层唯一化提交后转干净。
-- 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` 全绿（`codeforge-mcp` 15、`codeforge-fleet` 13）；clippy `-D warnings` 通过（仅遗留 manifest 级 unused-dependency 警告，属步骤 7 清理项）；`codeforge-mcp.exe` 端到端 stdio smoke 通过。
+- 阶段：G1（§10 施工序步骤 1–6 已 ✅ 完成；步骤 7 依赖清理首项（无用依赖边/工作区元数据归零）已落地 `c2f8176`，剩余 `core::ai` 删除（D-09）、plugin 废弃移除（D-07）、scheduler 取消/超时重写（D-08）；步骤 8 客户端验收未启动）。
+- 工作树：随依赖清理提交后转干净。
+- 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` 全绿（`codeforge-mcp` 18、`codeforge-fleet` 13）；clippy `-D warnings` 通过且 workspace manifest unused 警告已归零；`codeforge-mcp.exe` 端到端 stdio smoke 通过。
 
 ## 2. 已落地提交
 
@@ -31,6 +31,7 @@
 | `2412483` | 取消令牌接入事务：`ApplyOptions.cancellation` + 前置检查 + 每文件写前检查 + 写完后终检，触发即回滚；回归测试证明 token 已 fire 时不产生任何磁盘副作用 | §5 CN-02 步骤 6 |
 | `32f337d` | MCP `notifications/cancelled` 接入在飞请求表并将 `CancellationToken` 传入 `change_apply`/`verification_run`；`VerificationPlan::with_cancellation` 把令牌贴到每条 `CommandSpec`；`core_error` 映射 `ErrorKind::Cancelled` | §5 CN-01/03 步骤 6 |
 | `f498c1c` | fsync 后回读校验（TX-03）：`write_history` 与 fleet `atomic_write` 在 rename 前对比字节，不匹配则丢弃 temp 文件；`apply_preview_inner` 移除多余的 `..default` | §5 TX-03 步骤 6 |
+| `c2f8176` | 依赖清理（步骤 7 首项）：删除已核实无引用的依赖边（benchmark/plugin/git 的 `tracing`、core 的 `codeforge-plugin`/`codeforge-scheduler`、git 的 `codeforge-protocol`、scheduler 的 `tokio-util`、engines 的 `tokio` 移入 dev-dependencies）；`[workspace.dependencies]` 去掉随之失效的三项；`rust-version` 贴到每个成员 crate，删除从未被消费的 `authors`/`homepage`/`keywords`/`categories`。build/clippy/test 全绿、manifest 警告归零 | D-07/D-09 步骤 7 |
 
 ## 3. §5 修复清单状态
 
@@ -71,7 +72,7 @@
 4. **进行中**：12 工具 + 语言矩阵（Rust/TS-JS/Python 优先；provenance 标注；`dependency_trace` 已诚实返回 unavailable）
 5. **进行中**：CLI/fleet/desktop 统一业务路径（政策层唯一）——政策引擎已迁至 `codeforge-protocol` 并接入 `run_command` 与 `.codeforge.toml` 命令；交互式入口（CLI 显式命令、fleet `--apply`）视作操作者授权，不重复叠加授权
 6. **✅ 完成**：验证/证据/取消/恢复（TX-03/04/06、EV-03、CM-04、CN-01…CN-04 全部落地并有回归测试）
-7. 删除迁移后重复路径与无用依赖（unused-dependency 警告清单）
+7. **进行中**：删除迁移后重复路径与无用依赖（unused-dependency 警告清单）——已清 ✅：benchmark/plugin/git 的 `tracing`、core 的 `codeforge-plugin`/`codeforge-scheduler`、git 的 `codeforge-protocol`、scheduler 的 `tokio-util`、engines 的 `tokio`→dev-deps，并去掉随之失效的 `[workspace.dependencies]` 三项与 `authors`/`homepage`/`keywords`/`categories`（`c2f8176`）；**待做**：`core::ai` 删除（D-09）、plugin 废弃移除（D-07）、scheduler 取消/超时重写（D-08）。
 8. 真实客户端验收 + 迁移文档 + RC 交付（v2.0.0-rc.1）
 
 ## 6. 阻塞与未受影响工作
@@ -83,5 +84,5 @@
 
 1. 步骤 5 收尾：确认桌面端复用 `codeforge-core` → `codeforge-protocol::policy` 无重复授权；`.codeforge.toml` 命令政策闸门的端到端冒烟（默认拒绝 → 授权通过）。
 2. 步骤 6 收尾：TX-03/04/06、CM-04、CN-01…CN-04 全部落地；步骤 6 视为 ✅ 完成。下一步进入步骤 7 依赖清理。
-3. 步骤 7：删除迁移后重复路径与无用依赖（`toml`/`tracing`/`codeforge-plugin`/`codeforge-scheduler`/`tokio-util`/`codeforge-protocol` 按需核对）；`core::ai` 删除；plugin 废弃移除。
+3. 步骤 7：依赖清理首项已完成（`c2f8176`：无用依赖边、失效 `[workspace.dependencies]` 项与未消费的 workspace.package 元数据全部删除，manifest 警告归零）。下一步：核对并删除 `core::ai`（D-09，含 `EvidenceLevel`→类别集合、`engine.toml` 并入 project 元数据）→ plugin 废弃移除（D-07）→ scheduler 重写为取消/超时基础设施（D-08）。每子项走 fmt/clippy/test 三闸门后提交。
 4. 步骤 8：真实客户端验收记录（BLOCKED 时留脚本）+ `v2.0.0-rc.1` 候选 + Draft PR。
