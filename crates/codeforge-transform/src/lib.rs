@@ -20,6 +20,8 @@ pub enum TransformError {
     MissingWorkspace(PathBuf),
     #[error("edit target is outside the workspace: {0}")]
     OutsideWorkspace(PathBuf),
+    #[error("edit target uses a Windows reserved device name ({name}): {path:?}")]
+    ReservedDeviceName { name: String, path: PathBuf },
     #[error("edit range {start}..{end} is outside file {file}")]
     RangeOutsideFile {
         file: PathBuf,
@@ -345,6 +347,15 @@ impl TransactionManager {
     }
 
     fn resolve_and_validate(&self, path: &Path) -> Result<PathBuf, TransformError> {
+        #[cfg(windows)]
+        {
+            if let Some(name) = codeforge_protocol::path::windows_reserved_device_name(path) {
+                return Err(TransformError::ReservedDeviceName {
+                    name,
+                    path: path.to_path_buf(),
+                });
+            }
+        }
         let candidate = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -612,6 +623,37 @@ mod tests {
             .undo("../../outside-direc")
             .expect_err("transaction id must be validated before path use");
         assert!(matches!(error, TransformError::InvalidTransactionId(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preview_rejects_reserved_device_name_on_windows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).expect("root");
+        // "CON.txt" cannot be created on Windows; the boundary check must reject
+        // the requested path in preview before any filesystem touch.
+        let source = "if value == None:\n    pass\n";
+        let range = SourceRange::from_offsets(source, 3, 16).expect("range");
+        let transformation = Transformation::new(
+            "test",
+            Language::Python,
+            "Use is None",
+            "Python identity comparison",
+            vec![FileEdit {
+                file: PathBuf::from("CON.txt"),
+                edits: vec![TextEdit {
+                    range,
+                    replacement: "value is None".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(&root).expect("manager");
+        let error = manager
+            .preview(&[transformation])
+            .expect_err("reserved device name must be rejected on Windows");
+        assert!(matches!(error, TransformError::ReservedDeviceName { .. }));
     }
 
     #[test]

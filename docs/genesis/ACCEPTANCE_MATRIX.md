@@ -13,7 +13,7 @@
 | PB-03 规范化后必须在 root 前缀内 | done | `resolve_checked` 全套用例 |
 | PB-04 逐级解析符号链接（含末段） | done | `rejects_symlink_escape_from_workspace`；`preview_rejects_symlink_escape`（unix） |
 | PB-05 Windows 大小写 | done | `relative_is_case_insensitive_on_windows`（Windows CI） |
-| PB-06 Windows 保留设备名 | pending | — |
+| PB-06 Windows 保留设备名 | done | `codeforge-protocol::path::windows_reserved_device_name` 识别 CON/PRN/AUX/NUL/COM0-9/LPT0-9，覆盖 `CON.txt`、`COM1.tar.gz`、尾随点/空格、跨组件 `src/CON.txt`；普通名 `config.txt`/`COM10`/`COM`/`COMA`/`COM 1` 不误伤。workspace `resolve_checked` 与 transform `resolve_and_validate` 在 Windows 拒绝并回 `ReservedDeviceName`（MCP `CF_RESERVED_NAME` Denied），Unix 视为普通文件不拦（`resolve_allows_reserved_like_name_on_unix` 本机绿）。纯检测逻辑全平台单测本机 GNU 绿（142 通过）；Windows 强制路径由分支 CI windows-latest 的 `resolve_rejects_reserved_device_name_on_windows`/`preview_rejects_reserved_device_name_on_windows`（cfg(windows)）复验 |
 | PB-07 所有读写走 `WorkspacePath` 类型 | pending | 现状仍以 PathBuf + 运行时校验为主 |
 | PB-08 历史/缓存路径受边界约束 | done | `undo_rejects_history_pointing_outside_workspace` |
 | TX-01 temp+fsync+rename 原子写 | done（部分） | `write_history`/`atomic_write(evidence)` 已 fsync |

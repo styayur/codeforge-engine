@@ -1077,9 +1077,9 @@ fn preview_edits(root: &Path, source: &Value) -> Result<PreparedChange, ToolErro
         edits,
     );
     TransactionManager::new(root)
-        .map_err(|error| ToolError::internal(error.to_string()))?
+        .map_err(transform_error)?
         .preview(&[transformation])
-        .map_err(|error| ToolError::internal(error.to_string()))
+        .map_err(transform_error)
 }
 
 fn render_artifacts(
@@ -1230,6 +1230,39 @@ fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
             code: "CF_PATH_ESCAPE".to_owned(),
             kind: ErrorKind::Denied,
             message: format!("path escapes the workspace: {}", path.display()),
+            retryable: false,
+            details: None,
+        },
+        codeforge_workspace::WorkspaceError::ReservedDeviceName { name, path } => ToolError {
+            code: "CF_RESERVED_NAME".to_owned(),
+            kind: ErrorKind::Denied,
+            message: format!(
+                "path uses a Windows reserved device name ({name}): {}",
+                path.display()
+            ),
+            retryable: false,
+            details: None,
+        },
+        other => ToolError::internal(other.to_string()),
+    }
+}
+
+fn transform_error(error: codeforge_transform::TransformError) -> ToolError {
+    match error {
+        codeforge_transform::TransformError::OutsideWorkspace(path) => ToolError {
+            code: "CF_PATH_ESCAPE".to_owned(),
+            kind: ErrorKind::Denied,
+            message: format!("path escapes the workspace: {}", path.display()),
+            retryable: false,
+            details: None,
+        },
+        codeforge_transform::TransformError::ReservedDeviceName { name, path } => ToolError {
+            code: "CF_RESERVED_NAME".to_owned(),
+            kind: ErrorKind::Denied,
+            message: format!(
+                "path uses a Windows reserved device name ({name}): {}",
+                path.display()
+            ),
             retryable: false,
             details: None,
         },

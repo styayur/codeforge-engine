@@ -40,6 +40,8 @@ pub enum WorkspaceError {
     FileTooLarge { path: PathBuf, limit: u64 },
     #[error("path escapes the workspace: {0}")]
     OutsideWorkspace(PathBuf),
+    #[error("path uses a Windows reserved device name ({name}): {path:?}")]
+    ReservedDeviceName { name: String, path: PathBuf },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +222,7 @@ impl WorkspaceManager {
         path: impl AsRef<Path>,
     ) -> std::result::Result<PathBuf, WorkspaceError> {
         let path = path.as_ref();
+        enforce_reserved_names(path)?;
         let candidate = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -300,6 +303,29 @@ fn strip_prefix_components(root: &Path, path: &Path) -> Option<PathBuf> {
         }
     }
     Some(path_components.as_path().to_path_buf())
+}
+
+/// Rejects a path that uses a Windows reserved device name, but only where it is
+/// actually dangerous. On Windows such a name resolves to a device, so the write
+/// must be blocked; on Unix the same names are ordinary files, so the check is a
+/// no-op there. The shared detector still runs on non-Windows builds (result
+/// discarded) so the platform-independent rule stays compiled and exercised on
+/// every host instead of only on the Windows CI runner.
+fn enforce_reserved_names(path: &Path) -> std::result::Result<(), WorkspaceError> {
+    #[cfg(windows)]
+    {
+        if let Some(name) = codeforge_protocol::path::windows_reserved_device_name(path) {
+            return Err(WorkspaceError::ReservedDeviceName {
+                name,
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = codeforge_protocol::path::windows_reserved_device_name(path);
+    }
+    Ok(())
 }
 
 pub fn detect_languages(root: impl AsRef<Path>) -> std::io::Result<Vec<Language>> {
@@ -460,5 +486,26 @@ mod tests {
         let manager = WorkspaceManager::open(temp.path()).expect("workspace");
         let lower = PathBuf::from(manager.root().to_string_lossy().to_lowercase()).join("a.txt");
         assert_eq!(manager.relative(lower), PathBuf::from("a.txt"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_rejects_reserved_device_name_on_windows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let error = manager
+            .resolve_checked(Path::new("CON.txt"))
+            .expect_err("reserved device name must be rejected on Windows");
+        assert!(matches!(error, WorkspaceError::ReservedDeviceName { .. }));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolve_allows_reserved_like_name_on_unix() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("com1.c"), "x").expect("write");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        // On Unix "com1.c" is an ordinary file; the reserved-name rule is not applied.
+        assert!(manager.resolve_checked(Path::new("com1.c")).is_ok());
     }
 }

@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 pub type Result<T, E = ProtocolError> = std::result::Result<T, E>;
 
+pub mod path;
 pub mod policy;
 
 pub use cancellation::CancellationToken;
