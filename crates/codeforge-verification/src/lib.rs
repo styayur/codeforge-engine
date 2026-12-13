@@ -141,6 +141,25 @@ pub struct VerificationPlan {
     pub benchmark: Option<CommandSpec>,
 }
 
+impl VerificationPlan {
+    /// Attach a shared cancellation token to every command in the plan so an
+    /// abort signal reaches each spawned child (CN-01).
+    pub fn with_cancellation(self, token: CancellationToken) -> Self {
+        let attach =
+            |slot: Option<CommandSpec>| slot.map(|spec| spec.with_cancellation(token.clone()));
+        Self {
+            syntax: attach(self.syntax),
+            typecheck: attach(self.typecheck),
+            build: attach(self.build),
+            tests: attach(self.tests),
+            fuzz: attach(self.fuzz),
+            differential: attach(self.differential),
+            equivalence: attach(self.equivalence),
+            benchmark: attach(self.benchmark),
+        }
+    }
+}
+
 impl VerificationPipeline {
     pub async fn run(&self, plan: VerificationPlan) -> VerificationResult {
         let syntax = self.run_optional(plan.syntax).await;

@@ -390,6 +390,26 @@ impl CodeForgeEngine {
         title: impl Into<String>,
         force: bool,
     ) -> Result<codeforge_protocol::TransactionRecord, CoreError> {
+        self.apply_preview_inner(preview, title, force, None)
+    }
+
+    pub fn apply_preview_with_cancellation(
+        &self,
+        preview: &PreparedChange,
+        title: impl Into<String>,
+        force: bool,
+        cancellation: codeforge_protocol::CancellationToken,
+    ) -> Result<codeforge_protocol::TransactionRecord, CoreError> {
+        self.apply_preview_inner(preview, title, force, Some(cancellation))
+    }
+
+    fn apply_preview_inner(
+        &self,
+        preview: &PreparedChange,
+        title: impl Into<String>,
+        force: bool,
+        cancellation: Option<codeforge_protocol::CancellationToken>,
+    ) -> Result<codeforge_protocol::TransactionRecord, CoreError> {
         let verification = verify_prepared_syntax(preview)?;
         Ok(TransactionManager::new(&self.root)?.apply(
             preview,
@@ -398,6 +418,7 @@ impl CodeForgeEngine {
             Vec::new(),
             ApplyOptions {
                 force,
+                cancellation,
                 ..ApplyOptions::default()
             },
         )?)
@@ -414,6 +435,15 @@ impl CodeForgeEngine {
 
     pub async fn verify(&self, full: bool) -> Result<VerificationResult, CoreError> {
         self.verify_root(&self.root, full).await
+    }
+
+    pub async fn verify_with_cancellation(
+        &self,
+        full: bool,
+        cancellation: codeforge_protocol::CancellationToken,
+    ) -> Result<VerificationResult, CoreError> {
+        self.verify_root_with_cancellation(&self.root, full, cancellation)
+            .await
     }
 
     pub async fn benchmark(&self, samples: usize) -> Result<BenchmarkSnapshot, CoreError> {
@@ -537,6 +567,26 @@ impl CodeForgeEngine {
         root: &Path,
         full: bool,
     ) -> Result<VerificationResult, CoreError> {
+        self.verify_root_inner(root, full, None).await
+    }
+
+    /// Verify with a cooperative cancellation token threaded to every
+    /// `CommandSpec` in the plan so an abort reaches each spawned child (CN-01).
+    pub async fn verify_root_with_cancellation(
+        &self,
+        root: &Path,
+        full: bool,
+        cancellation: codeforge_protocol::CancellationToken,
+    ) -> Result<VerificationResult, CoreError> {
+        self.verify_root_inner(root, full, Some(cancellation)).await
+    }
+
+    async fn verify_root_inner(
+        &self,
+        root: &Path,
+        full: bool,
+        cancellation: Option<codeforge_protocol::CancellationToken>,
+    ) -> Result<VerificationResult, CoreError> {
         let workspace = WorkspaceManager::open(root)?;
         let languages = workspace
             .language_stats()
@@ -550,6 +600,10 @@ impl CodeForgeEngine {
             .map(|record| record.path)
             .collect::<Vec<_>>();
         let plan = self.verification_plan(root, &languages, full);
+        let plan = match cancellation {
+            Some(token) => plan.with_cancellation(token),
+            None => plan,
+        };
         let configured_syntax = plan.syntax.is_some();
         let mut result = VerificationPipeline.run(plan).await;
         if !configured_syntax {

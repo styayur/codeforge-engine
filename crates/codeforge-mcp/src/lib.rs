@@ -7,6 +7,10 @@ mod policy;
 mod registry;
 pub mod tools;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use codeforge_protocol::CancellationToken;
 use serde_json::{Value, json};
 
 use crate::jsonrpc::{Request, error, success};
@@ -19,6 +23,7 @@ pub use jsonrpc::run_stdio;
 
 pub struct Server {
     tools: McpServer,
+    inflight: Arc<Mutex<HashMap<Value, CancellationToken>>>,
 }
 
 impl Default for Server {
@@ -31,6 +36,7 @@ impl Server {
     pub fn new() -> Self {
         Self {
             tools: McpServer::new(),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -43,13 +49,37 @@ impl Server {
             )),
             "tools/list" => Some(self.tools_list(request)),
             "tools/call" => Some(self.tools_call(request).await),
-            "notifications/cancelled" | "notifications/initialized" => None,
+            "notifications/cancelled" => {
+                self.cancel_notification(&request);
+                None
+            }
+            "notifications/initialized" => None,
             _ => Some(error(
                 request.id.unwrap_or(Value::Null),
                 -32601,
                 "Method not found",
                 None,
             )),
+        }
+    }
+
+    fn cancel_notification(&self, request: &Request) {
+        // CN-01 transport hook: `notifications/cancelled` carries the request id
+        // we must abort. Tools that observe the token will see `is_cancelled`
+        // flip; those that do not are unaffected. We always drop the entry so a
+        // duplicate notification cannot resurrect a stale token.
+        let Some(id) = request
+            .params
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|params| params.get("requestId").cloned())
+        else {
+            return;
+        };
+        if let Ok(mut guard) = self.inflight.lock()
+            && let Some(token) = guard.remove(&id)
+        {
+            token.cancel();
         }
     }
 
@@ -123,9 +153,19 @@ impl Server {
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
+        let token = CancellationToken::new();
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.insert(id.clone(), token.clone());
+        }
         let started = std::time::Instant::now();
-        let outcome = self.tools.handle_tool(name, &arguments).await;
+        let outcome = self
+            .tools
+            .handle_tool_with_cancellation(name, &arguments, Some(token.clone()))
+            .await;
         let duration_ms = started.elapsed().as_millis() as u64;
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.remove(&id);
+        }
 
         let (text, is_error) = match outcome {
             Ok((data, capability, warnings, truncated, evidence)) => (
@@ -155,5 +195,42 @@ impl Server {
                 "isError": is_error,
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_notification_fires_registered_token() {
+        // CN-01 transport: an inflight request registered under `id` must be
+        // cancelled when a `notifications/cancelled` for the same id arrives.
+        let server = Server::new();
+        let token = CancellationToken::new();
+        let id = json!(42);
+        server
+            .inflight
+            .lock()
+            .expect("inflight lock")
+            .insert(id.clone(), token.clone());
+        assert!(!token.is_cancelled());
+        server
+            .handle(Request {
+                id: None,
+                method: "notifications/cancelled".to_owned(),
+                params: Some(json!({ "requestId": id, "reason": "user aborted" })),
+            })
+            .await;
+        assert!(token.is_cancelled(), "notification must cancel the token");
+        assert!(
+            server
+                .inflight
+                .lock()
+                .expect("inflight lock")
+                .get(&id)
+                .is_none(),
+            "notification must drop the entry"
+        );
     }
 }

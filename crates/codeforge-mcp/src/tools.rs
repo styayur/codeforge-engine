@@ -62,6 +62,16 @@ impl McpServer {
         name: &str,
         arguments: &Value,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        self.handle_tool_with_cancellation(name, arguments, None)
+            .await
+    }
+
+    pub async fn handle_tool_with_cancellation(
+        &self,
+        name: &str,
+        arguments: &Value,
+        cancellation: Option<codeforge_protocol::CancellationToken>,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         match name {
             "project_inspect" => self.project_inspect(arguments).await,
             "project_map" => self.project_map(arguments).await,
@@ -74,9 +84,9 @@ impl McpServer {
             "impact_analyze" => self.impact_analyze(arguments).await,
             "diagnostics_run" => self.diagnostics_run(arguments).await,
             "change_preview" => self.change_preview(arguments).await,
-            "change_apply" => self.change_apply(arguments).await,
+            "change_apply" => self.change_apply(arguments, cancellation).await,
             "verification_plan" => self.verification_plan(arguments).await,
-            "verification_run" => self.verification_run(arguments).await,
+            "verification_run" => self.verification_run(arguments, cancellation).await,
             "evidence_export" => self.evidence_export(arguments).await,
             _ => Err(ToolError::invalid_input(
                 "CF_INVALID_TOOL",
@@ -671,6 +681,7 @@ impl McpServer {
     async fn change_apply(
         &self,
         arguments: &Value,
+        cancellation: Option<codeforge_protocol::CancellationToken>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
         self.policy.require(&root, PermissionLevel::Write, None)?;
@@ -701,9 +712,14 @@ impl McpServer {
             })?;
 
         let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
-        let record = engine
-            .apply_preview(&stored, "MCP change_apply", false)
-            .map_err(core_error)?;
+        let record = match cancellation {
+            Some(token) => engine
+                .apply_preview_with_cancellation(&stored, "MCP change_apply", false, token)
+                .map_err(core_error)?,
+            None => engine
+                .apply_preview(&stored, "MCP change_apply", false)
+                .map_err(core_error)?,
+        };
         let applied = record
             .files
             .iter()
@@ -758,6 +774,7 @@ impl McpServer {
     async fn verification_run(
         &self,
         arguments: &Value,
+        cancellation: Option<codeforge_protocol::CancellationToken>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
         self.policy.require(&root, PermissionLevel::Execute, None)?;
@@ -779,7 +796,13 @@ impl McpServer {
                 "verification plan changed since it was produced; re-run verification_plan",
             ));
         }
-        let result = engine.verify(full).await.map_err(core_error)?;
+        let result = match cancellation {
+            Some(token) => engine
+                .verify_with_cancellation(full, token)
+                .await
+                .map_err(core_error)?,
+            None => engine.verify(full).await.map_err(core_error)?,
+        };
         let (results, summary) = verification_results(&result);
         let data = json!({ "plan_hash": plan_hash, "results": results, "summary": summary });
         Ok((
@@ -1225,6 +1248,15 @@ fn core_error(error: codeforge_core::CoreError) -> ToolError {
             details: None,
         };
     }
+    if message.contains("was cancelled") {
+        return ToolError {
+            code: "CF_CANCELLED".to_owned(),
+            kind: ErrorKind::Cancelled,
+            message,
+            retryable: true,
+            details: None,
+        };
+    }
     if message.contains("verification failed") {
         return ToolError {
             code: "CF_VERIFY_REJECTED".to_owned(),
@@ -1376,5 +1408,56 @@ mod tests {
             .expect_err("plan mismatch");
         assert_eq!(error.code, "CF_VERIFY_PLAN_MISMATCH");
         assert_eq!(error.kind, ErrorKind::Conflict);
+    }
+
+    #[tokio::test]
+    async fn change_apply_short_circuits_on_cancelled_token() {
+        // CN-01/CN-02 across the MCP boundary: a pre-cancelled token must abort
+        // `change_apply` before it touches disk and surface as an ErrorKind of
+        // `cancelled` in the tool envelope.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(root.join("a.py"), "x = 1\n").expect("write a");
+        std::fs::create_dir_all(root.join(".codeforge")).expect("mkdir");
+        std::fs::write(
+            root.join(".codeforge").join("policy.toml"),
+            "[permissions]\nwrite = true\n",
+        )
+        .expect("policy");
+        let server = McpServer::new();
+        let preview_args = json!({
+            "root": root.to_str().unwrap(),
+            "source": {
+                "kind": "edits",
+                "edits": [{
+                    "path": "a.py",
+                    "replacement": "x = 11\n"
+                }]
+            }
+        });
+        let (preview_data, ..) = server
+            .handle_tool("change_preview", &preview_args)
+            .await
+            .expect("preview");
+        let preview_id = preview_data["preview_id"]
+            .as_str()
+            .expect("preview_id")
+            .to_owned();
+        let token = codeforge_protocol::CancellationToken::new();
+        token.cancel();
+        let apply_args = json!({
+            "root": root.to_str().unwrap(),
+            "preview_id": preview_id
+        });
+        let error = server
+            .handle_tool_with_cancellation("change_apply", &apply_args, Some(token))
+            .await
+            .expect_err("apply must refuse to write with a fired token");
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.py")).expect("read a"),
+            "x = 1\n",
+            "cancel before apply may not touch source bytes"
+        );
     }
 }
