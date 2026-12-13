@@ -1,8 +1,34 @@
 # Changelog
 
-## v2.0.0-rc.2 - 2026-12-13
+## v2.0.0-rc.3 - 2026-12-13
 
-> Release candidate from the Genesis architecture reset (cut from `genesis/g1-implementation`, not `main`). Not for production. Supersedes the `v2.0.0-rc.1` candidate, whose tag was never published because the Linux release-preflight clippy gate failed.
+> Release candidate from the Genesis architecture reset (cut from `genesis/g1-implementation`, not `main`). Not for production. Supersedes the never-published rc.1 and rc.2 candidates and is the first Genesis pre-release expected to publish.
+
+### Fixed
+
+- Release pipeline: the rc.2 Windows build failed because Tauri's WiX `.msi` bundler rejects an alphanumeric pre-release identifier (`2.0.0-rc.N`). Windows **prerelease** builds now use NSIS (`setup.exe`); stable builds keep MSI + NSIS, Linux is unchanged. (rc.1's Linux clippy `PathBuf` fix from `5d1590e` is carried forward.)
+
+### Added
+
+- New `codeforge-mcp` crate: a stdio JSON-RPC 2.0 MCP server exposing 12 tools (project/code intelligence, sourced diagnostics, change preview/apply, verification plan/run, evidence export) behind a unified success/error envelope with stable `CF_*` codes and honest capability limits.
+- `verification_run` binds an optional `plan_hash` (`CF_VERIFY_PLAN_MISMATCH` on a swapped plan); verification checks now record structured `exit_code` and `reason` (`timeout`/`denied`/`unavailable`/`cancelled`).
+- Reproducible offline acceptance harness `scripts/verify_mcp_agent_acceptance.py` (server-side G1 conditions; real-external-agent conditions remain BLOCKED).
+
+### Changed
+
+- Path boundary enforced (rejects absolute/`..`/final-component symlink escapes); permission engine unified in `codeforge-protocol` with **Write/Execute denied by default** and no self-authorization from untrusted repositories; transaction history integrity-hashed with atomic write + rename re-read; workspace exclusive lock; whole process-tree termination on timeout/cancel; verification no longer passes on a missing/skipped/unavailable required slot; `GO-PERFORMANCE-001` rewrites only exact `>= 0`; fleet evidence `latest()` orders by modification time.
+
+### Removed
+
+- Crates `codeforge-plugin` and `codeforge-scheduler`, the `core::ai` module, `protocol::TaskRecord`/`TaskStatus`, and orphan `engines/*/engine.toml` manifests (each verified zero in-repo `.rs` references). Cancellation/timeout now carried by `codeforge-protocol::CancellationToken`.
+
+### Compatibility
+
+- Breaking for external Rust consumers of the removed items and for workflows relying on out-of-workspace writes or self-authorized execution. Consumer-facing deltas and data-format notes: `docs/genesis/MIGRATION_NOTES.md`. CLI v1.1.1 subcommands/flags/JSON fields otherwise unchanged (additive only). Rust 1.90 MSRV retained.
+
+## v2.0.0-rc.2 - 2026-12-13 (unpublished)
+
+> **Withdrawn candidate.** Cut from `genesis/g1-implementation`; the Linux clippy fix landed and the preflight + Linux build passed, but the Windows build job failed because Tauri's WiX `.msi` bundler rejects the alphanumeric pre-release identifier in `2.0.0-rc.2`. Publish was skipped, so no pre-release or assets were produced. Superseded by v2.0.0-rc.3 (Windows prereleases now bundle as NSIS).
 
 ### Fixed
 
