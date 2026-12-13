@@ -6,7 +6,7 @@
 
 ## 1. 当前状态
 
-- 阶段：G1（§10 施工序步骤 1–4 已完成；步骤 5「政策层唯一」已完成；步骤 6 取消/证据/事务/工作区锁已收尾，剩余仅 TX-03 归入步骤 7）。
+- 阶段：G1（§10 施工序步骤 1–4 已完成；步骤 5「政策层唯一」已完成；步骤 6 验证/证据/取消/恢复已 ✅ 完成，剩余进入步骤 7 依赖清理与步骤 8 客户端验收）。
 - 工作树：随政策层唯一化提交后转干净。
 - 验证基线：`cargo +stable-x86_64-pc-windows-gnu test --workspace --exclude codeforge-desktop --offline` 全绿（`codeforge-mcp` 15、`codeforge-fleet` 13）；clippy `-D warnings` 通过（仅遗留 manifest 级 unused-dependency 警告，属步骤 7 清理项）；`codeforge-mcp.exe` 端到端 stdio smoke 通过。
 
@@ -30,13 +30,14 @@
 | `b6d485f` | 取消令牌接入验证：`CancellationToken` 进入 `codeforge-protocol`；`CommandSpec::with_cancellation` + `run_command` 观察；`VerificationError::Cancelled` + `run_optional` 记 `reason: "cancelled"` | §5 CN-01/03/04 步骤 6 |
 | `2412483` | 取消令牌接入事务：`ApplyOptions.cancellation` + 前置检查 + 每文件写前检查 + 写完后终检，触发即回滚；回归测试证明 token 已 fire 时不产生任何磁盘副作用 | §5 CN-02 步骤 6 |
 | `32f337d` | MCP `notifications/cancelled` 接入在飞请求表并将 `CancellationToken` 传入 `change_apply`/`verification_run`；`VerificationPlan::with_cancellation` 把令牌贴到每条 `CommandSpec`；`core_error` 映射 `ErrorKind::Cancelled` | §5 CN-01/03 步骤 6 |
+| `f498c1c` | fsync 后回读校验（TX-03）：`write_history` 与 fleet `atomic_write` 在 rename 前对比字节，不匹配则丢弃 temp 文件；`apply_preview_inner` 移除多余的 `..default` | §5 TX-03 步骤 6 |
 
 ## 3. §5 修复清单状态
 
 | 项 | 状态 | 说明 |
 |---|---|---|
 | undo/路径边界 | ✅ 完成 | workspace `resolve_checked`；transform `resolve_and_validate` 全路径规范化；末段 symlink；历史 id/路径重校验 |
-| 变更/事务 | ✅ 完成 | temp+fsync+rename、条件回滚、**历史完整性哈希（TX-04）**、**工作区排他锁（CM-04）**、**多文件部分失败回滚（TX-06）** 已落地并各有回归测试；剩余：rename 前对 temp 内容再哈希（TX-03）留待后续步骤 |
+| 变更/事务 | ✅ 完成 | temp+fsync+rename、条件回滚、**历史完整性哈希（TX-04）**、**工作区排他锁（CM-04）**、**多文件部分失败回滚（TX-06）**、**rename 前回读校验（TX-03）** 全部落地并有回归测试 |
 | 命令执行与授权 | ✅ 部分 | CE-01/03/04/05 已做；政策引擎已唯一化（迁至 `codeforge-protocol`），`VerificationPipeline::run_command` 现按 `policy_root` 重新校验 `Execute` 与程序允许列表；`.codeforge.toml` 自定义命令默认绑定仓库政策（拒绝自授权）；**未做**：`codeql --program` 收紧、CE-08 发布分离 → 步骤 7；CLI/fleet 交互式写/执行仍视为操作者显式授权 |
 | 进程生命周期 | ✅ 完成 | 进程树终止已做；取消令牌 CN-01…CN-04 贯穿 protocol/verification/transform/MCP 四层并有回归测试；`notifications/cancelled` → 在飞请求表 → `VerificationPlan::with_cancellation` 端到端接通 |
 | 验证判定与误改写 | ✅ 完成 | `accepted()`、Go/C 槽位、format/lint 冒充、GO-PERFORMANCE-001 反例 |
@@ -69,7 +70,7 @@
 3. ✅ Core API + MCP 工作流（`codeforge-mcp` crate 已落地：传输、信封、策略、12 工具、端到端 smoke）
 4. **进行中**：12 工具 + 语言矩阵（Rust/TS-JS/Python 优先；provenance 标注；`dependency_trace` 已诚实返回 unavailable）
 5. **进行中**：CLI/fleet/desktop 统一业务路径（政策层唯一）——政策引擎已迁至 `codeforge-protocol` 并接入 `run_command` 与 `.codeforge.toml` 命令；交互式入口（CLI 显式命令、fleet `--apply`）视作操作者授权，不重复叠加授权
-6. **收尾**：验证/证据/取消/恢复（TX-04、EV-03、CM-04、TX-06、CN-01…CN-04 全部落地并有回归测试）；剩余：rename 前对 temp 内容再哈希（TX-03）留待步骤 7
+6. **✅ 完成**：验证/证据/取消/恢复（TX-03/04/06、EV-03、CM-04、CN-01…CN-04 全部落地并有回归测试）
 7. 删除迁移后重复路径与无用依赖（unused-dependency 警告清单）
 8. 真实客户端验收 + 迁移文档 + RC 交付（v2.0.0-rc.1）
 
@@ -81,6 +82,6 @@
 ## 7. 下一具体动作
 
 1. 步骤 5 收尾：确认桌面端复用 `codeforge-core` → `codeforge-protocol::policy` 无重复授权；`.codeforge.toml` 命令政策闸门的端到端冒烟（默认拒绝 → 授权通过）。
-2. 步骤 6 收尾：MCP `notifications/cancelled` → 工具消费（`VerificationPlan::with_cancellation` + `apply_preview_with_cancellation`）已接通；剩余 TX-03（rename 前对 temp 内容再哈希）归入步骤 7 依赖清理窗口。
+2. 步骤 6 收尾：TX-03/04/06、CM-04、CN-01…CN-04 全部落地；步骤 6 视为 ✅ 完成。下一步进入步骤 7 依赖清理。
 3. 步骤 7：删除迁移后重复路径与无用依赖（`toml`/`tracing`/`codeforge-plugin`/`codeforge-scheduler`/`tokio-util`/`codeforge-protocol` 按需核对）；`core::ai` 删除；plugin 废弃移除。
 4. 步骤 8：真实客户端验收记录（BLOCKED 时留脚本）+ `v2.0.0-rc.1` 候选 + Draft PR。

@@ -2,7 +2,7 @@
 
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（HEAD `32f337d`，分支 `genesis/g1-implementation`）。
+> 更新于 2026-12-13（HEAD `f498c1c`，分支 `genesis/g1-implementation`）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 
@@ -18,7 +18,7 @@
 | PB-08 历史/缓存路径受边界约束 | done | `undo_rejects_history_pointing_outside_workspace` |
 | TX-01 temp+fsync+rename 原子写 | done（部分） | `write_history`/`atomic_write(evidence)` 已 fsync |
 | TX-02 写入前校验 before_hash | done | transform `apply` |
-| TX-03 复核哈希后 rename | pending | 步骤 6 |
+| TX-03 复核哈希后 rename | done | transform `write_history` 与 fleet `atomic_write` 均 fsync 后回读并比对字节，不匹配则丢弃 temp 文件并返回 `CorruptTransaction` / `FleetError::Io`（`f498c1c`） |
 | TX-04 历史完整性哈希 | done | `TransactionRecord.integrity` = 去除自身字段后的规范 JSON 的 SHA-256；`undo`/`history` 加载时校验；单测 `undo_rejects_tampered_history_content`（越界路径 + 合法完整性哈希仍被 `OutsideWorkspace` 拒绝） |
 | TX-05 历史路径重校验 | done | transform `undo` |
 | TX-06 多文件部分失败回滚 | done | `apply_rolls_back_preceding_files_when_later_write_fails`（故障注入：将第二目标改为目录 → 断言首文件字节回原、历史目录无残留 `.json`） |
