@@ -743,6 +743,7 @@ async fn run_formatter_pipeline(
             Vec::new(),
             ApplyOptions {
                 force: !context.config.policy.rollback_on_failure,
+                ..ApplyOptions::default()
             },
         )?;
         if let Some(branch) = branch {
@@ -869,7 +870,10 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
         "fleet refactor sandbox",
         VerificationResult::default(),
         Vec::new(),
-        ApplyOptions { force: true },
+        ApplyOptions {
+            force: true,
+            ..ApplyOptions::default()
+        },
     )?;
     let sandbox_verification = CodeForgeEngine::open(sandbox.root())?.verify(true).await?;
     let status = if verification_passes(&context.config, &sandbox_verification) {
@@ -928,6 +932,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
             Vec::new(),
             ApplyOptions {
                 force: !context.config.policy.rollback_on_failure,
+                ..ApplyOptions::default()
             },
         )?;
         if let Some(branch) = branch {
@@ -1082,7 +1087,10 @@ async fn verify_sandbox_with_transformations(
             "fleet formatter sandbox",
             baseline.clone(),
             Vec::new(),
-            ApplyOptions { force: true },
+            ApplyOptions {
+                force: true,
+                ..ApplyOptions::default()
+            },
         )?;
     }
     Ok(CodeForgeEngine::open(sandbox_root)?.verify(true).await?)

@@ -396,7 +396,10 @@ impl CodeForgeEngine {
             title,
             verification,
             Vec::new(),
-            ApplyOptions { force },
+            ApplyOptions {
+                force,
+                ..ApplyOptions::default()
+            },
         )?)
     }
 
@@ -500,7 +503,7 @@ impl CodeForgeEngine {
             "Verified optimization candidate",
             syntax,
             Vec::new(),
-            ApplyOptions { force: false },
+            ApplyOptions::default(),
         )?;
 
         let verification = self.verify_root(sandbox.root(), true).await?;

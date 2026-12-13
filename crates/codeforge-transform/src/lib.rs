@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use codeforge_protocol::{
-    BenchmarkResult, FilePatch, Patch, TextEdit, TransactionFile, TransactionRecord,
-    Transformation, VerificationResult,
+    BenchmarkResult, CancellationToken, FilePatch, Patch, TextEdit, TransactionFile,
+    TransactionRecord, Transformation, VerificationResult,
 };
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -44,6 +44,8 @@ pub enum TransformError {
     CorruptTransaction(String),
     #[error("workspace is busy with another transaction: {0}")]
     WorkspaceBusy(PathBuf),
+    #[error("apply was cancelled after touching {0} file(s)")]
+    Cancelled(usize),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -69,6 +71,7 @@ pub struct PreparedChange {
 #[derive(Debug, Clone, Default)]
 pub struct ApplyOptions {
     pub force: bool,
+    pub cancellation: Option<CancellationToken>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +176,13 @@ impl TransactionManager {
         benchmarks: Vec<BenchmarkResult>,
         options: ApplyOptions,
     ) -> Result<TransactionRecord, TransformError> {
+        if options
+            .cancellation
+            .as_ref()
+            .is_some_and(|t| t.is_cancelled())
+        {
+            return Err(TransformError::Cancelled(0));
+        }
         if !options.force && !verification.accepted() {
             return Err(TransformError::VerificationRejected);
         }
@@ -208,32 +218,63 @@ impl TransactionManager {
         };
         transaction.integrity = Some(integrity_of(&transaction)?);
 
+        if options
+            .cancellation
+            .as_ref()
+            .is_some_and(|t| t.is_cancelled())
+        {
+            // CN-02: history is a side effect too; skip the write entirely.
+            return Err(TransformError::Cancelled(0));
+        }
         self.write_history(&transaction)?;
         let mut written = Vec::<PathBuf>::new();
         for file in &prepared.files {
+            if options
+                .cancellation
+                .as_ref()
+                .is_some_and(|t| t.is_cancelled())
+            {
+                // CN-02: no further writes after the token fires. Roll the
+                // files we already touched back to their pre-apply bytes and
+                // drop the history record so `undo` never sees a half-run.
+                self.rollback(&transaction.id, prepared, &written);
+                return Err(TransformError::Cancelled(written.len()));
+            }
             if let Err(error) = fs::write(&file.path, &file.after) {
-                for written_path in written.into_iter().rev() {
-                    let Some(original) = prepared
-                        .files
-                        .iter()
-                        .find(|candidate| candidate.path == written_path)
-                    else {
-                        continue;
-                    };
-                    // Only roll back files still carrying our written content;
-                    // never clobber a concurrent edit made after our write.
-                    if fs::read_to_string(&written_path)
-                        .is_ok_and(|current| hash_text(&current) == original.after_hash)
-                    {
-                        let _ = fs::write(&written_path, &original.before);
-                    }
-                }
-                let _ = fs::remove_file(self.history_path(&transaction.id));
+                self.rollback(&transaction.id, prepared, &written);
                 return Err(error.into());
             }
             written.push(file.path.clone());
         }
+        if options
+            .cancellation
+            .as_ref()
+            .is_some_and(|t| t.is_cancelled())
+        {
+            self.rollback(&transaction.id, prepared, &written);
+            return Err(TransformError::Cancelled(written.len()));
+        }
         Ok(transaction)
+    }
+
+    fn rollback(&self, transaction_id: &str, prepared: &PreparedChange, written: &[PathBuf]) {
+        for written_path in written.iter().rev() {
+            let Some(original) = prepared
+                .files
+                .iter()
+                .find(|candidate| candidate.path == *written_path)
+            else {
+                continue;
+            };
+            // Only roll back files still carrying our written content; never
+            // clobber a concurrent edit made after our write.
+            if fs::read_to_string(written_path)
+                .is_ok_and(|current| hash_text(&current) == original.after_hash)
+            {
+                let _ = fs::write(written_path, &original.before);
+            }
+        }
+        let _ = fs::remove_file(self.history_path(transaction_id));
     }
 
     pub fn undo(&self, transaction_id: &str) -> Result<TransactionRecord, TransformError> {
@@ -814,6 +855,70 @@ mod tests {
             assert_eq!(
                 leftovers, 0,
                 "history must not retain a rolled-back transaction"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_refuses_to_touch_disk_when_cancellation_is_already_fired() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let a = temp.path().join("a.py");
+        fs::write(&a, "x = 1\n").expect("write a");
+        let ta = Transformation::new(
+            "test",
+            Language::Python,
+            "a",
+            "a",
+            vec![FileEdit {
+                file: a.clone(),
+                edits: vec![TextEdit {
+                    range: SourceRange::from_offsets("x = 1\n", 0, 5).expect("range a"),
+                    replacement: "x = 11".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let prepared = manager.preview(&[ta]).expect("preview");
+        let verification = VerificationResult {
+            syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            ..VerificationResult::default()
+        };
+        let token = codeforge_protocol::CancellationToken::new();
+        token.cancel();
+        let error = manager
+            .apply(
+                &prepared,
+                "cancelled",
+                verification,
+                Vec::new(),
+                ApplyOptions {
+                    force: false,
+                    cancellation: Some(token),
+                },
+            )
+            .expect_err("a fired token must short-circuit apply");
+        assert!(
+            matches!(error, TransformError::Cancelled(0)),
+            "expected Cancelled(0), got {error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&a).expect("read a"),
+            "x = 1\n",
+            "no bytes may be written once the token has fired"
+        );
+        let history_dir = manager.history_dir();
+        if history_dir.exists() {
+            let leftovers = fs::read_dir(&history_dir)
+                .expect("history dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().and_then(|v| v.to_str()) == Some("json"))
+                .count();
+            assert_eq!(
+                leftovers, 0,
+                "history must not retain a cancelled transaction"
             );
         }
     }
