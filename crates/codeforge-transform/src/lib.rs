@@ -748,6 +748,76 @@ mod tests {
             .expect("apply after release");
     }
 
+    #[test]
+    fn apply_rolls_back_preceding_files_when_later_write_fails() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let a = temp.path().join("a.py");
+        let b = temp.path().join("b.py");
+        fs::write(&a, "x = 1\n").expect("write a");
+        fs::write(&b, "y = 2\n").expect("write b");
+        let ta = Transformation::new(
+            "test",
+            Language::Python,
+            "a",
+            "a",
+            vec![FileEdit {
+                file: a.clone(),
+                edits: vec![TextEdit {
+                    range: SourceRange::from_offsets("x = 1\n", 0, 5).expect("range a"),
+                    replacement: "x = 11".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let tb = Transformation::new(
+            "test",
+            Language::Python,
+            "b",
+            "b",
+            vec![FileEdit {
+                file: b.clone(),
+                edits: vec![TextEdit {
+                    range: SourceRange::from_offsets("y = 2\n", 0, 5).expect("range b"),
+                    replacement: "y = 22".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let prepared = manager.preview(&[ta, tb]).expect("preview");
+        fs::remove_file(&b).expect("remove b");
+        fs::create_dir(&b).expect("replace b with a directory");
+        let verification = VerificationResult {
+            syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            ..VerificationResult::default()
+        };
+        let error = manager
+            .apply(
+                &prepared,
+                "test",
+                verification,
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect_err("apply must fail on the sabotaged second write");
+        assert!(matches!(error, TransformError::Io(_)));
+        assert_eq!(fs::read_to_string(&a).expect("read a"), "x = 1\n");
+        let history_dir = manager.history_dir();
+        if history_dir.exists() {
+            let leftovers = fs::read_dir(&history_dir)
+                .expect("history dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().and_then(|v| v.to_str()) == Some("json"))
+                .count();
+            assert_eq!(
+                leftovers, 0,
+                "history must not retain a rolled-back transaction"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn preview_rejects_symlink_escape() {
