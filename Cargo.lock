@@ -557,7 +557,6 @@ dependencies = [
 name = "codeforge-core"
 version = "1.1.1"
 dependencies = [
- "async-trait",
  "codeforge-benchmark",
  "codeforge-diagnostics",
  "codeforge-engines",

@@ -1,6 +1,5 @@
 //! Shared orchestration used by both the CLI and Tauri desktop application.
 
-mod ai;
 mod config;
 pub mod context;
 pub mod external;
@@ -28,9 +27,6 @@ use codeforge_verification::{
 use codeforge_workspace::{WorkspaceError, WorkspaceManager};
 use serde::{Deserialize, Serialize};
 
-pub use ai::{
-    AiError, AiExplanation, AiPolicy, AiProvider, AiTransformProposal, DisabledAiProvider,
-};
 pub use config::{CodeForgeConfig, CommandConfig};
 pub use sandbox::{Sandbox, SandboxError};
 
