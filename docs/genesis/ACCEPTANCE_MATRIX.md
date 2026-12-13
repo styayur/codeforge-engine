@@ -2,7 +2,7 @@
 
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（分支 `genesis/g1-implementation`，`v2.0.0-rc.2` 候选：rc.1 tag 因 ubuntu preflight 死 import 红且从未发布，`5d1590e` 修复后采不覆盖标签原则向前复切 rc.2；workspace/桌面版本、release notes、CHANGELOG 已随本候选提交对齐）。
+> 更新于 2026-12-13（分支 `genesis/g1-implementation`，`v2.0.0-rc.3` 候选：rc.1 挂 Linux clippy 死 import、rc.2 挂 Windows WiX msi 拒绝字母 pre-release 版本，均未发布；`5d1590e`+`d5558e3` 修复后 Windows 预发布改用 NSIS，按不覆盖标签原则向前切 rc.3；workspace/桌面版本、release notes、CHANGELOG 已随本候选提交对齐）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 
@@ -87,7 +87,7 @@
 |---|---|---|
 | 本机 GNU 目标 clippy/test/fmt | done | `stable-x86_64-pc-windows-gnu`，排除 desktop |
 | 平台矩阵（ubuntu/windows/macOS） | pending | 需 CI 验证（Mac 缺 runner） |
-| RC 发布 preflight（rc.1 失败 → rc.2 复切） | done（待 tag CI 复验） | rc.1 tag 首跑 ubuntu `Release preflight` 因 `codeforge-workspace` 死 import `PathBuf`（仅 `#[cfg(windows)]` 用例消费）触 `-D unused-imports` 红，Build/Publish 跳过、未产出预发布；`5d1590e` 将 `PathBuf` 收敛至 `#[cfg(windows)]` 后分支 CI `49116837343` ubuntu+windows+MSRV 全绿。采「不覆盖历史标签」原则向前切 `v2.0.0-rc.2`（本机 fmt/clippy/test `--locked` 全绿、`--version` 贴住冒烟），待 rc.2 tag 的 `release.yml` 复验 |
+| RC 发布 preflight（rc.1 clippy → rc.2 msi → rc.3 NSIS） | in-progress（待 rc.3 tag CI 复验） | rc.1 tag ubuntu preflight 因死 import `PathBuf` 红（`5d1590e` 修，分支 CI `49116837343` 全绿）；rc.2 tag preflight + linux 构建均 success，唯 windows-x64 挂于 `tauri-bundler .../windows/msi/mod.rs` 报「pre-release 段须数字且 ≤65535 for msi target」（`2.0.0-rc.N` 含字母），Publish 跳过、rc.1/rc.2 皆未产出预发布。`d5558e3` 令 Windows 预发布改用 `--bundles nsis`（稳定版仍 msi+nsis、Linux 不变）并放宽 `fail_on_unmatched_files:false`；`package_release_assets.py` 已支持 `.exe`。向前切 `v2.0.0-rc.3` 待 tag CI 复验 |
 | `deny.toml` 接入 CI | pending | 步骤 7/8 |
 | CodeQL 7 条 dismissed 告警处置留痕 | pending | 需用户授权（`dismissal_reason` 处置） |
 | 桌面 pnpm build/启动 | blocked | 本机未复验（需 Node/MSVC 侧；本轮 GNU 排除） |
