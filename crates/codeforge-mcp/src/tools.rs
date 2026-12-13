@@ -1460,4 +1460,261 @@ mod tests {
             "cancel before apply may not touch source bytes"
         );
     }
+
+    #[tokio::test]
+    async fn project_map_groups_modules_without_import_edges() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        std::fs::create_dir_all(dir.path().join("tests")).expect("mkdir tests");
+        std::fs::write(dir.path().join("src").join("lib.rs"), "pub fn a() {}\n").expect("write");
+        std::fs::write(dir.path().join("tests").join("t.rs"), "fn b() {}\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({ "root": dir.path().to_str().unwrap() });
+        let (data, _cap, warnings, truncated, _ev) = server
+            .handle_tool("project_map", &arguments)
+            .await
+            .expect("map");
+        // No import resolution exists, so module edges are never fabricated.
+        assert_eq!(data["edges"].as_array().expect("edges").len(), 0);
+        assert!(!truncated);
+        let modules = data["modules"].as_array().expect("modules");
+        let ids: Vec<&str> = modules
+            .iter()
+            .map(|module| module["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"src"), "modules={ids:?}");
+        assert!(ids.contains(&"tests"), "modules={ids:?}");
+        assert!(
+            modules
+                .iter()
+                .all(|module| module["provenance"] == "heuristic"),
+            "directory groups must be labelled heuristic"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.code == "CF_NO_IMPORT_RESOLUTION"),
+            "the honest no-import-resolution warning must be present"
+        );
+    }
+
+    #[tokio::test]
+    async fn impact_analyze_requires_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({ "root": dir.path().to_str().unwrap() });
+        let error = server
+            .handle_tool("impact_analyze", &arguments)
+            .await
+            .expect_err("targets required");
+        assert_eq!(error.code, "CF_INVALID_INPUT");
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn impact_analyze_returns_heuristic_envelope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.rs"), "pub fn helper() {}\n").expect("write a");
+        std::fs::write(dir.path().join("b.rs"), "fn main() {\n    helper();\n}\n")
+            .expect("write b");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "targets": [{ "path": "a.rs" }],
+        });
+        let (data, _cap, _warnings, truncated, _ev) = server
+            .handle_tool("impact_analyze", &arguments)
+            .await
+            .expect("impact");
+        assert!(data["impacted"].is_array());
+        assert!(data["related_tests"].is_array());
+        assert!(data["partial"].is_boolean());
+        assert_eq!(data["partial"].as_bool().unwrap(), truncated);
+        assert!(
+            data["impacted"]
+                .as_array()
+                .expect("impacted")
+                .iter()
+                .all(|item| item["provenance"] == "heuristic"),
+            "impact items are heuristic, never semantic proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_run_reports_builtin_findings_envelope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("main.py"),
+            "import os\nprint(os.getcwd())\n",
+        )
+        .expect("write");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "engines": ["builtin"],
+        });
+        let (data, _cap, _warnings, _truncated, _ev) = server
+            .handle_tool("diagnostics_run", &arguments)
+            .await
+            .expect("builtin diagnostics run under the default analyze grant");
+        assert!(data["findings"].is_array(), "findings must be an array");
+        assert!(
+            data["engines_used"].is_array(),
+            "engines_used must be an array"
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_run_denies_external_engine_without_execute_grant() {
+        // An untrusted repository cannot self-authorize spawning external
+        // analyzers: include_external requires an Execute grant that the default
+        // policy denies.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "include_external": true,
+        });
+        let error = server
+            .handle_tool("diagnostics_run", &arguments)
+            .await
+            .expect_err("external analysis needs an execute grant");
+        assert_eq!(error.code, "CF_POLICY_COMMAND_DENIED");
+        assert_eq!(error.kind, ErrorKind::Denied);
+    }
+
+    #[tokio::test]
+    async fn change_preview_returns_hashed_edit_preview() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.py"), "x = 1\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "source": {
+                "kind": "edits",
+                "edits": [{ "path": "a.py", "replacement": "x = 42\n" }]
+            }
+        });
+        let (data, _cap, _warnings, truncated, _ev) = server
+            .handle_tool("change_preview", &arguments)
+            .await
+            .expect("preview");
+        assert!(!truncated);
+        assert!(
+            data["preview_id"].as_str().is_some_and(|id| !id.is_empty()),
+            "preview must yield a handle for change_apply"
+        );
+        assert_eq!(data["risk"], "review_required");
+        assert_eq!(data["requires_approval"], true);
+        let files = data["files"].as_array().expect("files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "a.py");
+        let before = files[0]["before_hash"].as_str().expect("before_hash");
+        let after = files[0]["after_hash"].as_str().expect("after_hash");
+        assert_ne!(before, after, "an edit must change the content hash");
+        assert_eq!(files[0]["bytes"].as_u64(), Some("x = 42\n".len() as u64));
+        assert!(data["patch"].as_str().unwrap().contains("42"));
+    }
+
+    #[tokio::test]
+    async fn change_preview_rejects_unknown_source_kind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "source": { "kind": "shell", "command": "rm -rf /" },
+        });
+        let error = server
+            .handle_tool("change_preview", &arguments)
+            .await
+            .expect_err("unknown source kind must be refused");
+        assert_eq!(error.code, "CF_INVALID_INPUT");
+    }
+
+    #[tokio::test]
+    async fn verification_plan_binds_deterministic_plan_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({ "root": dir.path().to_str().unwrap(), "full": true });
+        let (data, _cap, _warnings, _truncated, _ev) = server
+            .handle_tool("verification_plan", &arguments)
+            .await
+            .expect("plan");
+        let checks = data["checks"].as_array().expect("checks");
+        assert!(
+            checks.iter().all(|check| check["available"].is_boolean()),
+            "each check must carry an honest PATH-probe availability flag"
+        );
+        let hash = data["plan_hash"].as_str().expect("plan_hash");
+        assert_eq!(hash.len(), 64, "plan_hash is a sha256 fingerprint");
+        // The random plan_id differs between calls, but the hash depends only on
+        // the checks, so it stays stable — that is what change_apply relies on.
+        let (again, ..) = server
+            .handle_tool("verification_plan", &arguments)
+            .await
+            .expect("plan again");
+        assert_eq!(again["plan_hash"].as_str().unwrap(), hash);
+        assert_ne!(
+            again["plan_id"].as_str().unwrap(),
+            data["plan_id"].as_str().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn evidence_export_inline_labels_integrity_unverified() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "format": "json",
+        });
+        let (data, _cap, warnings, _truncated, _ev) = server
+            .handle_tool("evidence_export", &arguments)
+            .await
+            .expect("export");
+        assert_eq!(data["bundle"]["schema_version"], 1);
+        assert_eq!(
+            data["integrity"], "unverified",
+            "hashes are fingerprints, not signatures"
+        );
+        let artifacts = data["artifacts"].as_array().expect("artifacts");
+        assert!(
+            artifacts
+                .iter()
+                .any(|artifact| artifact["kind"] == "evidence.json")
+        );
+        let hashes = data["hashes"].as_array().expect("hashes");
+        assert!(
+            hashes
+                .iter()
+                .all(|entry| entry["sha256"].as_str().unwrap().len() == 64)
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.code == "CF_EVIDENCE_UNVERIFIED"),
+            "the unverified-integrity warning must accompany exported evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn evidence_export_rejects_unknown_format() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "format": "docx",
+        });
+        let error = server
+            .handle_tool("evidence_export", &arguments)
+            .await
+            .expect_err("unknown export format");
+        assert_eq!(error.code, "CF_EVIDENCE_FORMAT");
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+    }
 }
