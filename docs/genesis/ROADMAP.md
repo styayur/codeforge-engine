@@ -121,4 +121,4 @@
 - 各阶段工期与资源未评估（本轮不做排期）。
 - `rmcp` 与本仓 MSRV（1.90）/ edition 2024 的兼容未实测。
 - G2 的 LSP 语言覆盖范围未确定。
-- G5 是否保留 `codeforge-plugin` 未决策（见 [RISKS.md](RISKS.md)）。
+- G5 是否保留 `codeforge-plugin` 已决策删除（`737a99f`，见 [RISKS.md](RISKS.md) D-07）。

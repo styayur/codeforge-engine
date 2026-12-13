@@ -39,8 +39,8 @@
 
 | 问题 | 证据 | 影响 |
 |---|---|---|
-| **死依赖**：`core → plugin` | `crates/codeforge-core/Cargo.toml:14` 声明；全仓 `.rs` 中 `codeforge_plugin` **零命中** | 插件系统未接入运行时，却随 core→fleet→cli/desktop 传递编译 |
-| **死依赖**：`core → scheduler` | `crates/codeforge-core/Cargo.toml:16` 声明；全仓 `.rs` 中 `codeforge_scheduler` **零命中** | 取消/超时/有界调度能力完全未被使用（与“验证超时只杀直接子进程”“取消仅启动前检查”一致） |
+| **死依赖**：`core → plugin` | ✅ 已处理：边随 `c2f8176` 摘除，`codeforge-plugin` crate 于 `737a99f` 删除 | 插件系统未接入运行时，却随 core→fleet→cli/desktop 传递编译 |
+| **死依赖**：`core → scheduler` | ✅ 边随 `c2f8176` 摘除；`codeforge-scheduler` crate 仍零引用，待 D-08 收尾删除 | 取消/超时/有界调度能力完全未被使用（改由 `codeforge-protocol::CancellationToken` 承载） |
 | **重复实现**：`fleet` 与 `core` 各写一套 git 分支同步 | `crates/codeforge-fleet/src/runner.rs:1387` vs `crates/codeforge-core/src/lib.rs:1312` | 两处均绕过 `codeforge-git`；行为可能漂移 |
 | **重复实现**：诊断→变换转换 | `fleet/src/runner.rs:1137` vs `core/src/lib.rs:369-378,471-491` | 同上 |
 | **重复实现**：sandbox→preview→apply→verify 流程 | `fleet/src/runner.rs:1076` vs `core/src/lib.rs:493-505` | 策略闸门只在 fleet 生效，core 路径无同等门禁 |

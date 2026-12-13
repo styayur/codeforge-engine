@@ -99,7 +99,7 @@
 
 | 对象 | 现状证据 | 选项 |
 |---|---|---|
-| `codeforge-plugin` | 全仓 `.rs` 零引用（已验证）；`engines/*/engine.toml` 仅被其自身单元测试读取（`plugin/src/lib.rs:228-239`）；`permissions` 不作用于任何运行时；无加载、无执行、无沙箱 | **A. 废弃**（推荐，G0–G5 不需要插件系统）；**B. 接入为“工具清单声明”**，仅用于 `project_inspect` 展示工具元数据，仍不执行 |
+| `codeforge-plugin` | 全仓 `.rs` 零引用（已验证）；`engines/*/engine.toml` 仅被其自身单元测试读取（`plugin/src/lib.rs:228-239`）；`permissions` 不作用于任何运行时；无加载、无执行、无沙箱 | ✅ **已删除**（`737a99f`，选 A 废弃）；`engines/*/engine.toml` 转为孤儿，留待 D-09 处置 |
 | `codeforge-scheduler` | 全仓 `.rs` 零引用（已验证）；其取消语义仅在启动前检查（`scheduler/src/lib.rs:240-241`），超时为 drop future（`:243-246`），无进程组 kill | **A. 废弃**；**B. 重写并接入**为 L0 取消/超时基础设施（推荐，因为目标架构必须有取消传播） |
 | `core::ai` 模块 | `AiProvider` 仅 1 个实现 `DisabledAiProvider`（`core/src/ai.rs:37,58`），6 个 AI 类型除再导出外零外部引用，引擎从不调用 | ✅ **已删除**（`e723372`，与“不开发自有 LLM”一致；连带 `async-trait` 依赖） |
 | `protocol::TaskRecord` / `TaskStatus` | 全仓仅定义处命中（`protocol/src/lib.rs:1068,1086`） | 删除或接入长任务句柄 |
