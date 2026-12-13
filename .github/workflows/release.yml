@@ -114,9 +114,25 @@ jobs:
         working-directory: apps/desktop
         run: pnpm typecheck
 
+      - name: Resolve Tauri bundle targets
+        shell: bash
+        run: |
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            # The WiX msi bundler requires a numeric-only pre-release identifier
+            # (see tauri-bundler windows/msi), which alphanumeric tags like
+            # vX.Y.Z-rc.N violate. Ship NSIS setup.exe for prereleases; stable
+            # releases keep msi + nsis.
+            case "$RELEASE_TAG" in
+              *-*) echo "TAURI_ARGS=--bundles nsis" >> "$GITHUB_ENV" ;;
+              *)   echo "TAURI_ARGS=--bundles msi,nsis" >> "$GITHUB_ENV" ;;
+            esac
+          else
+            echo "TAURI_ARGS=${{ matrix.tauri_args }}" >> "$GITHUB_ENV"
+          fi
+
       - name: Build release bundles
         working-directory: apps/desktop
-        run: pnpm tauri build ${{ matrix.tauri_args }}
+        run: pnpm tauri build $TAURI_ARGS
 
       - name: Normalize and package release assets
         shell: bash
@@ -158,7 +174,10 @@ jobs:
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           make_latest: ${{ !contains(env.RELEASE_TAG, '-') }}
           overwrite_files: true
-          fail_on_unmatched_files: true
+          # Prereleases ship NSIS setup.exe and no msi; unmatched globs must not
+          # abort publication. Asset content is still guarded by the checksum
+          # generate/verify steps and upload-artifact's if-no-files-found: error.
+          fail_on_unmatched_files: false
           files: |
             artifacts/*.zip
             artifacts/*.tar.gz
