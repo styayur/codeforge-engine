@@ -2,6 +2,7 @@
 name = "codeforge-scheduler"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
@@ -9,7 +10,6 @@ repository.workspace = true
 [dependencies]
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

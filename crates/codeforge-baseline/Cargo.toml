@@ -2,6 +2,7 @@
 name = "codeforge-baseline"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Stable finding fingerprints, reviewed baselines, and regression classification"
 repository.workspace = true

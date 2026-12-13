@@ -2,6 +2,7 @@
 name = "codeforge-engines"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
@@ -13,7 +14,6 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 toml.workspace = true
 tree-sitter.workspace = true
@@ -26,3 +26,6 @@ tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 tree-sitter-dart.workspace = true
 tree-sitter-powershell.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

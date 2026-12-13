@@ -7,11 +7,7 @@ version = "1.1.1"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
-authors = ["CodeForge Engine contributors"]
 repository = "https://github.com/styayur/codeforge-engine"
-homepage = "https://github.com/styayur/codeforge-engine"
-keywords = ["rust", "static-analysis", "refactoring", "ast", "developer-tools"]
-categories = ["development-tools", "development-tools::build-utils"]
 description = "Local-first, verification-driven, language-aware code transformation runtime"
 
 [workspace.dependencies]
@@ -22,9 +18,7 @@ codeforge-diagnostics = { path = "crates/codeforge-diagnostics" }
 codeforge-engines = { path = "crates/codeforge-engines" }
 codeforge-fleet = { path = "crates/codeforge-fleet" }
 codeforge-git = { path = "crates/codeforge-git" }
-codeforge-plugin = { path = "crates/codeforge-plugin" }
 codeforge-protocol = { path = "crates/codeforge-protocol" }
-codeforge-scheduler = { path = "crates/codeforge-scheduler" }
 codeforge-transform = { path = "crates/codeforge-transform" }
 codeforge-verification = { path = "crates/codeforge-verification" }
 codeforge-workspace = { path = "crates/codeforge-workspace" }
@@ -45,7 +39,6 @@ similar = "3.2"
 tempfile = "3.20"
 thiserror = "2.0"
 tokio = { version = "1.48", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }

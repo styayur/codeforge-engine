@@ -532,7 +532,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -563,9 +562,7 @@ dependencies = [
  "codeforge-diagnostics",
  "codeforge-engines",
  "codeforge-git",
- "codeforge-plugin",
  "codeforge-protocol",
- "codeforge-scheduler",
  "codeforge-transform",
  "codeforge-verification",
  "codeforge-workspace",
@@ -663,12 +660,10 @@ dependencies = [
 name = "codeforge-git"
 version = "1.1.1"
 dependencies = [
- "codeforge-protocol",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -700,7 +695,6 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "toml 1.1.6+spec-1.1.0",
- "tracing",
 ]
 
 [[package]]
@@ -723,7 +717,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
@@ -4442,7 +4435,6 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "futures-util",
  "pin-project-lite",
  "tokio",
 ]
