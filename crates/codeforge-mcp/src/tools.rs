@@ -1717,4 +1717,68 @@ mod tests {
         assert_eq!(error.code, "CF_EVIDENCE_FORMAT");
         assert_eq!(error.kind, ErrorKind::InvalidInput);
     }
+
+    #[tokio::test]
+    async fn symbol_lookup_labels_heuristic_and_flags_ambiguity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.py"), "def shared():\n    pass\n").expect("write a");
+        std::fs::write(dir.path().join("b.py"), "def shared():\n    pass\n").expect("write b");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "name": "shared",
+            "exact": true,
+        });
+        let (data, _cap, warnings, _truncated, _ev) = server
+            .handle_tool("symbol_lookup", &arguments)
+            .await
+            .expect("lookup");
+        let symbols = data["symbols"].as_array().expect("symbols");
+        assert!(
+            symbols.len() >= 2,
+            "definitions in both files should surface, got {symbols:?}"
+        );
+        assert!(
+            symbols
+                .iter()
+                .all(|symbol| symbol["provenance"] == "heuristic"
+                    && symbol["kind"] == "definition"),
+            "symbol hits are heuristic definitions, never semantic proof"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.code == "CF_ANALYSIS_AMBIGUOUS"),
+            "one name matching two files must be reported as ambiguous, not silently picked"
+        );
+    }
+
+    #[test]
+    fn verification_summary_never_counts_skipped_or_unavailable_as_passed() {
+        use codeforge_protocol::VerificationCheck;
+        let result = VerificationResult {
+            syntax: VerificationCheck::passed("ok", 1),
+            typecheck: VerificationCheck::failed("type error", 2),
+            build: VerificationCheck::skipped("declined by operator"),
+            tests: VerificationCheck::unavailable("no test runner on PATH"),
+            ..VerificationResult::default()
+        };
+        let (items, summary) = verification_results(&result);
+        // Only the single Passed slot is credited; skipped/unavailable never do.
+        assert_eq!(summary["passed"], 1);
+        assert_eq!(summary["skipped"], 1);
+        assert_eq!(summary["unavailable"], 1);
+        assert_eq!(summary["failed"], 1);
+        assert_eq!(summary["not_run"], 4);
+        let tests_item = items
+            .iter()
+            .find(|item| item["id"] == "tests")
+            .expect("tests");
+        assert_eq!(tests_item["status"], "unavailable");
+        // An unavailable required slot keeps the apply gate shut.
+        assert!(
+            !result.accepted(),
+            "unavailable tests must not satisfy a required slot"
+        );
+    }
 }
