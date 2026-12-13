@@ -9,7 +9,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use codeforge_protocol::policy::{PermissionLevel, PolicyEngine};
-use codeforge_protocol::{VerificationCheck, VerificationResult, VerificationStatus};
+use codeforge_protocol::{
+    CancellationToken, VerificationCheck, VerificationResult, VerificationStatus,
+};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
@@ -23,6 +25,8 @@ pub enum VerificationError {
     },
     #[error("{code}: {message}")]
     Denied { code: String, message: String },
+    #[error("verification {label} was cancelled before completion")]
+    Cancelled { label: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -37,6 +41,7 @@ pub struct CommandSpec {
     pub env: BTreeMap<String, String>,
     pub label: String,
     policy_root: Option<PathBuf>,
+    cancellation: Option<CancellationToken>,
 }
 
 impl CommandSpec {
@@ -55,6 +60,7 @@ impl CommandSpec {
             max_output_bytes: 2 * 1024 * 1024,
             env: inherited_environment_allowlist(),
             policy_root: None,
+            cancellation: None,
         }
     }
 
@@ -84,6 +90,16 @@ impl CommandSpec {
     /// `Execute` for this program (including the program allow-list).
     pub fn with_policy_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.policy_root = Some(root.into());
+        self
+    }
+
+    /// Wire a cooperative cancellation token to this execution.
+    ///
+    /// Once the token fires, `run_command` kills the process tree (same path as
+    /// a timeout) and returns `VerificationError::Cancelled`. `run_optional`
+    /// records `reason: "cancelled"` so the check never looks like a plain run.
+    pub fn with_cancellation(mut self, token: CancellationToken) -> Self {
+        self.cancellation = Some(token);
         self
     }
 
@@ -176,12 +192,18 @@ impl VerificationPipeline {
                         }
                     }
                     Err(error) => {
-                        let reason = match error {
+                        let cancelled = matches!(error, VerificationError::Cancelled { .. });
+                        let reason = match &error {
                             VerificationError::Denied { .. } => "denied",
+                            VerificationError::Cancelled { .. } => "cancelled",
                             _ => "unavailable",
                         };
                         VerificationCheck {
-                            status: VerificationStatus::Unavailable,
+                            status: if cancelled {
+                                VerificationStatus::Failed
+                            } else {
+                                VerificationStatus::Unavailable
+                            },
                             message: Some(error.to_string()),
                             duration_ms: None,
                             command: Some(command_line),
@@ -195,6 +217,9 @@ impl VerificationPipeline {
     }
 
     pub async fn run_command(&self, spec: CommandSpec) -> Result<ProcessResult, VerificationError> {
+        if spec.cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(VerificationError::Cancelled { label: spec.label });
+        }
         if let Some(root) = &spec.policy_root
             && let Err(denied) =
                 PolicyEngine.require(root, PermissionLevel::Execute, Some(&spec.program))
@@ -240,27 +265,41 @@ impl VerificationPipeline {
                 read_limited(stderr, output_limit)
             )
         };
-        let (status, stdout, stderr, timed_out, output_truncated) =
-            match tokio::time::timeout(spec.timeout, execution).await {
-                Ok(result) => {
-                    let (status, (stdout, out_cut), (stderr, err_cut)) = result?;
-                    (Some(status), stdout, stderr, false, out_cut || err_cut)
+        let cancellation = spec.cancellation.clone();
+        let label = spec.label.clone();
+        let outcome = tokio::select! {
+            biased;
+            r = tokio::time::timeout(spec.timeout, execution) => r,
+            () = poll_cancellation(cancellation.as_ref()) => {
+                // Same termination path as a timeout: kill the whole tree, then
+                // reap within a grace window so the child cannot linger.
+                if let Some(pid) = child.id() {
+                    let _ = kill_tree(pid);
                 }
-                Err(_) => {
-                    // Terminate the whole tree, not just the direct child. The
-                    // direct child is the root of a process group on unix; on
-                    // Windows taskkill /T walks the child tree. Never accept
-                    // incomplete output as verification.
-                    if let Some(pid) = child.id() {
-                        let _ = kill_tree(pid);
-                    }
-                    let status = tokio::time::timeout(Duration::from_secs(1), child.wait())
-                        .await
-                        .ok()
-                        .transpose()?;
-                    (status, String::new(), String::new(), true, true)
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+                return Err(VerificationError::Cancelled { label });
+            }
+        };
+        let (status, stdout, stderr, timed_out, output_truncated) = match outcome {
+            Ok(result) => {
+                let (status, (stdout, out_cut), (stderr, err_cut)) = result?;
+                (Some(status), stdout, stderr, false, out_cut || err_cut)
+            }
+            Err(_) => {
+                // Terminate the whole tree, not just the direct child. The
+                // direct child is the root of a process group on unix; on
+                // Windows taskkill /T walks the child tree. Never accept
+                // incomplete output as verification.
+                if let Some(pid) = child.id() {
+                    let _ = kill_tree(pid);
                 }
-            };
+                let status = tokio::time::timeout(Duration::from_secs(1), child.wait())
+                    .await
+                    .ok()
+                    .transpose()?;
+                (status, String::new(), String::new(), true, true)
+            }
+        };
 
         Ok(ProcessResult {
             exit_code: status.and_then(|status| status.code()),
@@ -294,6 +333,20 @@ where
         }
     }
     Ok((String::from_utf8_lossy(&output).into_owned(), truncated))
+}
+
+/// Poll the shared flag every ~20 ms. Not an `async` notification primitive,
+/// but sufficient for the process-tree kill deadline and cheap relative to the
+/// child we are supervising.
+async fn poll_cancellation(token: Option<&CancellationToken>) {
+    let Some(token) = token else {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    };
+    while !token.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[cfg(windows)]
@@ -561,6 +614,91 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_token_short_circuits_spawn() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let spec = CommandSpec::new(
+            "rustc",
+            ["--version"],
+            std::env::current_dir().expect("cwd"),
+        )
+        .with_cancellation(token);
+        let error = match VerificationPipeline.run_command(spec).await {
+            Err(err) => err,
+            Ok(result) => panic!("expected cancellation before spawn, got {result:?}"),
+        };
+        assert!(matches!(error, VerificationError::Cancelled { .. }));
+        let check = VerificationPipeline
+            .run_optional(Some(
+                CommandSpec::new(
+                    "rustc",
+                    ["--version"],
+                    std::env::current_dir().expect("cwd"),
+                )
+                .with_cancellation(CancellationToken::new()),
+            ))
+            .await;
+        assert_eq!(check.reason, None, "an uncancelled token is a normal run");
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_child_and_marks_reason() {
+        let token = CancellationToken::new();
+        #[cfg(windows)]
+        let spec = CommandSpec::new(
+            "powershell",
+            ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
+            std::env::current_dir().expect("cwd"),
+        )
+        .label("sleepy-child")
+        .timeout(Duration::from_secs(60))
+        .with_cancellation(token.clone());
+        #[cfg(unix)]
+        let spec = CommandSpec::new(
+            "sh",
+            ["-c", "sleep 30"],
+            std::env::current_dir().expect("cwd"),
+        )
+        .label("sleepy-child")
+        .timeout(Duration::from_secs(60))
+        .with_cancellation(token.clone());
+
+        let killer = {
+            let token = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                token.cancel();
+            })
+        };
+        let started = Instant::now();
+        let error = match VerificationPipeline.run_command(spec).await {
+            Err(err) => err,
+            Ok(result) => panic!("expected cancellation to abort child, got {result:?}"),
+        };
+        killer.await.expect("killer task");
+        assert!(matches!(error, VerificationError::Cancelled { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancellation must not wait for the 60s timeout, took {:?}",
+            started.elapsed()
+        );
+
+        let check = VerificationPipeline
+            .run_optional(Some(
+                CommandSpec::new(
+                    "rustc",
+                    ["--version"],
+                    std::env::current_dir().expect("cwd"),
+                )
+                .timeout(Duration::from_secs(60))
+                .with_cancellation(token),
+            ))
+            .await;
+        assert_eq!(check.status, VerificationStatus::Failed);
+        assert_eq!(check.reason.as_deref(), Some("cancelled"));
     }
 
     #[tokio::test]
