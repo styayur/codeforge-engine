@@ -114,25 +114,14 @@ jobs:
         working-directory: apps/desktop
         run: pnpm typecheck
 
-      - name: Resolve Tauri bundle targets
-        shell: bash
-        run: |
-          if [ "${{ matrix.platform }}" = "windows" ]; then
-            # The WiX msi bundler requires a numeric-only pre-release identifier
-            # (see tauri-bundler windows/msi), which alphanumeric tags like
-            # vX.Y.Z-rc.N violate. Ship NSIS setup.exe for prereleases; stable
-            # releases keep msi + nsis.
-            case "$RELEASE_TAG" in
-              *-*) echo "TAURI_ARGS=--bundles nsis" >> "$GITHUB_ENV" ;;
-              *)   echo "TAURI_ARGS=--bundles msi,nsis" >> "$GITHUB_ENV" ;;
-            esac
-          else
-            echo "TAURI_ARGS=${{ matrix.tauri_args }}" >> "$GITHUB_ENV"
-          fi
-
       - name: Build release bundles
         working-directory: apps/desktop
-        run: pnpm tauri build $TAURI_ARGS
+        # Windows prerelease tags use NSIS: the WiX msi bundler
+        # (tauri-bundler windows/msi) rejects an alphanumeric pre-release
+        # identifier like vX.Y.Z-rc.N. Stable tags keep msi + nsis; Linux is
+        # unchanged. Interpolated via a GitHub expression so it is shell-agnostic
+        # (Windows defaults to PowerShell, where a bash env var would not expand).
+        run: pnpm tauri build ${{ matrix.platform == 'windows' && (contains(env.RELEASE_TAG, '-') && '--bundles nsis' || '--bundles msi,nsis') || matrix.tauri_args }}
 
       - name: Normalize and package release assets
         shell: bash

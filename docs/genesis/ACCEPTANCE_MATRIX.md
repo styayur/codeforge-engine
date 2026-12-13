@@ -2,7 +2,7 @@
 
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
-> 更新于 2026-12-13（分支 `genesis/g1-implementation`，`v2.0.0-rc.3` 候选：rc.1 挂 Linux clippy 死 import、rc.2 挂 Windows WiX msi 拒绝字母 pre-release 版本，均未发布；`5d1590e`+`d5558e3` 修复后 Windows 预发布改用 NSIS，按不覆盖标签原则向前切 rc.3；workspace/桌面版本、release notes、CHANGELOG 已随本候选提交对齐）。
+> 更新于 2026-12-13（分支 `genesis/g1-implementation`，`v2.0.0-rc.4` 候选：rc.1 挂 Linux clippy 死 import、rc.2 挂 Windows WiX msi 拒绝字母 pre-release 版本、rc.3 改用 `--bundles nsis` 但经 bash 环境变量传给默认 PowerShell 的 Windows step 未展开致 `tauri build` 回落 `targets:"all"` 仍挂 msi，三者均未发布；`5d1590e` 修 clippy，rc.4 以 shell 无关的 GitHub expression 直接内联 `--bundles` 令其在每个 runner 生效，按不覆盖标签原则向前切 rc.4；rc.4 与 rc.1 相比除 release.yml 外无 Rust/桌面/CLI 源码差异，workspace/桌面版本、release notes、CHANGELOG 已随本候选对齐）。
 
 ## 1. 安全与正确性（§5 / SECURITY_MODEL §12）
 
@@ -87,7 +87,7 @@
 |---|---|---|
 | 本机 GNU 目标 clippy/test/fmt | done | `stable-x86_64-pc-windows-gnu`，排除 desktop |
 | 平台矩阵（ubuntu/windows/macOS） | pending | 需 CI 验证（Mac 缺 runner） |
-| RC 发布 preflight（rc.1 clippy → rc.2 msi → rc.3 NSIS） | in-progress（待 rc.3 tag CI 复验） | rc.1 tag ubuntu preflight 因死 import `PathBuf` 红（`5d1590e` 修，分支 CI `49116837343` 全绿）；rc.2 tag preflight + linux 构建均 success，唯 windows-x64 挂于 `tauri-bundler .../windows/msi/mod.rs` 报「pre-release 段须数字且 ≤65535 for msi target」（`2.0.0-rc.N` 含字母），Publish 跳过、rc.1/rc.2 皆未产出预发布。`d5558e3` 令 Windows 预发布改用 `--bundles nsis`（稳定版仍 msi+nsis、Linux 不变）并放宽 `fail_on_unmatched_files:false`；`package_release_assets.py` 已支持 `.exe`。向前切 `v2.0.0-rc.3` 待 tag CI 复验 |
+| RC 发布 preflight（rc.1 clippy → rc.2 msi → rc.3 pwsh 变量 → rc.4 expression） | in-progress（待 rc.4 tag CI 复验） | rc.1 tag ubuntu preflight 因死 import `PathBuf` 红（`5d1590e` 修，分支 CI `49116837343` 全绿）；rc.2 tag preflight + linux 构建 success，唯 windows-x64 挂于 `tauri-bundler .../windows/msi/mod.rs` 报「pre-release 段须数字且 ≤65535 for msi target」（`2.0.0-rc.N` 含字母）。rc.3（`d5558e3`）新增 bash step 用 `$TAURI_ARGS` 传 `--bundles nsis`，但「Build release bundles」step 未指定 shell，Windows runner 默认 PowerShell 不展开该 bash 变量 → `tauri build` 回落配置 `targets:"all"` → 仍报同一 msi 错，Publish 跳过、rc.1/rc.2/rc.3 三个空标签皆未产出预发布。rc.4 删除 `$TAURI_ARGS` 方案，改在 run 命令里用 shell 无关的 GitHub expression `${{ matrix.platform=='windows' && (contains(env.RELEASE_TAG,'-') && '--bundles nsis' || '--bundles msi,nsis') || matrix.tauri_args }}` 直接内联（发布 job 仍 `fail_on_unmatched_files:false`、`package_release_assets.py` 已支持 `.exe`）；除 release.yml 与版本号外无源码改动。向前切 `v2.0.0-rc.4` 待 tag CI 复验 |
 | `deny.toml` 接入 CI | pending | 步骤 7/8 |
 | CodeQL 7 条 dismissed 告警处置留痕 | pending | 需用户授权（`dismissal_reason` 处置） |
 | 桌面 pnpm build/启动 | blocked | 本机未复验（需 Node/MSVC 侧；本轮 GNU 排除） |

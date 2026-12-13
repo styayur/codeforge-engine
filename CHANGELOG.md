@@ -1,12 +1,12 @@
 # Changelog
 
-## v2.0.0-rc.3 - 2026-12-13
+## v2.0.0-rc.4 - 2026-12-13
 
-> Release candidate from the Genesis architecture reset (cut from `genesis/g1-implementation`, not `main`). Not for production. Supersedes the never-published rc.1 and rc.2 candidates and is the first Genesis pre-release expected to publish.
+> Release candidate from the Genesis architecture reset (cut from `genesis/g1-implementation`, not `main`). Not for production. Supersedes the never-published rc.1, rc.2 and rc.3 candidates and is the first Genesis pre-release expected to publish.
 
 ### Fixed
 
-- Release pipeline: the rc.2 Windows build failed because Tauri's WiX `.msi` bundler rejects an alphanumeric pre-release identifier (`2.0.0-rc.N`). Windows **prerelease** builds now use NSIS (`setup.exe`); stable builds keep MSI + NSIS, Linux is unchanged. (rc.1's Linux clippy `PathBuf` fix from `5d1590e` is carried forward.)
+- Release pipeline (Windows build): rc.3 routed prereleases to NSIS via `--bundles nsis`, but the flag was carried in a bash environment variable consumed by a step that defaults to PowerShell on the Windows runner, so it never expanded and Tauri fell back to `targets: "all"` and failed on the MSI bundler again. The bundle list is now resolved with a shell-agnostic GitHub Actions expression, so `--bundles nsis` reliably reaches `tauri build`. **No Rust, desktop or CLI source changed since rc.1.**
 
 ### Added
 
@@ -25,6 +25,10 @@
 ### Compatibility
 
 - Breaking for external Rust consumers of the removed items and for workflows relying on out-of-workspace writes or self-authorized execution. Consumer-facing deltas and data-format notes: `docs/genesis/MIGRATION_NOTES.md`. CLI v1.1.1 subcommands/flags/JSON fields otherwise unchanged (additive only). Rust 1.90 MSRV retained.
+
+## v2.0.0-rc.3 - 2026-12-13 (unpublished)
+
+> **Withdrawn candidate.** Cut from `genesis/g1-implementation`; the preflight and Linux build passed but the Windows build still failed on the WiX `.msi` bundler. The rc.3 attempt passed `--bundles nsis` through a bash environment variable into a step that defaults to PowerShell, so the flag never reached `tauri build`. Superseded by v2.0.0-rc.4 (shell-agnostic bundle selection). No Rust, desktop or CLI source differed from rc.1.
 
 ## v2.0.0-rc.2 - 2026-12-13 (unpublished)
 
