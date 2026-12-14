@@ -1,6 +1,6 @@
 # ADR-0012：供应链门禁（cargo deny）的接入与判据
 
-- 状态：**已接受（G1 施工中）**。配置与仓库侧整改已本地实测通过；`security.yml` 新 job 无 runner 证据
+- 状态：**已接受（G1 施工中）**。配置与仓库侧整改已本地实测通过，并已随 `7630dbd` 在 ubuntu-latest 的 `Security` 运行（run `49313824001`，job `151738268170`）中绿色执行一次——该 run 是 `pull_request` 事件，审的是 **merge ref** 而非分支头
 - 日期：2026-12-14
 - 审计基线：分支 `genesis/g1-implementation` @ `69147ea`（合入 `origin/main` 之后）
 - 关联：[RISKS.md](../RISKS.md) R-12 / R-21 / R-22、决策 D-16、[ACCEPTANCE_MATRIX.md](../ACCEPTANCE_MATRIX.md) §4、[security/glib-backport.md](../../../security/glib-backport.md)
@@ -80,11 +80,11 @@
 | `publish = false` 与事实一致 | crates.io `codeforge-*` 全 404；仓库无 `cargo publish` 引用 | **已落地** |
 | 继承字段真的落到工具看到的元数据 | `cargo metadata --no-deps` 对 **14 个成员**均输出 `"publish": []`（即不可发布），这正是 cargo-deny 判定「private crate」的输入 | **已落地（本机 windows-gnu）** |
 | 三门复验 | `cargo fmt --all -- --check`、`clippy --workspace --exclude codeforge-desktop --all-targets --offline -- -D warnings`、`cargo test --workspace --exclude codeforge-desktop --offline` | **已落地（本机 windows-gnu）**：fmt exit 0；clippy exit 0（**0 warning**）；test **35 个阶段 227 passed / 0 failed / 3 ignored**，与合入 `origin/main` 后的基线逐位相同——本批只动 `Cargo.lock` 位版本与元数据，测试计数不变正是「行为未变」的观测。细节见 [EXECUTION_STATE.md](../EXECUTION_STATE.md) §2 台账「deny gate」行 |
-| CI 真实执行 | `security.yml` `cargo-deny` job | **已写入，无 run 证据**：`Security` 工作流在 push/PR/schedule 触发，须在下一轮 push 后核对结论 |
+| CI 真实执行 | `security.yml` `cargo-deny` job | **已验证一次**：run `49313824001` / job `151738268170`（`7630dbd`，2026-12-14T14:50:13Z 起，ubuntu-latest）——`cargo install cargo-deny --version 0.22.3 --locked` 编译 1m43s，`cargo deny check` 于 14:52:13–14:52:16 结束并输出 `advisories ok, bans ok, licenses ok, sources ok`；日志里 **0 条 `error[`**、**39 条 `warning[duplicate]` + 2 条 `warning[license-not-encountered]`，与本机 Windows 结果逐类同数**；`publish.workspace = true` 在 stable/Linux 工具链下被正常解析（无 unused-manifest-key 警告）。**边界**：该 run 为 `pull_request` 事件 ⇒ 审的是 merge ref；分支头 push 与 schedule 两条触发路径尚无各自证据 |
 
 ## 未验证
 
-- **新 job 尚未在任何 runner 上跑过**：`cargo install cargo-deny --version 0.22.3 --locked` 在 ubuntu-latest 的编译时长、advisory DB 克隆是否命中缓存、以及 `publish.workspace = true` 在 stable 工具链下的解析，均只有本机 Windows 证据。按 AGENTS.md，Linux runner 结果不能由本机代替，反之亦然。
+- **runner 证据只覆盖 merge ref**：`Security` 在 push / PR / schedule 三种事件下都会跑，本轮观测到的一次成功来自 `pull_request`（merge ref）。分支头 push 与定时扫描两条路径**没有各自记录**；且 R-21 的流程缺口正在此处——只审 merge ref 时，分支自身的回归可以被主干修复掩盖。advisory DB 的**新鲜度**不可从日志判定（`cargo-deny` 取不到库会直接 error，故绿色意味着库可用，但不等于拉到最新提交）；本机 `cargo-deny` 首轮克隆为 7.2 MB 浅库（`$CARGO_HOME/advisory-dbs/advisory-db-<hash>`），runner 侧未打印克隆进度。按 AGENTS.md，Linux runner 结果不能由本机代替，反之亦然。
 - 39 条 `duplicate` 未逐条分析可否收敛（`multiple-versions` 仍是原文件的 `warn` 取舍）。
 - deny 的检查图含全部平台边（本机 Windows 图中已出现 `gtk`/`webkit2gtk` 等 Linux-only 链），但**未在 Linux runner 复核**图差异；`[graph] targets = []` 未设，等价于全目标。
 - chrono 迁移的成本与目标库未评估（D-16 未决）。
