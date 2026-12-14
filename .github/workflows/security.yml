@@ -6,6 +6,11 @@ on:
   pull_request:
   schedule:
     - cron: "17 4 * * 1"
+  # The push trigger above matches `main` only, and a `pull_request` run audits the
+  # merge ref rather than the branch head, so a feature branch's own lockfile and
+  # deny config are otherwise never checked before merge. This makes the branch head
+  # auditable on demand.
+  workflow_dispatch:
 
 permissions:
   contents: read
