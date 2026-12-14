@@ -19,7 +19,7 @@
 3. 首批 12 个工具：`project_inspect`、`project_map`、`code_search`、`symbol_lookup`、`dependency_trace`、`impact_analyze`、`diagnostics_run`、`change_preview`、`change_apply`、`verification_plan`、`verification_run`、`evidence_export`。每个工具必须声明：用途、输入/输出 Schema、错误类型、权限等级、超时/取消行为、执行证据、能力边界。
 4. 统一结果信封：成功 `{ schema_version, request_id, tool, ok, data, capability, warnings, truncated, evidence }`；错误 `{ code, kind, message, retryable, details }`；错误码命名空间 `CF_PATH_*` / `CF_POLICY_*` / `CF_WORKSPACE_*` / `CF_ANALYSIS_*` / `CF_CHANGE_*` / `CF_VERIFY_*` / `CF_EVIDENCE_*`。
 5. **无隐式会话**：句柄显式传递（`workspace_id`、`transaction_id`、`task_id`、`evidence_id`）；句柄不是能力凭证；授权不跨调用继承。
-6. **能力边界必须随结果返回**；能力缺失必须显式 `unavailable`，不得静默降级为成功（例如当前 `dependency_trace` 必须返回 `unavailable`，因为不存在 import 解析）。
+6. **能力边界必须随结果返回**；能力缺失必须显式 `unavailable`，不得静默降级为成功。本条原以 `dependency_trace` 为例（当时全仓无 import 解析）；该例已被 [ADR-0009](ADR-0009-dependency-analysis.md) 的实施取代——现在它返回真实语法级边，`unavailable` 不再是它的口径。规则本身不变：**任何**能力缺失仍须显式标注，部分能力须随结果返回 `coverage`/`limits`，不得静默降级为成功。
 7. 传输：初期仅 **stdio**；Streamable HTTP 延后（决策 D-05）。
 8. 协议依据：MCP revision `2026-07-28`（JSON-RPC 2.0；无状态、每请求 `_meta`；必须实现 `server/discover`；结果携带 `resultType`；工具名 1–128 字符 `[A-Za-z0-9_.-]`；`tools/list` 需 `ttlMs` + `cacheScope`；stdio 为行分隔 JSON、stdout 仅 MCP 消息、日志走 stderr、不得向 stdout 写 JSON-RPC 请求；取消用 `notifications/cancelled`；关闭通过关闭 stdin）。详见 [PROTOCOL_DESIGN.md](../PROTOCOL_DESIGN.md) §2。
 9. SDK：`rmcp` 3.13.0 为官方 Rust SDK，但其引入属依赖变更，需兼容性证据与授权（决策 D-02）；G1 可先实现 Core API + 手工 JSON-RPC stdio 适配器。

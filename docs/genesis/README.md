@@ -40,6 +40,8 @@
 - [adr/ADR-0005-evidence-model.md](adr/ADR-0005-evidence-model.md) — 证据类别不可折叠、完整性、可追溯
 - [adr/ADR-0006-trusted-authorization-sources.md](adr/ADR-0006-trusted-authorization-sources.md) — 可信授权来源、仓库策略仅作限制、Execute 两问分层
 - [adr/ADR-0007-stdio-transport-concurrency.md](adr/ADR-0007-stdio-transport-concurrency.md) — stdio 传输的并发调度、在飞取消与帧完整性
+- ADR-0008 — **预留**：协议版本协商与支持策略（§7 待办 F 项），尚未撰写
+- [adr/ADR-0009-dependency-analysis.md](adr/ADR-0009-dependency-analysis.md) — 导入解析的语言范围、两种依赖边分层（符号名匹配不入依赖图）与覆盖率如实上报
 
 ## 3. 文档约定
 

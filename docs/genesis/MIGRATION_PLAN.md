@@ -76,7 +76,7 @@ M1 明确不做：不暴露 `change_apply`；不引入 LSP；不重写 `verifica
 | M2-1 | `project` 模块：构建系统/包管理器/入口/测试布局/工具链可用性 | 与现有 `ProjectDetector` 输出等价性测试 |
 | M2-2 | `parser` 从 `codeforge-engines` 拆出（grammar、语法事实、解析超时/取消） | 现有语言 fixture 测试全绿 |
 | M2-3 | `semantic` 端口 + `TreeSitterHeuristic` 实现（显式标注启发式），符号/引用输出带 provenance | 现有符号测试等价；新增“不得表述为语义事实”断言 |
-| M2-4 | 引入 import/use/require 解析（当前**完全不存在**），使 `dependency_trace` 从 `unavailable` 变为可用 | 新增语料测试 + 明确不支持语法清单 |
+| M2-4 | ~~引入 import/use/require 解析，使 `dependency_trace` 从 `unavailable` 变为可用~~ **语法级部分已在 G1 提前落地**（[ADR-0009](adr/ADR-0009-dependency-analysis.md)：Rust/Python/JavaScript/TypeScript/Go/Java/C 的导入声明解析 + 清单包依赖，覆盖率与限制随结果返回）。**本步骤余项**：语义层解析（LSP/编译器前端）、跨 crate 与别名解析、再导出链、宏与构建期生成代码 | 已交付部分：每语言语料夹具测试 + 不支持语言显式清单（`coverage.unsupported_files`）+ `limits` 非空断言。余项：至少一个语言端到端语义可用 |
 | M2-5 | `graph` 拆分（依赖图/影响图/上限与 `truncated`） | 与现有 `impact_*` 输出等价 |
 | M2-6 | 评估 `LspProvider`（G2 内是否落地取决于语言覆盖成本，见 [RISKS.md](RISKS.md)） | 至少一个语言端到端可用 |
 | M2-7 | `codeforge-diagnostics` 合并入 `parser`/`semantic` 输出层 | 聚合/去重行为等价测试 |

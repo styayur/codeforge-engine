@@ -6,12 +6,17 @@ JSON-RPC 2.0 on stdio and mechanically exercises the SERVER side of the G1
 end-to-end acceptance conditions in docs/genesis/ROADMAP.md section "G1 端到端
 验收":
 
-  3  read-only chain: project_inspect -> code_search -> symbol_lookup
-     -> diagnostics_run(builtin) -> verification_plan  (all ok:true)
+  3  read-only chain: project_inspect -> project_map -> code_search
+     -> symbol_lookup -> diagnostics_run(builtin) -> dependency_trace
+     -> verification_plan  (all ok:true)
   4  a permission denial happens BEFORE any side effect
      (verification_run needs Execute, change_apply needs Write)
   5  a capability boundary is reported honestly
-     (dependency_trace -> CF_ANALYSIS_UNAVAILABLE)
+     (dependency_trace resolves the sample's real `mod lib` edge and labels it
+     `syntax`, never `semantic`; a symbol name, an escaping selector and a
+     `semantic` edge kind are each refused; project_map emits resolved import
+     edges without the conditional no-resolution warning; README.md is counted
+     in coverage.unsupported_files rather than read as dependency-free)
   6  notifications/cancelled is accepted without destabilising the server
   7  the workspace is never written: file hash set is identical before/after
   8  a structured acceptance record (call sequence, request/response and error
@@ -62,9 +67,11 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IS_WINDOWS = os.name == "nt"
 READONLY_TOOLS = (
     "project_inspect",
+    "project_map",
     "code_search",
     "symbol_lookup",
     "diagnostics_run",
+    "dependency_trace",
     "verification_plan",
 )
 
@@ -271,15 +278,21 @@ def main():
         # --- Condition 3: read-only chain ---------------------------------
         read_calls = {
             "project_inspect": {"root": root, "include": ["languages", "toolchains"]},
+            "project_map": {"root": root},
             "code_search": {"root": root, "query": "helper", "mode": "literal"},
             "symbol_lookup": {"root": root, "name": "helper", "exact": True},
             "diagnostics_run": {"root": root, "engines": ["builtin"]},
+            "dependency_trace": {"root": root, "from": {"path": "src/main.rs"}},
             "verification_plan": {"root": root, "full": True},
         }
+        readonly_data = {}
+        readonly_warnings = {}
         for name in READONLY_TOOLS:
             res = client.request("tools/call", {"name": name, "arguments": read_calls[name]})
             env = envelope_of(res)
             ok = env.get("ok") is True
+            readonly_data[name] = env.get("data", {})
+            readonly_warnings[name] = env.get("warnings", [])
             record["calls"].append(
                 {"tool": name, "isError": res.get("isError"), "ok": ok,
                  "capability": env.get("capability", {}).get("level")}
@@ -311,14 +324,146 @@ def main():
             log("FAIL expected write/execute denials, got %s" % denial)
 
         # --- Condition 5: honest capability boundary ----------------------
-        res = client.request("tools/call", {"name": "dependency_trace", "arguments": {"root": root, "from": {"path": "src/main.rs"}}})
+        # ADR-0009 decision 11: `dependency_trace` no longer answers every call
+        # with CF_ANALYSIS_UNAVAILABLE, so the boundary is no longer "the tool is
+        # unavailable". It is a set of specific, checkable claims: the sample's
+        # real `mod lib` edge resolves and is labelled `syntax`; a symbol name, an
+        # escaping selector and a `semantic` edge kind are each refused; an
+        # unsupported language is counted, never read as "no dependencies".
+        res = client.request(
+            "tools/call",
+            {
+                "name": "dependency_trace",
+                "arguments": {"root": root, "from": {"path": "src/main.rs"}},
+            },
+        )
         env = envelope_of(res)
-        dt = env.get("error", {})
-        record["calls"].append({"tool": "dependency_trace", "error_code": dt.get("code")})
-        record["checks"]["dependency_trace_unavailable"] = dt.get("code") == "CF_ANALYSIS_UNAVAILABLE" and dt.get("kind") == "unavailable"
-        if not record["checks"]["dependency_trace_unavailable"]:
+        data = env.get("data", {})
+        edges = data.get("edges", [])
+        level = env.get("capability", {}).get("level")
+        record["calls"].append(
+            {
+                "tool": "dependency_trace",
+                "ok": env.get("ok"),
+                "edge_count": len(edges),
+                "capability": level,
+            }
+        )
+        record["dependency_trace_sample"] = {
+            "edges": edges,
+            "unresolved": data.get("unresolved"),
+            "coverage": data.get("coverage"),
+            "limits": data.get("limits"),
+        }
+        resolved = [
+            edge
+            for edge in edges
+            if edge.get("kind") == "import"
+            and edge.get("from") == "src/main.rs"
+            and edge.get("to") == "src/lib.rs"
+            and edge.get("provenance") == "syntax"
+        ]
+        record["checks"]["dependency_trace_resolves_real_edge"] = bool(resolved)
+        if not resolved:
             passed = False
-            log("FAIL dependency_trace expected unavailable, got %s" % dt)
+            log("FAIL dependency_trace resolved no `mod lib` edge, got %s" % edges)
+
+        record["checks"]["dependency_trace_never_claims_semantic"] = level in (
+            "syntax",
+            "heuristic",
+        )
+        if level not in ("syntax", "heuristic"):
+            passed = False
+            log("FAIL dependency_trace capability level %r must be syntax or heuristic" % level)
+
+        record["checks"]["dependency_trace_reports_limits"] = bool(data.get("limits"))
+        if not data.get("limits"):
+            passed = False
+            log("FAIL dependency_trace must return its limits with the result")
+
+        coverage = data.get("coverage", {})
+        record["checks"]["unsupported_language_counted"] = (
+            coverage.get("unsupported_files", 0) >= 1
+        )
+        if coverage.get("unsupported_files", 0) < 1:
+            passed = False
+            log(
+                "FAIL README.md must be counted in coverage.unsupported_files, got %s"
+                % coverage
+            )
+
+        boundaries = {}
+        for label, arguments in (
+            (
+                "symbol_selector",
+                {"root": root, "from": {"name": "helper"}},
+            ),
+            ("escaping_selector", {"root": root, "from": {"path": "../escape"}}),
+            (
+                "semantic_edge_kind",
+                {
+                    "root": root,
+                    "from": {"path": "src/main.rs"},
+                    "edge_kinds": ["semantic"],
+                },
+            ),
+        ):
+            res = client.request("tools/call", {"name": "dependency_trace", "arguments": arguments})
+            boundary_env = envelope_of(res)
+            err = boundary_env.get("error", {})
+            boundaries[label] = {
+                "ok": boundary_env.get("ok"),
+                "code": err.get("code"),
+                "kind": err.get("kind"),
+            }
+            record["calls"].append(
+                {
+                    "tool": "dependency_trace",
+                    "boundary": label,
+                    "error_code": err.get("code"),
+                }
+            )
+        record["dependency_trace_boundaries"] = boundaries
+        expected_boundary = {
+            "symbol_selector": ("CF_ANALYSIS_INVALID_QUERY", "invalid_input"),
+            "escaping_selector": ("CF_PATH_ESCAPE", "denied"),
+            "semantic_edge_kind": ("CF_INVALID_INPUT", "invalid_input"),
+        }
+        for label, (code, kind) in expected_boundary.items():
+            sample = boundaries[label]
+            check = "boundary_%s_refused" % label
+            record["checks"][check] = sample.get("code") == code and sample.get("kind") == kind
+            if not record["checks"][check]:
+                passed = False
+                log("FAIL boundary %s expected %s/%s, got %s" % (label, code, kind, sample))
+
+        # `project_map` over the same stdio path: module identity stays a
+        # directory heuristic while the edges between modules are resolved
+        # declarations, so the conditional no-resolution warning must be absent
+        # and the unsupported-language warning must be present.
+        map_data = readonly_data.get("project_map", {})
+        map_warnings = readonly_warnings.get("project_map", [])
+        map_edges = map_data.get("edges", [])
+        record["project_map_sample"] = {
+            "edges": map_edges,
+            "coverage": map_data.get("coverage"),
+            "warnings": [w.get("code") for w in map_warnings],
+        }
+        record["checks"]["project_map_emits_resolved_edges"] = bool(map_edges) and all(
+            edge.get("kind") == "import" and edge.get("provenance") == "syntax"
+            for edge in map_edges
+        )
+        if not record["checks"]["project_map_emits_resolved_edges"]:
+            passed = False
+            log("FAIL project_map edges must be resolved import edges, got %s" % map_edges)
+        map_codes = [w.get("code") for w in map_warnings]
+        record["checks"]["project_map_no_resolution_warning_is_conditional"] = (
+            "CF_NO_IMPORT_RESOLUTION" not in map_codes
+            and "CF_ANALYSIS_UNSUPPORTED_LANGUAGE" in map_codes
+        )
+        if not record["checks"]["project_map_no_resolution_warning_is_conditional"]:
+            passed = False
+            log("FAIL project_map warnings %s must omit CF_NO_IMPORT_RESOLUTION and carry CF_ANALYSIS_UNSUPPORTED_LANGUAGE" % map_codes)
 
         # --- Condition 6: cancel notification is accepted, server lives ---
         client.notify("notifications/cancelled", {"requestId": 99999, "reason": "harness liveness probe"})

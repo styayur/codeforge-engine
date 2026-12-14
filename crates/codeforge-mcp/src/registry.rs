@@ -77,7 +77,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "project_map",
-            description: "Module and package structure with heuristic inter-module relations. Edges are heuristic; this is not compiler-level dependency resolution.",
+            description: "Module and package structure. Module boundaries are a first-directory heuristic; inter-module edges are import declarations resolved against the workspace file set with a unique hit only, each labelled with its provenance. Specifiers that match nothing or several files are reported as unresolved or ambiguous, never guessed.",
             annotations: read_only.clone(),
             input_schema: schema(
                 json!({
@@ -123,15 +123,20 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "dependency_trace",
-            description: "Trace dependency edges. Compiler-level import resolution is not implemented, so this tool reports unavailable rather than guessing.",
+            description: "Trace dependency edges. Import edges come from resolved import declarations and name a workspace file only when exactly one candidate matches; a manifest edge names a declared package, never a file. Specifiers matching nothing or several files are reported as unresolved or ambiguous with a reason, never guessed. Name-match call edges are heuristic and belong to impact_analyze, not here.",
             annotations: read_only.clone(),
             input_schema: schema(
                 json!({
                     "root": root_property(),
-                    "from": {},
+                    "from": { "type": "object", "description": "Selector: { path } for one repository-relative file, or { module } for a directory prefix. A symbol name is not a dependency selector." },
                     "direction": { "type": "string", "enum": ["outbound", "inbound", "both"] },
                     "depth": { "type": "integer", "minimum": 0, "maximum": 32 },
                     "max_nodes": { "type": "integer", "minimum": 1 },
+                    "edge_kinds": json!({
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["import", "manifest_dependency"] },
+                        "description": "Edge kinds to include; defaults to both.",
+                    }),
                 }),
                 &["root", "from"],
             ),

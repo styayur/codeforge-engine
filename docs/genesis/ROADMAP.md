@@ -48,7 +48,7 @@
 2. Agent 自主完成：读取工具清单 → 选择工具 → 传入参数 → 解析结构化结果 → 处理错误信封。
 3. 任务至少覆盖：`project_inspect`（理解项目）、`code_search`（定位代码）、`symbol_lookup`（符号）、`diagnostics_run`（只读诊断）、`verification_plan`（生成计划）。
 4. 至少一次触发**权限拒绝**（例如请求 `Execute` 级工具），且验证拒绝发生在任何副作用之前。
-5. 至少一次触发**能力边界**（例如 `dependency_trace` 返回 `unavailable`），且 Agent 能据此调整计划。
+5. 至少一次触发**能力边界**（例如不受支持的语言被计入 `coverage.unsupported_files` 并触发 `CF_ANALYSIS_UNSUPPORTED_LANGUAGE`、裸外部包名记 `reason: external_package`、以符号名当依赖选择子被 `CF_ANALYSIS_INVALID_QUERY` 拒绝），且 Agent 能据此调整计划。本条原以「`dependency_trace` 返回 `unavailable`」为例，该例已随 [ADR-0009](adr/ADR-0009-dependency-analysis.md) 实施失效：边界现在是**逐文件/逐说明符**的显式降级与拒绝，不再是整工具恒不可用。
 6. 至少一次触发**取消**（`notifications/cancelled`），且无残留进程、无副作用。
 7. 全程不写工作区；工作区文件哈希集合前后一致。
 8. 产出验收记录：工具调用序列、请求/响应样本、错误样本、证据引用、未验证项。
@@ -67,6 +67,8 @@
 | 验收 | `dependency_trace` 对支持语言返回真实依赖链；不支持语法显式 `unavailable`；启发式结果不得被表述为语义事实 |
 | 风险 | 语言覆盖成本；LSP 进程管理与取消；启发式与真实语义混淆 |
 | 非目标 | 不做全语言 LSP；不做跨仓库语义；不做向量检索 |
+
+> **G1 已提前交付的部分（[ADR-0009](adr/ADR-0009-dependency-analysis.md)）**：`dependency_trace` 与 `project_map` 的**语法级**导入解析已落地——Rust/Python/JavaScript/TypeScript/Go/Java/C 七种语言的 `import`/`use`/`#include`/`require` 声明解析到工作区真实文件（Go 为包目录），清单依赖独立成 `manifest_dependency` 边，覆盖率与 10 条限制随结果强制返回，`capability.level` 为 `syntax`/`heuristic` 且永不为 `semantic`。本行验收中**仍属 G2 的部分**是语义层：LSP/编译器前端、跨 crate 与别名解析、再导出链、宏与构建期生成代码。不支持语言不再整体返回 `unavailable`，而是逐文件计入 `coverage.unsupported_files` 并触发 `CF_ANALYSIS_UNSUPPORTED_LANGUAGE`——这是有意的口径变更，不是回归。
 
 ## G3 — 变更智能
 

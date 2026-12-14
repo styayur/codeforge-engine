@@ -57,7 +57,7 @@
 | 阶段 | 关键验收 |
 |---|---|
 | G1 | 真实外部 Agent 经 MCP stdio 完成只读端到端任务（8 条，见 ROADMAP §G1）；权限拒绝无副作用；取消无残留；工作区哈希不变 |
-| G2 | `dependency_trace` 对支持语言返回真实依赖链；不支持语法显式 `unavailable`；启发式结果带 provenance 且不得表述为语义事实 |
+| G2 | `dependency_trace` 对支持语言返回真实依赖链；不支持语法显式 `unavailable`；启发式结果带 provenance 且不得表述为语义事实。**G1 已提前交付语法级部分**（[ADR-0009](adr/ADR-0009-dependency-analysis.md)：七种语言的导入解析 + 清单包依赖，`capability.level` 为 `syntax`/`heuristic`）；本阶段余项为语义层，且「不支持语法」的口径已从整工具 `unavailable` 改为逐文件 `coverage.unsupported_files` + `CF_ANALYSIS_UNSUPPORTED_LANGUAGE` |
 | G3 | 成功写入必有事务 + 证据；篡改历史被检测；越界被拒绝；`safe` 修复不产生错误改写 |
 | G4 | 缺失类别显式列出；证据可校验（哈希链）；单仓库路径也产生证据；无统一质量分数 |
 | G5 | 无死边；无重复闸门；适配器不绕过策略层；三适配器能力集合对齐 |

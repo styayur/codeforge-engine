@@ -3,7 +3,7 @@
 //! Read-only tools return real data with honest capability limits. Write and
 //! execute tools are gated by the policy engine before any side effect.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use codeforge_core::context::SourceGraph;
+use codeforge_core::dependencies::{DependencyEdge, DependencyEdgeKind};
 use codeforge_core::{CodeForgeEngine, ReviewOptions};
 use codeforge_engines::find_executable;
 use codeforge_git::GitRepository;
@@ -27,6 +28,9 @@ use crate::policy::{Authorization, Grant, GrantSource, PermissionLevel, PolicyEn
 
 const MAX_PREVIEWS: usize = 64;
 const PREVIEW_TTL: Duration = Duration::from_secs(300);
+/// Same file budget `SourceGraph::build` uses, so the two graph surfaces degrade
+/// at the same size instead of one silently scanning less than the other.
+const MAX_GRAPH_FILES: usize = 8192;
 
 struct StoredPreview {
     root: PathBuf,
@@ -115,10 +119,7 @@ impl McpServer {
             "project_map" => self.project_map(arguments).await,
             "code_search" => self.code_search(arguments).await,
             "symbol_lookup" => self.symbol_lookup(arguments).await,
-            "dependency_trace" => Err(ToolError::unavailable(
-                "CF_ANALYSIS_UNAVAILABLE",
-                "compiler-level import resolution is not implemented; no dependency edges are reported",
-            )),
+            "dependency_trace" => self.dependency_trace(arguments).await,
             "impact_analyze" => self.impact_analyze(arguments).await,
             "diagnostics_run" => self.diagnostics_run(arguments).await,
             "change_preview" => self.change_preview(arguments).await,
@@ -257,7 +258,7 @@ impl McpServer {
             });
             entry.1 += 1;
         }
-        let truncated = modules.len() > max_nodes;
+        let truncated_modules = modules.len() > max_nodes;
         let module_list = modules
             .into_iter()
             .take(max_nodes)
@@ -265,27 +266,87 @@ impl McpServer {
                 json!({ "id": id, "path": path, "kind": "directory", "files": files, "provenance": "heuristic" })
             })
             .collect::<Vec<_>>();
-        let warnings = vec![Warning {
-            code: "CF_NO_IMPORT_RESOLUTION".to_owned(),
-            message: "module edges are not emitted because import resolution is not implemented"
-                .to_owned(),
-        }];
+
+        // ADR-0009: module identity stays a directory heuristic, but the edges
+        // between modules are resolved import declarations, not fabricated.
+        let graph =
+            codeforge_core::dependencies::build(&root, MAX_GRAPH_FILES).map_err(core_error)?;
+        let mut edges: Vec<Value> = Vec::new();
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut truncated = graph.truncated;
+        for edge in &graph.edges {
+            if edge.kind != DependencyEdgeKind::Import {
+                continue;
+            }
+            let (from, to) = (module_of(&edge.from), module_of(&edge.to));
+            if !seen.insert((from.clone(), to.clone())) {
+                continue;
+            }
+            if edges.len() >= max_nodes {
+                truncated = true;
+                break;
+            }
+            edges.push(json!({
+                "from": from,
+                "to": to,
+                "kind": edge.kind.as_str(),
+                "provenance": edge.provenance,
+            }));
+        }
+        let unresolved = unresolved_json(&graph.unresolved, max_nodes);
+
+        let mut warnings = Vec::new();
+        if graph.coverage.declarations_found == 0 {
+            warnings.push(Warning {
+                code: "CF_NO_IMPORT_RESOLUTION".to_owned(),
+                message: "no import declaration was found in the supported languages; empty edges mean nothing was declared, not that resolution failed"
+                    .to_owned(),
+            });
+        }
+        if graph.coverage.unsupported_files > 0 {
+            warnings.push(Warning {
+                code: "CF_ANALYSIS_UNSUPPORTED_LANGUAGE".to_owned(),
+                message: format!(
+                    "{} file(s) are outside the ADR-0009 language batch and are counted in coverage.unsupported_files, never read as dependency-free",
+                    graph.coverage.unsupported_files
+                ),
+            });
+        }
         let data = json!({
             "modules": module_list,
-            "edges": [],
-            "unresolved": [],
-            "truncated": truncated,
+            "edges": edges,
+            "unresolved": unresolved,
+            "coverage": graph.coverage,
+            "limits": graph.limits,
+            "partial": graph.partial,
+            "truncated": truncated || truncated_modules,
         });
         let capability = Capability::new(
             "heuristic",
-            ["模块边界来自目录启发式", "跨模块边不做编译器级解析"],
+            [
+                "模块边界来自一级目录启发式",
+                "模块间边来自语法解析的 import 声明，唯一命中才成边",
+                "清单包依赖不进入模块边，见 dependency_trace",
+            ],
         );
         Ok((
             data,
             capability,
             warnings,
-            truncated,
-            vec![EvidenceItem::new("enumeration")],
+            truncated || truncated_modules,
+            vec![EvidenceItem::hashed(
+                "graph_build",
+                hash_bytes(
+                    format!(
+                        "{}|{}|{}|{}",
+                        graph.coverage.files_scanned,
+                        graph.coverage.resolved,
+                        edges.len(),
+                        module_list.len()
+                    )
+                    .as_bytes(),
+                ),
+            )],
         ))
     }
 
@@ -452,6 +513,157 @@ impl McpServer {
             vec![EvidenceItem::hashed(
                 "symbol_index",
                 hash_bytes(graph.symbols.len().to_string().as_bytes()),
+            )],
+        ))
+    }
+
+    /// ADR-0009: resolved import edges and declared manifest packages only. A
+    /// specifier that matches nothing stays in `unresolved` with a reason; it is
+    /// never turned into a guessed path, and a package name never becomes a file.
+    async fn dependency_trace(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        let root = root_arg(arguments)?;
+        self.policy.require(&root, PermissionLevel::Analyze, None)?;
+        let from = arguments
+            .get("from")
+            .and_then(Value::as_object)
+            .ok_or_else(|| ToolError::invalid_input("CF_INVALID_INPUT", "from is required"))?;
+        let path = from
+            .get("path")
+            .and_then(Value::as_str)
+            .map(relative_selector)
+            .transpose()?;
+        let module = from
+            .get("module")
+            .and_then(Value::as_str)
+            .map(relative_selector)
+            .transpose()?;
+        if path.is_none() && module.is_none() {
+            return Err(ToolError::invalid_input(
+                "CF_ANALYSIS_INVALID_QUERY",
+                "from must carry path or module; dependency edges are not resolved from a symbol name",
+            ));
+        }
+        let direction = string_arg(arguments, "direction").unwrap_or_else(|_| "both".to_owned());
+        if !matches!(direction.as_str(), "outbound" | "inbound" | "both") {
+            return Err(ToolError::invalid_input(
+                "CF_INVALID_INPUT",
+                format!("unknown direction {direction}"),
+            ));
+        }
+        let kinds = edge_kinds_arg(arguments)?;
+        let depth = usize_arg(arguments, "depth").unwrap_or(2).clamp(0, 32);
+        let max_nodes = usize_arg(arguments, "max_nodes")
+            .unwrap_or(200)
+            .clamp(1, 10_000);
+
+        let graph =
+            codeforge_core::dependencies::build(&root, MAX_GRAPH_FILES).map_err(core_error)?;
+        let in_scope = |candidate: &str| -> bool {
+            path.as_deref().is_some_and(|path| candidate == path)
+                || module.as_deref().is_some_and(|module| {
+                    candidate == module || candidate.starts_with(&format!("{module}/"))
+                })
+        };
+        let mut frontier: BTreeSet<String> = BTreeSet::new();
+        if let Some(path) = &path {
+            frontier.insert(path.clone());
+        } else {
+            for edge in &graph.edges {
+                if in_scope(&edge.from) {
+                    frontier.insert(edge.from.clone());
+                }
+                if in_scope(&edge.to) {
+                    frontier.insert(edge.to.clone());
+                }
+            }
+        }
+
+        let mut edges: Vec<Value> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut truncated = graph.truncated;
+        let mut visited = frontier.clone();
+        'levels: for _ in 0..depth {
+            let mut next: BTreeSet<String> = BTreeSet::new();
+            for edge in &graph.edges {
+                if !kinds.contains(&edge.kind) {
+                    continue;
+                }
+                let outbound = direction != "inbound" && frontier.contains(&edge.from);
+                let inbound = direction != "outbound" && frontier.contains(&edge.to);
+                if !outbound && !inbound {
+                    continue;
+                }
+                if edges.len() >= max_nodes {
+                    truncated = true;
+                    break 'levels;
+                }
+                let key = format!(
+                    "{}|{}|{}|{}|{}",
+                    edge.from,
+                    edge.to,
+                    edge.kind.as_str(),
+                    edge.specifier,
+                    edge.line
+                );
+                if seen.insert(key) {
+                    edges.push(dependency_edge_json(edge));
+                }
+                if outbound && visited.insert(edge.to.clone()) {
+                    next.insert(edge.to.clone());
+                }
+                if inbound && visited.insert(edge.from.clone()) {
+                    next.insert(edge.from.clone());
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+
+        let unresolved: Vec<Value> = graph
+            .unresolved
+            .iter()
+            .filter(|item| in_scope(&item.from))
+            .take(max_nodes)
+            .map(unresolved_item_json)
+            .collect();
+        let data = json!({
+            "edges": edges,
+            "unresolved": unresolved,
+            "coverage": graph.coverage,
+            "limits": graph.limits,
+            "partial": graph.partial,
+            "truncated": truncated,
+        });
+        Ok((
+            data,
+            Capability::new(
+                "syntax",
+                [
+                    "导入边来自有界候选集，唯一命中才成边；多义记 ambiguous，零命中记 unresolved",
+                    "manifest_dependency 是清单自述的包名，不指向工作区文件",
+                    "coverage 是全仓扫描计数，不是选择子范围内的计数",
+                    "不支持语言计入 coverage.unsupported_files，不静默为空",
+                ],
+            ),
+            Vec::new(),
+            truncated,
+            vec![EvidenceItem::hashed(
+                "graph_build",
+                hash_bytes(
+                    format!(
+                        "{}|{}|{}|{}",
+                        graph.coverage.files_scanned,
+                        graph.coverage.resolved,
+                        graph.coverage.unresolved,
+                        edges.len()
+                    )
+                    .as_bytes(),
+                ),
             )],
         ))
     }
@@ -968,6 +1180,91 @@ impl McpServer {
     }
 }
 
+/// First path component, or `.` for a root-level file. `project_map` uses the
+/// same grouping for its module ids and for its edge endpoints, so an edge can
+/// never name something the module list does not contain.
+fn module_of(relative: &str) -> String {
+    match relative.split_once('/') {
+        Some((head, _)) if !head.is_empty() => head.to_owned(),
+        _ => ".".to_owned(),
+    }
+}
+
+/// Repository-relative graph selector. Absolute paths and `..` are refused rather
+/// than normalised into something that could name a different file.
+fn relative_selector(value: &str) -> Result<String, ToolError> {
+    let normalized = value.replace('\\', "/");
+    if Path::new(&normalized).is_absolute() || normalized.split('/').any(|part| part == "..") {
+        return Err(ToolError {
+            code: "CF_PATH_ESCAPE".to_owned(),
+            kind: ErrorKind::Denied,
+            message: format!("selector must be repository-relative: {value}"),
+            retryable: false,
+            details: None,
+        });
+    }
+    Ok(normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .to_owned())
+}
+
+fn edge_kinds_arg(arguments: &Value) -> Result<Vec<DependencyEdgeKind>, ToolError> {
+    let requested = string_list(arguments, "edge_kinds");
+    if requested.is_empty() {
+        return Ok(vec![
+            DependencyEdgeKind::Import,
+            DependencyEdgeKind::ManifestDependency,
+        ]);
+    }
+    let mut kinds = Vec::new();
+    for label in &requested {
+        match DependencyEdgeKind::parse(label) {
+            Some(kind) if !kinds.contains(&kind) => kinds.push(kind),
+            Some(_) => {}
+            None => {
+                return Err(ToolError::invalid_input(
+                    "CF_INVALID_INPUT",
+                    format!("unknown edge kind {label}"),
+                ));
+            }
+        }
+    }
+    Ok(kinds)
+}
+
+fn dependency_edge_json(edge: &DependencyEdge) -> Value {
+    json!({
+        "from": edge.from,
+        "to": edge.to,
+        "kind": edge.kind.as_str(),
+        "provenance": edge.provenance,
+        "specifier": edge.specifier,
+        "line": edge.line,
+    })
+}
+
+fn unresolved_item_json(item: &codeforge_core::dependencies::UnresolvedImport) -> Value {
+    json!({
+        "from": item.from,
+        "specifier": item.specifier,
+        "line": item.line,
+        "reason": item.reason,
+        "candidates": item.candidates,
+    })
+}
+
+fn unresolved_json(
+    items: &[codeforge_core::dependencies::UnresolvedImport],
+    max_nodes: usize,
+) -> Vec<Value> {
+    items
+        .iter()
+        .take(max_nodes)
+        .map(unresolved_item_json)
+        .collect()
+}
+
 fn plan_checks(plan: &VerificationPlan) -> Vec<Value> {
     let slots = [
         ("syntax", plan.syntax.as_ref(), true),
@@ -1449,18 +1746,138 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::InvalidInput);
     }
 
+    /// ADR-0009 verification row: resolved edges carry provenance, and a
+    /// specifier that names an installed package is reported, never matched to a
+    /// same-named directory.
     #[tokio::test]
-    async fn dependency_trace_reports_unavailable_honestly() {
+    async fn dependency_trace_resolves_imports_and_reports_what_it_cannot() {
         let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        std::fs::write(
+            dir.path().join("src").join("main.rs"),
+            "mod model;\nuse serde::Serialize;\n",
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("src").join("model.rs"),
+            "pub struct Model;\n",
+        )
+        .expect("write");
         let server = McpServer::new();
-        let arguments =
-            json!({ "root": dir.path().to_str().unwrap(), "from": { "path": "src/main.rs" } });
-        let error = server
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "from": { "path": "src/main.rs" },
+            "direction": "outbound",
+        });
+        let (data, capability, _warnings, _truncated, evidence) = server
             .handle_tool("dependency_trace", &arguments)
             .await
-            .expect_err("unavailable");
-        assert_eq!(error.code, "CF_ANALYSIS_UNAVAILABLE");
-        assert_eq!(error.kind, ErrorKind::Unavailable);
+            .expect("trace");
+        let edges = data["edges"].as_array().expect("edges");
+        assert_eq!(edges.len(), 1, "edges={edges:?}");
+        assert_eq!(edges[0]["from"], "src/main.rs");
+        assert_eq!(edges[0]["to"], "src/model.rs");
+        assert_eq!(edges[0]["kind"], "import");
+        assert_eq!(edges[0]["provenance"], "syntax");
+        assert_eq!(edges[0]["specifier"], "model");
+
+        let unresolved = data["unresolved"].as_array().expect("unresolved");
+        assert_eq!(unresolved.len(), 1, "unresolved={unresolved:?}");
+        assert_eq!(unresolved[0]["specifier"], "serde::Serialize");
+        assert_eq!(unresolved[0]["reason"], "external_package");
+
+        assert_eq!(capability.level, "syntax");
+        assert!(!capability.limits.is_empty());
+        assert!(
+            data["limits"]
+                .as_array()
+                .is_some_and(|limits| !limits.is_empty()),
+            "limits must travel with the result"
+        );
+        assert!(
+            data["coverage"]["files_scanned"]
+                .as_u64()
+                .is_some_and(|n| n >= 2)
+        );
+        assert!(
+            evidence
+                .iter()
+                .any(|item| item.kind == "graph_build" && item.hash.is_some()),
+            "evidence={evidence:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dependency_trace_reports_two_matching_candidates_as_ambiguous() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        std::fs::create_dir_all(dir.path().join("src").join("model")).expect("mkdir model");
+        std::fs::write(dir.path().join("src").join("main.rs"), "mod model;\n").expect("write");
+        std::fs::write(dir.path().join("src").join("model.rs"), "pub struct A;\n").expect("write");
+        std::fs::write(
+            dir.path().join("src").join("model").join("mod.rs"),
+            "pub struct B;\n",
+        )
+        .expect("write");
+        let server = McpServer::new();
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "from": { "path": "src/main.rs" },
+        });
+        let (data, _capability, _warnings, _truncated, _evidence) = server
+            .handle_tool("dependency_trace", &arguments)
+            .await
+            .expect("trace");
+        assert!(
+            data["edges"].as_array().expect("edges").is_empty(),
+            "an ambiguous declaration may not pick a winner"
+        );
+        let unresolved = data["unresolved"].as_array().expect("unresolved");
+        assert_eq!(unresolved.len(), 1, "unresolved={unresolved:?}");
+        assert_eq!(unresolved[0]["reason"], "ambiguous");
+        assert_eq!(
+            unresolved[0]["candidates"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(data["coverage"]["ambiguous"], 1);
+    }
+
+    #[tokio::test]
+    async fn dependency_trace_refuses_a_symbol_name_and_an_escaping_selector() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = McpServer::new();
+        let by_name = json!({
+            "root": dir.path().to_str().unwrap(),
+            "from": { "name": "SomeSymbol" },
+        });
+        let error = server
+            .handle_tool("dependency_trace", &by_name)
+            .await
+            .expect_err("a symbol name is not a dependency selector");
+        assert_eq!(error.code, "CF_ANALYSIS_INVALID_QUERY");
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+
+        let escaping = json!({
+            "root": dir.path().to_str().unwrap(),
+            "from": { "path": "../../etc/passwd" },
+        });
+        let error = server
+            .handle_tool("dependency_trace", &escaping)
+            .await
+            .expect_err("an escaping selector must be refused");
+        assert_eq!(error.code, "CF_PATH_ESCAPE");
+        assert_eq!(error.kind, ErrorKind::Denied);
+
+        let unknown_kind = json!({
+            "root": dir.path().to_str().unwrap(),
+            "from": { "path": "src/main.rs" },
+            "edge_kinds": ["semantic"],
+        });
+        let error = server
+            .handle_tool("dependency_trace", &unknown_kind)
+            .await
+            .expect_err("semantic edges do not exist");
+        assert_eq!(error.code, "CF_INVALID_INPUT");
     }
 
     #[tokio::test]
@@ -1763,40 +2180,95 @@ mod tests {
         );
     }
 
+    /// ADR-0009 verification row: `project_map` output carries real edges once
+    /// declarations resolve, so the no-resolution warning must not be emitted.
     #[tokio::test]
-    async fn project_map_groups_modules_without_import_edges() {
+    async fn project_map_groups_modules_and_emits_resolved_import_edges() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
-        std::fs::create_dir_all(dir.path().join("tests")).expect("mkdir tests");
-        std::fs::write(dir.path().join("src").join("lib.rs"), "pub fn a() {}\n").expect("write");
-        std::fs::write(dir.path().join("tests").join("t.rs"), "fn b() {}\n").expect("write");
+        std::fs::create_dir_all(dir.path().join("cmd").join("app")).expect("mkdir cmd");
+        std::fs::create_dir_all(dir.path().join("internal").join("store")).expect("mkdir internal");
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/demo\n\ngo 1.22\n",
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("cmd").join("app").join("main.go"),
+            "package main\n\nimport (\n\t\"fmt\"\n\t\"example.com/demo/internal/store\"\n)\n\nfunc main() {}\n",
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("internal").join("store").join("store.go"),
+            "package store\n",
+        )
+        .expect("write");
         let server = McpServer::new();
         let arguments = json!({ "root": dir.path().to_str().unwrap() });
-        let (data, _cap, warnings, truncated, _ev) = server
+        let (data, capability, warnings, truncated, _evidence) = server
             .handle_tool("project_map", &arguments)
             .await
             .expect("map");
-        // No import resolution exists, so module edges are never fabricated.
-        assert_eq!(data["edges"].as_array().expect("edges").len(), 0);
         assert!(!truncated);
         let modules = data["modules"].as_array().expect("modules");
         let ids: Vec<&str> = modules
             .iter()
             .map(|module| module["id"].as_str().unwrap())
             .collect();
-        assert!(ids.contains(&"src"), "modules={ids:?}");
-        assert!(ids.contains(&"tests"), "modules={ids:?}");
+        assert!(ids.contains(&"cmd"), "modules={ids:?}");
+        assert!(ids.contains(&"internal"), "modules={ids:?}");
         assert!(
             modules
                 .iter()
                 .all(|module| module["provenance"] == "heuristic"),
             "directory groups must be labelled heuristic"
         );
+
+        let edges = data["edges"].as_array().expect("edges");
+        assert_eq!(edges.len(), 1, "edges={edges:?}");
+        assert_eq!(edges[0]["from"], "cmd");
+        assert_eq!(edges[0]["to"], "internal");
+        assert_eq!(edges[0]["kind"], "import");
+        assert_eq!(edges[0]["provenance"], "syntax");
+        assert_eq!(
+            capability.level, "heuristic",
+            "module identity stays a heuristic even when its edges are resolved"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.code == "CF_NO_IMPORT_RESOLUTION"),
+            "declarations resolved, so the no-resolution warning must be absent: {warnings:?}"
+        );
+        let unresolved = data["unresolved"].as_array().expect("unresolved");
+        assert_eq!(unresolved.len(), 1, "unresolved={unresolved:?}");
+        assert_eq!(unresolved[0]["specifier"], "fmt");
+        assert_eq!(unresolved[0]["reason"], "external_package");
+        assert!(
+            data["limits"]
+                .as_array()
+                .is_some_and(|limits| !limits.is_empty())
+        );
+    }
+
+    /// The honest warning is conditional: it means "nothing was declared", not
+    /// "resolution is missing".
+    #[tokio::test]
+    async fn project_map_warns_only_when_nothing_was_declared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.py"), "value = 1\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({ "root": dir.path().to_str().unwrap() });
+        let (data, _capability, warnings, _truncated, _evidence) = server
+            .handle_tool("project_map", &arguments)
+            .await
+            .expect("map");
+        assert_eq!(data["edges"].as_array().expect("edges").len(), 0);
+        assert_eq!(data["coverage"]["declarations_found"], 0);
         assert!(
             warnings
                 .iter()
                 .any(|warning| warning.code == "CF_NO_IMPORT_RESOLUTION"),
-            "the honest no-import-resolution warning must be present"
+            "warnings={warnings:?}"
         );
     }
 

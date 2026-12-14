@@ -55,10 +55,10 @@
 | 工具 | 接口存在 | 能力实现 | 服务端成功路径验收 | 真实 Agent | 证据 / 缺口 |
 |---|---|---|---|---|---|
 | project_inspect | ✓ | ✓ | ✓ | ✗ blocked | `project_inspect_reports_languages`；stdio harness `ok:true`（语言/工具链/VCS） |
-| project_map | ✓ | 部分 | 部分 | ✗ blocked | 目录分组真实；依赖边恒空（`project_map_groups_modules_without_import_edges` 只证明“空边 + 告警”，不证明依赖分析能力）。缺口见 C 项 |
+| project_map | ✓ | ✓（启发式模块边界 + 语法解析边，已标注） | ✓ | ✗ blocked | `project_map_groups_modules_and_emits_resolved_import_edges`（Go 夹具：`cmd` → `internal` 真实聚合边 + 无 `CF_NO_IMPORT_RESOLUTION`）、`project_map_warns_only_when_nothing_was_declared`（告警是条件性的）；stdio harness `readonly_project_map` + `project_map_emits_resolved_edges` + `project_map_no_resolution_warning_is_conditional`。模块边界仍是**一级目录启发式**，`capability.level: heuristic`，不是语义事实。ADR-0009 |
 | code_search | ✓ | ✓ | ✓ | ✗ blocked | `code_search_finds_literal_match`、`code_search_honors_language_filter`；harness `ok:true` |
 | symbol_lookup | ✓ | ✓（启发式，已标注） | ✓ | ✗ blocked | `symbol_lookup_labels_heuristic_and_flags_ambiguity`（`heuristic`/`definition` provenance + 跨文件 `CF_ANALYSIS_AMBIGUOUS`） |
-| dependency_trace | ✓ | ✗ 未实现 | ✗ | ✗ blocked | 入口硬编码 `CF_ANALYSIS_UNAVAILABLE`（`tools.rs` dispatch），**不得记为能力完成**。缺口见 C 项 |
+| dependency_trace | ✓ | ✓（`syntax` 级导入解析 + 清单包依赖，已标注） | ✓ | ✗ blocked | 核心解析器 `crates/codeforge-core/src/dependencies.rs`（14 夹具测试：Rust `mod`/`use`、嵌套模块 `super::`/`crate::`、唯一命中才成边、歧义不择一、裸包名不猜路径、越界说明符丢弃、Go 包目录、C 本地/系统头、Java 单根布局、清单包名、确定性/只读/限制、文件预算 `partial`）；工具层 `dependency_trace_resolves_imports_and_reports_what_it_cannot`、`dependency_trace_reports_two_matching_candidates_as_ambiguous`、`dependency_trace_refuses_a_symbol_name_and_an_escaping_selector`；stdio harness `dependency_trace_resolves_real_edge`（`src/main.rs` → `src/lib.rs`，`provenance: syntax`）、`dependency_trace_never_claims_semantic`、`dependency_trace_reports_limits`、`unsupported_language_counted`、三条边界拒绝。**边界如实保留**：Dart/PowerShell 与非代码语言计入 `coverage.unsupported_files`；多 crate workspace、tsconfig 别名、再导出链、宏与构建期生成代码记入 `limits`（10 条）。ADR-0009 |
 | impact_analyze | ✓ | 部分（启发式） | ✓ | ✗ blocked | `impact_analyze_returns_heuristic_envelope`：符号名精确边 + `related_tests`/`partial` + `heuristic` provenance |
 | diagnostics_run | ✓ | ✓（内置规则） | 部分 | ✗ blocked | `diagnostics_run_reports_builtin_findings_envelope`；`diagnostics_run_denies_external_engine_without_execute_grant` 证明等级闸门（`CF_POLICY_DENIED`，且 Analyze 级内置仍可运行）。外部引擎（ruff/clippy）在受控授权下的真实成功流程未验 |
 | change_preview | ✓ | ✓ | ✓ | ✗ blocked | `change_preview_returns_hashed_edit_preview`（before≠after 哈希 + preview_id TTL/容量 + `requires_approval`） |
@@ -73,23 +73,23 @@
 
 | 场景 | 状态 | 备注 |
 |---|---|---|
-| 项目视图→查询→诊断 | in-progress | **server-side 已通**：`scripts/verify_mcp_agent_acceptance.py`（`f711055`）经真实 stdio 跑通 initialize→tools/list(12)→project_inspect/code_search/symbol_lookup/diagnostics_run/verification_plan 全 `ok:true`；真实**外部 Agent** 自主决策链仍未纳入（见 §3.1） |
+| 项目视图→查询→诊断 | in-progress | **server-side 已通**：`scripts/verify_mcp_agent_acceptance.py`（`f711055`，条件 5 已按 ADR-0009 决策 11 迁移）经真实 stdio 跑通 initialize→tools/list(12)→project_inspect/project_map/code_search/symbol_lookup/diagnostics_run/dependency_trace/verification_plan 全 `ok:true`；真实**外部 Agent** 自主决策链仍未纳入（见 §3.1） |
 | 变更预览→授权→应用 | impl（服务端已通，外部 Agent 未通） | **服务端成功路径已验**：`change_preview`（Read 级）→ 宿主注入可信 Write 授权 → `change_apply` 真实改写字节并返回 before/after 哈希（`tools::tests::trusted_grant_runs_apply_and_absence_refuses_before_side_effect`）。此前把「需真实外部 Agent 授权」当作该流程的阻塞条件是口径错误：授权由宿主注入即可测，与是否有大模型客户端无关。`f711055` harness 只覆盖默认拒绝分支。真实 Agent 自主决定申请授权并复核结果，仍标 blocked |
 | 应用→验证→证据导出 | pending | — |
 | 真实客户端交互 | blocked | 本机无外部 MCP 客户端；已提供可复现 stdio 脚本 `scripts/verify_mcp_agent_acceptance.py`（`f711055`）覆盖 server-side 条件 3–8；外部 Agent 自主条件 1–2 仍标 `blocked`，不把脚本运行记为真过 |
 
 ### 3.1 本机 stdio 验收脚本（server-side，非外部 Agent）
 
-`scripts/verify_mcp_agent_acceptance.py`（`f711055`，离线、仅标准库）以真实子进程 stdio 驱动 `codeforge-mcp`，逐条机械验证 ROADMAP §G1 的 server-side 条件；本机 `stable-x86_64-pc-windows-gnu` 调试二进制实跑结果（exit 0）：
+`scripts/verify_mcp_agent_acceptance.py`（`f711055` 引入，条件 3/5 已按 ADR-0009 决策 11 迁移，离线、仅标准库）以真实子进程 stdio 驱动 `codeforge-mcp`，逐条机械验证 ROADMAP §G1 的 server-side 条件；本机 `stable-x86_64-pc-windows-gnu` 调试二进制实跑结果（exit 0，21 项检查全 PASS）：
 
 | G1 条件 | 脚本检查 | 结果 |
 |---|---|---|
-| #3 只读链 | project_inspect / code_search / symbol_lookup / diagnostics_run(builtin) / verification_plan 均 `ok:true`；tools/list = 12 | PASS |
+| #3 只读链 | project_inspect / project_map / code_search / symbol_lookup / diagnostics_run(builtin) / dependency_trace / verification_plan 均 `ok:true`；tools/list = 12 | PASS |
 | #4 拒绝先于副作用 | change_apply→`CF_POLICY_DENIED`(denied)、verification_run→`CF_POLICY_DENIED`(denied)（ADR-0006 后等级闸门先于程序列表，故两者同为等级拒绝码），且工作区哈希集合前后一致 | PASS |
-| #5 能力边界 | dependency_trace→`CF_ANALYSIS_UNAVAILABLE`(unavailable) | PASS |
+| #5 能力边界 | **已迁移**（不再依赖 `dependency_trace` 恒 `unavailable`）：`dependency_trace_resolves_real_edge`（`src/main.rs` → `src/lib.rs`，`kind: import`，`provenance: syntax`，`line: 1`）、`dependency_trace_never_claims_semantic`（`capability.level == "syntax"`）、`dependency_trace_reports_limits`（10 条）、`unsupported_language_counted`（README.md → `coverage.unsupported_files == 1`）、`project_map_emits_resolved_edges`、`project_map_no_resolution_warning_is_conditional`（无 `CF_NO_IMPORT_RESOLUTION` 且有 `CF_ANALYSIS_UNSUPPORTED_LANGUAGE`），以及三条边界拒绝：`from:{name}`→`CF_ANALYSIS_INVALID_QUERY`(invalid_input)、`from:{path:"../escape"}`→`CF_PATH_ESCAPE`(denied)、`edge_kinds:["semantic"]`→`CF_INVALID_INPUT`(invalid_input) | PASS |
 | #6 取消可存活 | `notifications/cancelled` 后 `ping` 仍应答 | PASS（脚本是顺序单管道，无法抢占在飞调用；抢占路径见 §3.2） |
 | #7 全程不写盘 | workspace 文件 sha256 集合 before == after | PASS |
-| #8 验收记录 | 脚本输出结构化 JSON（调用序列 / 请求响应样本 / 错误样本 / 未验证项） | PASS |
+| #8 验收记录 | 脚本输出结构化 JSON（调用序列 / 请求响应样本 / 错误样本 / 未验证项 / 依赖图样本 / 边界样本） | PASS |
 
 > **不得据此宣称 G1 达成**：#1/#2（真实外部 Agent 自主选择工具并据结果调整）需外部 MCP 客户端，本机未接入，标 BLOCKED；#6 的「取消在副作用之前触发」与「取消打断在飞执行」分别由 Rust 单测与 §3.2 的真实子进程用例证明，非本脚本。
 

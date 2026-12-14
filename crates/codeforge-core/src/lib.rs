@@ -2,6 +2,7 @@
 
 mod config;
 pub mod context;
+pub mod dependencies;
 pub mod external;
 pub mod policy;
 mod sandbox;

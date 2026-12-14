@@ -113,11 +113,11 @@
 
 - **用途**：模块/包结构与模块间关系。
 - **权限**：`Read`
-- **输入**：`{ root, depth?, include?: ["modules","packages","edges"], max_nodes? }`
-- **输出**：`{ modules: [{id, path, kind, files, provenance}], edges: [{from, to, kind, provenance}], unresolved: [...], truncated }`
-- **错误**：`CF_ANALYSIS_UNAVAILABLE`、`CF_WORKSPACE_*`
-- **证据**：`enumeration` + `graph_build`（节点/边计数、截断标志）。
-- **能力边界**：模块边界来自构建文件与目录启发式；**当前无 import 解析**，跨模块边多为 `heuristic` 或 `unknown`，必须在 `capability.level` 标注。
+- **输入**：`{ root, depth?, max_nodes? }`
+- **输出**：`{ modules: [{id, path, kind, files, provenance}], edges: [{from, to, kind, provenance}], unresolved: [{from, specifier, line, reason, candidates}], coverage: {files_scanned, declarations_found, resolved, ambiguous, unresolved, manifest_dependencies, unsupported_files, by_language}, limits: [...], partial, truncated }`
+- **错误**：`CF_WORKSPACE_NOT_FOUND`、`CF_PATH_ESCAPE`、`CF_WORKSPACE_TOO_LARGE`（不再返回 `CF_ANALYSIS_UNAVAILABLE`：依赖解析已实现，见 [ADR-0009](adr/ADR-0009-dependency-analysis.md)）
+- **证据**：`graph_build`（带哈希：扫描/解析/边/模块计数）。
+- **能力边界**：模块边界是**一级目录启发式**，`provenance: "heuristic"`；模块间边来自语法解析的 `import` 声明并聚合到模块粒度，**唯一命中才成边**，多义记 `ambiguous`、零命中记 `unresolved{reason}`，绝不用目录名近似匹配包名。`CF_NO_IMPORT_RESOLUTION` 是**条件性**告警：只在支持语言中确实没有任何导入声明时发出，含义是「没有声明」而非「解析缺失」。存在不支持语言时改发 `CF_ANALYSIS_UNSUPPORTED_LANGUAGE` 并计入 `coverage.unsupported_files`，不静默读作「无依赖」。清单包依赖不进入模块边，见 §4.5。`capability.level` 为 `heuristic`，**永不** `semantic`。
 
 ### 4.3 `code_search`
 
@@ -137,17 +137,24 @@
 - **输出**：`{ symbols: [{name, kind, path, range, provenance: "heuristic"|"lsp"|"compiler", ambiguous_with?: [...]}], truncated }`
 - **错误**：`CF_ANALYSIS_UNAVAILABLE`、`CF_ANALYSIS_AMBIGUOUS`
 - **证据**：`symbol_index`（索引规模、来源）。
-- **能力边界（关键）**：现状仅识别 5 类语法节点（`crates/codeforge-engines/src/context.rs:45-52`），查找为子串匹配（`crates/codeforge-core/src/context.rs:172`），Dart/PowerShell 可能返回 0 符号。**必须**在 `capability.limits` 中声明，不得让 Agent 误判为“无此符号”。
+- **能力边界（关键）**：现状仅识别 5 类语法节点（`crates/codeforge-engines/src/context.rs:91-98`），查找为子串匹配（`crates/codeforge-core/src/context.rs:172`），Dart/PowerShell 可能返回 0 符号。**必须**在 `capability.limits` 中声明，不得让 Agent 误判为“无此符号”。同文件的导入声明提取（`SyntaxImport`）只服务 §4.2/§4.5 的依赖图，**不**为 `symbol_lookup` 提供额外精度。
 
 ### 4.5 `dependency_trace`
 
 - **用途**：追踪依赖/被依赖关系。
-- **权限**：`Analyze`
-- **输入**：`{ root, from: {path|symbol|module}, direction: "outbound"|"inbound"|"both", depth?, max_nodes? }`
-- **输出**：`{ edges: [{from, to, kind, provenance}], unresolved: [...], truncated }`
-- **错误**：`CF_ANALYSIS_UNAVAILABLE`（**当前必须返回此错误**）、`CF_ANALYSIS_AMBIGUOUS`
-- **证据**：`graph_build`。
-- **能力边界（关键）**：全仓**不存在** import/use/require 解析（已验证）。G1 必须以 `unavailable` 显式返回，或仅提供明确标注为 `heuristic` 的弱关系；**禁止**用文件名/目录猜测冒充依赖事实。
+- **权限**：`Analyze`（全程只读，不写盘、不 spawn）
+- **输入**：`{ root, from: {path} | {module}, direction?: "outbound"|"inbound"|"both", depth?, edge_kinds?: ["import","manifest_dependency"], max_nodes? }`
+- **输出**：`{ edges: [{from, to, kind, provenance, specifier, line}], unresolved: [{from, specifier, line, reason, candidates}], coverage: {...}, limits: [...], partial, truncated }`
+- **错误**：`CF_ANALYSIS_INVALID_QUERY`（`from` 既无 `path` 也无 `module`，例如只给符号名——符号名不是依赖选择子）、`CF_PATH_ESCAPE`（选择子为绝对路径或含 `..`）、`CF_INVALID_INPUT`（未知 `direction` / `edge_kinds`）、`CF_WORKSPACE_*`。**不再返回 `CF_ANALYSIS_UNAVAILABLE`**：导入解析已实现，见 [ADR-0009](adr/ADR-0009-dependency-analysis.md)。
+- **证据**：`graph_build`（带哈希：扫描/解析/未解析/边计数）。
+- **能力边界（关键）**：
+  - 两层边不得互相冒充：`import` 的 `to` 是工作区内真实文件（Go 为**包目录**而非文件），`manifest_dependency` 的 `to` 是清单自述的**包名**，永不指向文件。
+  - 名称匹配的符号调用边**不在本图内**（`DependencyEdge` 无法承载多义标记），由 §4.6 `impact_analyze` 消费，其 `heuristic` 标注不变；`edge_kinds` 拒绝 `"semantic"` 与 `"symbol_reference"`。
+  - 支持语言首批为 Rust、Python、JavaScript、TypeScript、Go、Java、C。Dart、PowerShell 与非代码语言计入 `coverage.unsupported_files` 并触发 `CF_ANALYSIS_UNSUPPORTED_LANGUAGE`，**不静默产出空结果**。
+  - 裸说明符（`serde`、`lodash`、`fmt`、`os.path`）记 `reason: "external_package"`，**禁止**按目录名近似匹配到工作区文件。
+  - 相对说明符（`./`、`../`、`crate::`、`self::`、`super::`、Python `.`/`..`）只在工作区内解析；超出 `root` 即丢弃并记 `not_in_workspace`，不缩短为根内路径，也不越界读取。
+  - `coverage` 是**全仓扫描计数**，不是选择子范围内的计数；`limits` 逐条列出未覆盖机制（tsconfig `paths`、条件导出、`__init__.py` 再导出链、宏与构建期生成代码、多 crate workspace、Java/C 单根布局假设等）。
+  - `capability.level` 为 `syntax`，**永不** `semantic`；多义声明不择一，记 `ambiguous` 并附候选列表。
 
 ### 4.6 `impact_analyze`
 
@@ -239,7 +246,7 @@
 | `project_map` | — | 新增 |
 | `code_search` | — | 新增（现无检索命令） |
 | `symbol_lookup` | `context`（部分） | 现状为子串 + 片段 |
-| `dependency_trace` | — | 新增（能力当前不存在） |
+| `dependency_trace` | — | 新增（v1.1.1 无对应命令；MCP 侧语法级导入解析已落地，见 [ADR-0009](adr/ADR-0009-dependency-analysis.md)） |
 | `impact_analyze` | `impact` | 需 provenance 与截断标志 |
 | `diagnostics_run` | `lint`/`review`/`scan` | 需结构化证据与截断标志 |
 | `change_preview` | `refactor`、`apply`（默认预览） | 需显式预览句柄与哈希 |
@@ -285,8 +292,8 @@ MCP 约束（已验证，见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md)）：
 | 全部工具 | 统一错误信封缺失；CLI 退出码由错误文案子串决定 | `cli/src/main.rs:484-499` |
 | `evidence_export` | 无哈希、无结构化退出码、无工具版本 | `protocol/src/lib.rs:806-814,1335-1355` |
 | `diagnostics_run` | 外部引擎失败被静默吞掉 | `core/src/lib.rs:679,710` |
-| `dependency_trace` | 能力不存在 | 全仓无 import 解析 |
-| `symbol_lookup` | 覆盖 5 类节点、子串匹配、Dart/PowerShell 可能为 0 | `engines/src/context.rs:45-52`；`core/src/context.rs:172` |
+| `dependency_trace` | ✅ 已修复：导入声明解析落地（Rust/Python/JavaScript/TypeScript/Go/Java/C），`import` 与 `manifest_dependency` 两层边、唯一命中才成边、覆盖率与 10 条限制随结果返回；Dart/PowerShell 与非代码语言计入 `coverage.unsupported_files` 而非静默为空 | [ADR-0009](adr/ADR-0009-dependency-analysis.md)；`core/src/dependencies.rs`、`engines/src/context.rs` |
+| `symbol_lookup` | 覆盖 5 类节点、子串匹配、Dart/PowerShell 可能为 0 | `engines/src/context.rs:91-98`；`core/src/context.rs:172` |
 
 ## 8. 未验证事项
 

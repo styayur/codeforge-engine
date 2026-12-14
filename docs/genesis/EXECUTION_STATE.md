@@ -86,7 +86,7 @@
 1. ✅ 恢复基线/关键决策
 2. ✅ 修复越界写入/误改写/误判验证/失控执行
 3. ✅ Core API + MCP 工作流（`codeforge-mcp` crate 已落地：传输、信封、策略、12 工具、端到端 smoke）
-4. **✅ 完成**：12 工具行为单测全覆盖（`dependency_trace` 已诚实返回 unavailable；provenance 标注；`symbol_lookup`/`verification_run` 于 `6ebff6c` 补齐）。语言矩阵（Rust/TS-JS/Python 优先）为持续项。
+4. **✅ 完成**：12 工具行为单测全覆盖（provenance 标注；`symbol_lookup`/`verification_run` 于 `6ebff6c` 补齐）。其中 `dependency_trace` 的「诚实返回 unavailable」单测已随 ADR-0009 实施替换为真实解析断言（§7 第 1 项）。语言矩阵（Rust/TS-JS/Python 优先）为持续项：导入解析首批已覆盖 Rust/Python/JavaScript/TypeScript/Go/Java/C。
 5. **进行中**：CLI/fleet/desktop 统一业务路径（政策层唯一）——政策引擎已迁至 `codeforge-protocol` 并接入 `run_command` 与 `.codeforge.toml` 命令；交互式入口（CLI 显式命令、fleet `--apply`）视作操作者授权，不重复叠加授权
 6. **✅ 完成**：验证/证据/取消/恢复（TX-03/04/06、EV-03、CM-04、CN-01…CN-04 全部落地并有回归测试）
 7. **进行中**：删除迁移后重复路径与无用依赖（unused-dependency 警告清单）——已清 ✅：benchmark/plugin/git 的 `tracing`、core 的 `codeforge-plugin`/`codeforge-scheduler`、git 的 `codeforge-protocol`、scheduler 的 `tokio-util`、engines 的 `tokio`→dev-deps，并去掉随之失效的 `[workspace.dependencies]` 项与 `authors`/`homepage`/`keywords`/`categories`（`c2f8176`）；`core::ai` 删除（D-09，含 `async-trait`）（`e723372`）；`codeforge-plugin` crate 删除（D-07，连带 `semver` 工作区依赖）（`737a99f`）；`codeforge-scheduler` crate 删除（D-08，取消/超时由 `protocol::CancellationToken` 承载）（`c79a3c5`）；孤儿 `engines/*/engine.toml` 删除 + PLUGINS/SECURITY/README 失实文档修正（D-09）（`a37666f`）；`protocol::TaskRecord`/`TaskStatus` 删除（D-09，保留 `EngineMetadata`/`PluginPermission`）（`d591cb4`）；**待做（D-09 末项）**：`EvidenceLevel`→类别集合（阻塞 G4，可与证据模型同批）。
@@ -99,7 +99,7 @@
 
 ## 7. 下一具体动作
 
-1. **C 依赖分析真实能力**：`dependency_trace` 恒返回 `CF_ANALYSIS_UNAVAILABLE`、`project_map` 依赖边为空。按已约定的语言范围实现有意义结果，标注关系类型、来源、覆盖率与限制；项目级依赖 / 文件 import / 符号引用不得互相冒充；补成功、歧义与不支持三类验收。降级行为可以保留，但不得记为依赖分析能力完成。
+1. **C 依赖分析真实能力 — ✅ 已完成（本轮，待提交）**：新增 `crates/codeforge-core/src/dependencies.rs`（有界候选集 + 唯一命中才成边；`import` 与 `manifest_dependency` 两层边，符号名匹配**不入依赖图**而留在 `SourceGraph::relations`/`impact_analyze`）与 `crates/codeforge-engines/src/context.rs` 的导入声明提取（Rust/Python/JavaScript/TypeScript/Go/Java/C 七种，Dart/PowerShell 显式 `imports_supported == false`）。`dependency_trace` 不再恒 `CF_ANALYSIS_UNAVAILABLE`，`project_map` 输出真实目录聚合边且 `CF_NO_IMPORT_RESOLUTION` 改为条件性告警。设计见 [ADR-0009](adr/ADR-0009-dependency-analysis.md)（含决策 1 的两种边修订与实施观测表）。观测：`cargo test --workspace --exclude codeforge-desktop` 全绿（core 30、engines 20+3、mcp 48+1）、clippy `-D warnings` exit 0、`scripts/verify_mcp_agent_acceptance.py` exit 0（21 项检查全 PASS，含真实 `src/main.rs` → `src/lib.rs` 边与三条边界拒绝）。**未记为完成的部分如实保留**：多 crate workspace、tsconfig 别名、再导出链、宏与构建期生成代码、Java/C 自定义包含路径均在 `limits`（10 条）；真实外部 Agent 消费 `edge_kinds`/`coverage` 属第二类验收，仍 BLOCKED。
 2. **D 证据关联与写出边界**：`evidence_export` 关联真实任务的请求→变更→验证计划→结果→环境，支持多证据类别（D-09 末项 `EvidenceLevel`→类别集合）；旧字段可留，单一等级不可再作为唯一口径；写出全部复用受控工作区接口；处理 `.codeforge` 或证据子目录为链接时的边界、重复导出、并发写与失败恢复；区分内容完整性 / 来源可信 / 签名状态。
 3. **E MCP 发行入口**：`release.yml` 与 `package_release_assets.py` 从不打包独立 MCP 服务，CLI 也没有 MCP 启动子命令。选定可维护的投递路线后，从**下载并解压的候选包**验证版本、启动、握手、`tools/list`、关键成功流程与取消；开发目录的调试二进制不算证据。
 4. **F 协议与记录一致性**：执行记录的协议版本与实际 `PROTOCOL_VERSION` 不一致。依官方规格、真实客户端与兼容性测试定支持策略，同步实现、配置示例、ADR、验收矩阵与发行说明；连带修正 `MODULE_MAP.md` 的 rmcp 失实表述与 rc.4 发行说明缺启动路径。
