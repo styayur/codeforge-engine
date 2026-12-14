@@ -7,6 +7,10 @@ version = "2.0.0-rc.4"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
+# No member is published; the engine ships as release binaries. Declaring this is
+# what lets `cargo deny` treat the intra-workspace path dependencies as local code
+# instead of unpinned registry requirements (see `deny.toml`).
+publish = false
 repository = "https://github.com/styayur/codeforge-engine"
 description = "Local-first, verification-driven, language-aware code transformation runtime"
 

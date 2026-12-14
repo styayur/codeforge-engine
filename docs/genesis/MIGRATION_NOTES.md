@@ -39,6 +39,7 @@
 | **规则误改写** | `GO-PERFORMANCE-001` 对含 `>= 0` 的父节点整体重写（含 `>= 0x10`）且标 `safe` | 仅精确 `>= 0` 才重写；带反例回归 | R-08 `go_presence_check_does_not_rewrite_index_threshold`（`ecf227f`） |
 | **证据取最新** | fleet `latest()` 按 UUID 字典序 | 按修改时间；被丢弃的 `_after` 写出修复 | EV-01/EV-02 `latest_uses_modification_time_not_lexical_order`（`c7a4770`） |
 | **证据哈希语义** | 指纹易被误读为签名 | 明确标注为指纹；MCP `evidence_export` 附 `CF_EVIDENCE_UNVERIFIED`，integrity=`unverified` | `evidence_export_inline_labels_integrity_unverified`（`a3485b5`+`c8f057f`） |
+| **供应链门禁与 crate 元数据**（[ADR-0012](adr/ADR-0012-supply-chain-gate.md)） | 14 个成员不声明 `publish`（事实上 crates.io 全 404）；`Cargo.lock` 锁 `serde/serde_core/serde_derive 1.0.229` 与 `pin-project-lite 0.2.18`，四者上游**已 yank**；`deny.toml` 存在但从未被任何工作流引用，且对 cargo-deny 0.22 是无效配置 | 成员显式 `publish = false`（根 `[workspace.package]` + 成员 `publish.workspace = true`），配合 `allow-wildcard-paths` 使工作区 path 依赖不再被记为通配版本；`wildcards = "deny"`、`yanked = "deny"` **均未放宽**，lockfile 升到未 yank 的 `1.0.230`/`0.2.19`（semver 兼容位版本）。影响面：若有人想 `cargo publish` 这些 crate，现在必须先移除该声明 | `cargo deny check` exit 0（0 error / 41 warning）、`cargo audit` exit 0（allowed warnings 6 → 2）、三门复验 |
 
 ## 3. Rust 公共 API 破坏性移除（死代码清理，D-07/D-08/D-09）
 
@@ -80,6 +81,8 @@
 - **MCP 服务的启动路径**：归档内可执行文件名、stdio 传输、握手顺序，以及本服务是 **legacy-only @ `2024-11-05`** 的事实与三类客户端（legacy / dual-era / 只讲 modern）的可连性——照抄 [AGENT_INTERFACE.md](AGENT_INTERFACE.md) §6.1，不得简化成「支持 MCP」。
 - **MCP 客户端配置示例**：`mcpServers` 片段，并说明 `CODEFORGE_ALLOW_*` 是宿主会话级授权、仓库内容不能自提权（[ADR-0006](adr/ADR-0006-trusted-authorization-sources.md)）。
 - **自 rc.4 起的累计修复**：PB-06 Windows 保留设备名拒绝、授权来源门禁、在飞取消、依赖分析、证据关联导出、发行链 MCP 归档——rc.4 的资产里**没有** MCP 二进制，这一点必须在说明里写明，否则用户会去找一个不存在的文件。
+- **合入主干带来的安全修复**（`69147ea` 吸收 `origin/main@9c04c55`，见 [RISKS.md](RISKS.md) R-21）：`serde_json 1.0.154 → 1.0.157`（RUSTSEC-2026-0649/0650/0659 三条已修补告警）、四个工作流的 action 全部 SHA 固定、`dompurify 3.4.17 → 3.5.1`、Monaco editor 过滤器补丁。**必须写明已发布的 rc.4 资产仍含这三条告警**（`git show v2.0.0-rc.4:Cargo.lock` 实测为 `1.0.154`），否则读者会把「rc.4 CI 绿」误读成「rc.4 无已知可修告警」。
+- **供应链门禁**（[ADR-0012](adr/ADR-0012-supply-chain-gate.md)）：`cargo deny check` 首次真正在 CI 里执行；成员 crate 声明 `publish = false`（若要发布需先移除）；`serde`/`pin-project-lite` 升到未 yank 版本。
 - **未验证项如实列出**：Linux/tar 投递路线、代码签名、真实外部 Agent 验收（BLOCKED 及其确切前置条件）。
 
 > 触发链：`release.yml` 对 `push: tags: ["v*"]` 立即在 windows/linux 上全量构建并 `softprops/action-gh-release` 发布资产（`prerelease` = tag 含 `-`，`overwrite_files: true`）。因此 **push 该 tag 即等于对外发布一个 GitHub 预发布版本**，属不可逆/公开动作，须单独确认后再执行；本文件与上述 1–8 的落地可在分支上先行准备并复验（`python scripts/check_release_metadata.py --tag v2.0.0-rc.5`）。
