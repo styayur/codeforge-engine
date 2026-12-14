@@ -22,6 +22,13 @@ end-to-end acceptance conditions in docs/genesis/ROADMAP.md section "G1 端到�
   8  a structured acceptance record (call sequence, request/response and error
      samples, evidence, unverified items) is emitted
 
+Then a separate ADR-0010 phase runs against its own temp workspace under a
+host-session grant: preview -> apply -> plan -> run -> export, checking that the
+correlation resolves all four stages, that categories unfold per verification
+slot rather than per evidence level, that integrity/provenance/signature stay
+three separate claims, and that every hash on disk can be recomputed by this
+script's own `hashlib` — not by the server that produced it.
+
 WHAT THIS IS NOT
 ----------------
 Conditions 1 and 2 require a REAL EXTERNAL agent (not this repo, not a mock) to
@@ -40,6 +47,14 @@ mid-flight cancellation is proven by
 verification command in a real subprocess, cancels it after 3s, and asserts prompt
 termination, honest reporting and continued service. This script only checks that
 the notification is accepted and the server stays healthy.
+
+The ADR-0010 phase is equally bounded. It runs `verification_plan(full: false)`
+plus one trivial configured command, so what resolves there is the *plan and run
+record* correlation, not a full verification suite; `full: true` would make the
+harness depend on whatever toolchain the runner happens to have. It checks one
+chosen manifest per export generation, so the microsecond-timestamp chain-head
+selection is exercised but not raced. The server's stderr is captured and never
+asserted on.
 
 Offline: standard library only, no network, no third-party deps.
 
@@ -219,6 +234,399 @@ def envelope_of(tool_result):
         return {"ok": False, "error": {"code": "CF_PARSE_ENVELOPE", "message": text}}
 
 
+EVIDENCE_REQUEST_ID = "harness-evidence-chain"
+UNRELATED_REQUEST_ID = "harness-unrelated-request"
+# ADR-0010 decision 1: entries unfold per verification *slot*, so `static_analysis`
+# appears three times and the array is 9 or 10 long while every category name shows
+# up at least once. Asserting a length of 8 was wrong.
+SLOT_ENTRY_COUNT = 8
+EXPECTED_CATEGORIES = (
+    "static_analysis",
+    "compiler_verified",
+    "test_verified",
+    "differential_verified",
+    "equivalence_verified",
+    "benchmark_evidence",
+    "heuristic",
+)
+
+
+def make_evidence_workspace():
+    """A second temp repo for the writing phase.
+
+    Deliberately not `make_workspace()`: condition 7 requires the read-only sample
+    to stay byte-identical, and the evidence phase writes by design. The grant is
+    scoped to this directory alone and the directory carries no policy file, so
+    nothing here can be authorized by repository content (ADR-0006 decision 1).
+    """
+    root = tempfile.mkdtemp(prefix="codeforge-mcp-evidence-")
+    write(os.path.join(root, "a.py"), "x = 1\n")
+    if IS_WINDOWS:
+        program = "ping"
+        args = '["-n", "1", "127.0.0.1"]'
+    else:
+        program = "sh"
+        args = '["-c", "exit 0"]'
+    write(
+        os.path.join(root, ".codeforge.toml"),
+        '[commands.syntax]\nprogram = "%s"\nargs = %s\ncwd = "."\n'
+        "timeout_secs = 30\n" % (program, args),
+    )
+    return root, program
+
+
+def granted_env(root, program):
+    env = dict(os.environ)
+    env["CODEFORGE_ALLOW_WRITE"] = "1"
+    env["CODEFORGE_ALLOW_EXECUTE"] = "1"
+    env["CODEFORGE_ALLOW_PROGRAMS"] = program
+    env["CODEFORGE_GRANT_WORKSPACES"] = root
+    return env
+
+
+def evidence_dir_of(root):
+    return os.path.join(root, ".codeforge", "evidence")
+
+
+def manifest_paths(root):
+    directory = evidence_dir_of(root)
+    if not os.path.isdir(directory):
+        return []
+    found = [
+        os.path.join(directory, name)
+        for name in os.listdir(directory)
+        if name.startswith("manifest-") and name.endswith(".json")
+    ]
+    return sorted(found)
+
+
+def rehash_manifest(manifest_path, root):
+    """Re-derive every recorded hash from the bytes now on disk.
+
+    The hashing here is Python's `hashlib`, not the server's, so a green result
+    means someone who was not the producer can check the export.
+    """
+    with open(manifest_path, "rb") as handle:
+        manifest = json.loads(handle.read().decode("utf-8"))
+    problems = []
+    directory = evidence_dir_of(root)
+    for artifact in manifest.get("artifacts", []):
+        name = artifact.get("name", "")
+        path = os.path.join(directory, name)
+        if not os.path.isfile(path):
+            problems.append("%s: missing on disk" % name)
+            continue
+        with open(path, "rb") as handle:
+            blob = handle.read()
+        digest = hashlib.sha256(blob).hexdigest()
+        if artifact.get("sha256") != digest:
+            problems.append(
+                "%s: recorded %s, on disk %s" % (name, artifact.get("sha256"), digest)
+            )
+        if artifact.get("bytes") != len(blob):
+            problems.append(
+                "%s: recorded %s bytes, on disk %d"
+                % (name, artifact.get("bytes"), len(blob))
+            )
+        stem = name.rsplit(".", 1)[0] if "." in name else name
+        prefix = stem.rsplit("-", 1)[1] if "-" in stem else ""
+        if len(prefix) != 12 or not digest.startswith(prefix):
+            problems.append(
+                "%s: name does not carry its own 12-hex hash prefix, got %r"
+                % (name, prefix)
+            )
+    canonical = json.dumps(
+        manifest.get("artifacts", []), separators=(",", ":"), ensure_ascii=False
+    )
+    bundle = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if manifest.get("bundle_hash") != bundle:
+        problems.append(
+            "bundle_hash: recorded %s, recomputed %s"
+            % (manifest.get("bundle_hash"), bundle)
+        )
+    if manifest.get("schema_version") != 2:
+        problems.append("schema_version: %r" % manifest.get("schema_version"))
+    return manifest, problems
+
+
+def run_evidence_phase(binary, record):
+    """ADR-0010 acceptance over a real subprocess.
+
+    Walks preview -> apply -> plan -> run -> export under a host-session grant,
+    then checks the export the way an auditor would: correlated chain resolved,
+    categories unfolded per slot, integrity/provenance/signature kept apart, and
+    every hash on disk recomputed independently.
+    """
+    checks = record["checks"]
+    passed = True
+
+    def note(name, ok, detail=""):
+        nonlocal passed
+        checks[name] = bool(ok)
+        if not ok:
+            passed = False
+            log("FAIL %s%s" % (name, (": " + detail) if detail else ""))
+
+    root, program = make_evidence_workspace()
+    log("evidence workspace: %s" % root)
+    client = McpClient(
+        subprocess.Popen(
+            [binary],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            cwd=root,
+            env=granted_env(root, program),
+        )
+    )
+    samples = {}
+    try:
+        client.request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "genesis-evidence-phase", "version": "0"},
+            },
+        )
+        client.notify("notifications/initialized")
+
+        def call(tool, arguments, request_id=EVIDENCE_REQUEST_ID):
+            params = {"name": tool, "arguments": arguments}
+            if request_id is not None:
+                params["_meta"] = {"request_id": request_id}
+            envelope = envelope_of(client.request("tools/call", params, timeout=90))
+            record["calls"].append({"tool": tool, "ok": envelope.get("ok")})
+            if envelope.get("ok") is not True:
+                raise ClientError("%s -> %s" % (tool, envelope.get("error")))
+            return envelope.get("data", {})
+
+        def reject(tool, arguments, request_id):
+            params = {"name": tool, "arguments": arguments}
+            if request_id is not None:
+                params["_meta"] = {"request_id": request_id}
+            envelope = envelope_of(client.request("tools/call", params, timeout=90))
+            record["calls"].append({"tool": tool, "ok": envelope.get("ok")})
+            return envelope.get("error", {})
+
+        preview = call(
+            "change_preview",
+            {
+                "root": root,
+                "source": {
+                    "kind": "edits",
+                    "edits": [{"path": "a.py", "replacement": "x = 11\n"}],
+                },
+            },
+        )
+        preview_id = preview.get("preview_id")
+        applied = call("change_apply", {"root": root, "preview_id": preview_id})
+        transaction_id = applied.get("transaction_id")
+        with open(os.path.join(root, "a.py"), "rb") as handle:
+            note(
+                "evidence_apply_really_changed_the_file",
+                handle.read().decode("utf-8") == "x = 11\n",
+                "the export must describe a change that landed",
+            )
+
+        plan = call("verification_plan", {"root": root, "full": False})
+        plan_hash = plan.get("plan_hash")
+        run = call(
+            "verification_run",
+            {"root": root, "full": False, "plan_hash": plan_hash},
+        )
+        note(
+            "evidence_verification_really_ran",
+            bool(run.get("results")),
+            "an empty result list cannot resolve the verification stage",
+        )
+
+        export_arguments = {
+            "root": root,
+            "format": "json",
+            "destination": {"kind": "path"},
+        }
+        exported = call("evidence_export", export_arguments)
+        correlation = exported.get("correlation", {})
+        # `resolved` is a list of stage names; `missing` carries the reason per stage.
+        resolved = correlation.get("resolved", [])
+        note(
+            "evidence_correlation_resolves_every_stage",
+            all(stage in resolved for stage in ("workspace", "preview", "transaction", "verification"))
+            and correlation.get("request_id") == EVIDENCE_REQUEST_ID,
+            "resolved=%r" % resolved,
+        )
+        note(
+            "evidence_correlation_reports_no_gaps",
+            not correlation.get("missing"),
+            "missing=%r" % correlation.get("missing"),
+        )
+        note(
+            "evidence_correlation_names_the_real_ids",
+            correlation.get("previews") == [preview_id]
+            and bool(correlation.get("transactions"))
+            and correlation["transactions"][0].get("transaction_id") == transaction_id
+            and (correlation.get("verification") or {}).get("plan_hash") == plan_hash,
+            "the ledger must hand back the ids this chain actually produced",
+        )
+
+        categories = exported.get("categories", [])
+        slot_entries = [entry for entry in categories if isinstance(entry.get("slot"), str)]
+        present = {entry.get("category") for entry in categories}
+        note(
+            "evidence_categories_unfold_per_slot",
+            len(slot_entries) == SLOT_ENTRY_COUNT,
+            "got %d slot entries, expected %d" % (len(slot_entries), SLOT_ENTRY_COUNT),
+        )
+        note(
+            "evidence_categories_cover_every_category",
+            all(name in present for name in EXPECTED_CATEGORIES),
+            "missing %r" % sorted(set(EXPECTED_CATEGORIES) - present),
+        )
+        note(
+            "evidence_categories_omit_unverified_when_a_slot_passed",
+            "unverified" not in present,
+            "the syntax slot passed, so `unverified` must not be listed",
+        )
+        heuristic = [
+            entry for entry in categories if entry.get("category") == "heuristic"
+        ]
+        note(
+            "evidence_unproduced_category_says_why",
+            bool(heuristic)
+            and heuristic[0].get("status") == "not_run"
+            and isinstance(heuristic[0].get("reason"), str),
+            "a category no slot produces must carry a reason, not be dropped",
+        )
+        note("evidence_level_is_not_the_conclusion", "evidence_level" not in exported)
+
+        note(
+            "evidence_splits_integrity_provenance_and_signature",
+            exported.get("content_integrity") == "unverified"
+            and exported.get("signature") == "absent"
+            and exported.get("provenance", {}).get("category") == "repository"
+            and exported.get("provenance", {}).get("trusted_content_source") is False
+            and exported.get("redaction", {}).get("applied") is False,
+            "three separate claims, and `absent`/`false` stated rather than omitted",
+        )
+
+        on_disk = manifest_paths(root)
+        note(
+            "evidence_manifest_landed_on_disk",
+            len(on_disk) == 1,
+            "got %d manifests" % len(on_disk),
+        )
+        first_manifest, problems = (None, ["no manifest"])
+        if on_disk:
+            first_manifest, problems = rehash_manifest(on_disk[0], root)
+        note(
+            "evidence_manifest_rehashes_from_disk",
+            not problems,
+            "; ".join(problems),
+        )
+        note(
+            "evidence_first_export_is_unchained",
+            bool(first_manifest) and first_manifest.get("prev_hash") is None,
+        )
+        samples["manifest"] = first_manifest
+
+        manifests_before_rejection = len(manifest_paths(root))
+        self_reported = reject(
+            "evidence_export",
+            dict(export_arguments, correlation={
+                "preview_id": preview_id,
+                "transaction_id": transaction_id,
+            }),
+            UNRELATED_REQUEST_ID,
+        )
+        # The Rust acceptance asserts `.codeforge/evidence` does not exist; here the
+        # directory already holds the first export, so the equivalent claim is that
+        # the refusal left the directory untouched.
+        note(
+            "evidence_self_reported_ids_are_revalidated",
+            self_reported.get("code") == "CF_EVIDENCE_CORRELATION"
+            and len(manifest_paths(root)) == manifests_before_rejection,
+            "got %r, manifests %d -> %d"
+            % (
+                self_reported,
+                manifests_before_rejection,
+                len(manifest_paths(root)),
+            ),
+        )
+        samples["self_reported"] = self_reported
+
+        second = call("evidence_export", export_arguments)
+        note(
+            "evidence_reexport_is_idempotent_and_chain_verified",
+            second.get("content_integrity") == "verified"
+            and second.get("duplicate") is True
+            and second.get("manifest", {}).get("prev_hash")
+            == (first_manifest or {}).get("bundle_hash"),
+            "integrity=%r duplicate=%r" % (second.get("content_integrity"), second.get("duplicate")),
+        )
+        note(
+            "evidence_manifests_are_append_only",
+            len(manifest_paths(root)) == 2,
+            "got %d manifests" % len(manifest_paths(root)),
+        )
+
+        tampered_name = (second.get("artifacts") or [{}])[0].get("name")
+        if tampered_name:
+            with open(os.path.join(evidence_dir_of(root), tampered_name), "wb") as handle:
+                handle.write(b"tampered")
+            third = call("evidence_export", export_arguments)
+            mismatches = third.get("integrity_mismatches", [])
+            note(
+                "evidence_tampering_is_reported_not_restamped",
+                third.get("content_integrity") == "corrupted"
+                and len(mismatches) == 1
+                and mismatches[0].get("artifact") == tampered_name
+                and mismatches[0].get("found")
+                == hashlib.sha256(b"tampered").hexdigest(),
+                "integrity=%r mismatches=%r" % (third.get("content_integrity"), mismatches),
+            )
+            samples["tampering"] = {
+                "artifact": tampered_name,
+                "mismatches": mismatches,
+            }
+        else:
+            note("evidence_tampering_is_reported_not_restamped", False, "no artifact recorded")
+
+        unrelated = call("evidence_export", export_arguments, UNRELATED_REQUEST_ID)
+        unrelated_correlation = unrelated.get("correlation", {})
+        note(
+            "evidence_an_unrelated_request_does_not_join_the_chain",
+            not unrelated_correlation.get("resolved"),
+            "resolved=%r" % unrelated_correlation.get("resolved"),
+        )
+        reported_gaps = {
+            (entry.get("stage"), entry.get("reason"))
+            for entry in unrelated_correlation.get("missing", [])
+        }
+        note(
+            "evidence_an_unrelated_request_reports_every_gap",
+            reported_gaps
+            == {
+                (stage, "no_record")
+                for stage in ("workspace", "preview", "transaction", "verification")
+            },
+            "missing=%r" % unrelated_correlation.get("missing"),
+        )
+        samples["unrelated"] = {
+            "missing": unrelated_correlation.get("missing"),
+            "correlation": unrelated_correlation,
+        }
+    except ClientError as error:
+        note("evidence_phase_completed", False, str(error))
+    finally:
+        client.close()
+        shutil.rmtree(root, ignore_errors=True)
+    record["evidence_samples"] = samples
+    return passed
+
+
 def main():
     binary = resolve_binary(sys.argv)
     root = make_workspace()
@@ -239,6 +647,12 @@ def main():
             "G1#6 mid-flight cancel-before-side-effect (this harness drives one "
             "request at a time; covered by "
             "crates/codeforge-mcp/tests/stdio_cancellation.rs over a real subprocess)",
+            "ADR-0010 a full verification suite: the evidence phase resolves the "
+            "plan and run records under `full: false`, not real `full: true` results",
+            "ADR-0010 the redaction pipeline: `redaction.applied` is asserted false "
+            "because no pipeline exists yet, not because redaction was verified",
+            "ADR-0010 provenance categories `trusted` and `synthesized`: unreachable "
+            "in this build, so only `repository` is exercised",
         ],
     }
 
@@ -487,6 +901,11 @@ def main():
         if client is not None:
             client.close()
         shutil.rmtree(root, ignore_errors=True)
+
+    # --- ADR-0010: correlated evidence export over a real subprocess -------
+    # A separate granted workspace, so the condition-7 claim above stays true.
+    if not run_evidence_phase(binary, record):
+        passed = False
 
     record["server_side_passed"] = passed
     record["external_agent_conditions_1_2"] = "BLOCKED (requires a real external MCP client)"
