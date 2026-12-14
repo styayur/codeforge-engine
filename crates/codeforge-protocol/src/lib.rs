@@ -951,6 +951,66 @@ impl VerificationResult {
             EvidenceLevel::Unverified
         }
     }
+
+    /// Every evidence category as its own entry, with the verification slot that
+    /// produced it.
+    ///
+    /// [`Self::evidence_level`] folds all of these into one label by precedence,
+    /// which ADR-0005 decision 1 forbids for any reported conclusion: it turns an
+    /// unverified run into `Compiled`. This method never folds — a slot feeding a
+    /// category gets its own entry, and categories no slot produces are listed
+    /// with the reason they are absent, so a consumer can see what was *not*
+    /// verified instead of inferring it.
+    pub fn categories(&self) -> Vec<CategoryEvidence> {
+        let mut entries = Vec::with_capacity(EvidenceCategory::ALL.len() + 2);
+        let mut from_slot = |category: EvidenceCategory, slot: &str, check: &VerificationCheck| {
+            entries.push(CategoryEvidence {
+                category,
+                slot: Some(slot.to_owned()),
+                status: check.status,
+                reason: check.reason.clone(),
+            });
+        };
+        from_slot(EvidenceCategory::StaticAnalysis, "syntax", &self.syntax);
+        from_slot(
+            EvidenceCategory::StaticAnalysis,
+            "typecheck",
+            &self.typecheck,
+        );
+        from_slot(EvidenceCategory::StaticAnalysis, "fuzz", &self.fuzz);
+        from_slot(EvidenceCategory::CompilerVerified, "build", &self.build);
+        from_slot(EvidenceCategory::TestVerified, "tests", &self.tests);
+        from_slot(
+            EvidenceCategory::DifferentialVerified,
+            "differential",
+            &self.differential,
+        );
+        from_slot(
+            EvidenceCategory::EquivalenceVerified,
+            "equivalence",
+            &self.equivalence,
+        );
+        from_slot(
+            EvidenceCategory::BenchmarkEvidence,
+            "benchmark",
+            &self.benchmark,
+        );
+        entries.push(CategoryEvidence::unproduced(
+            EvidenceCategory::Heuristic,
+            "no verification slot produces heuristic evidence; heuristic provenance \
+             is reported by the analysis tools that produced it",
+        ));
+        if !entries
+            .iter()
+            .any(|entry| entry.status == VerificationStatus::Passed)
+        {
+            entries.push(CategoryEvidence::unproduced(
+                EvidenceCategory::Unverified,
+                "no verification slot reported a pass",
+            ));
+        }
+        entries
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -997,6 +1057,12 @@ impl VerificationEvidence {
     }
 }
 
+/// A single folded label, kept only for existing consumers.
+///
+/// [`VerificationResult::evidence_level`] picks one of these by precedence, which
+/// reports an unverified run as `Compiled`. ADR-0005 decision 1 forbids that as a
+/// reported conclusion and ADR-0010 decision 1 keeps the type but removes it as
+/// the export's measure: report [`VerificationResult::categories`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EvidenceLevel {
@@ -1006,6 +1072,66 @@ pub enum EvidenceLevel {
     Compiled,
     Heuristic,
     Unverified,
+}
+
+/// The evidence categories of ADR-0005 decision 1. They are never folded into one
+/// another, ranked against each other, or substituted for one another:
+/// `BenchmarkEvidence` says nothing about correctness and correctness says nothing
+/// about benchmarks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceCategory {
+    Heuristic,
+    StaticAnalysis,
+    CompilerVerified,
+    TestVerified,
+    DifferentialVerified,
+    EquivalenceVerified,
+    BenchmarkEvidence,
+    Unverified,
+}
+
+impl EvidenceCategory {
+    /// Every category in a fixed order, so that a report can list the full set and
+    /// name the categories that are missing instead of omitting them.
+    pub const ALL: [EvidenceCategory; 8] = [
+        EvidenceCategory::Heuristic,
+        EvidenceCategory::StaticAnalysis,
+        EvidenceCategory::CompilerVerified,
+        EvidenceCategory::TestVerified,
+        EvidenceCategory::DifferentialVerified,
+        EvidenceCategory::EquivalenceVerified,
+        EvidenceCategory::BenchmarkEvidence,
+        EvidenceCategory::Unverified,
+    ];
+}
+
+/// One evidence category as produced by one verification slot, or explicitly
+/// marked as not produced by any slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryEvidence {
+    pub category: EvidenceCategory,
+    /// The slot that produced this entry. `None` when no slot produces the
+    /// category, in which case `reason` says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    pub status: VerificationStatus,
+    /// Why the entry carries this status: the execution reason token
+    /// (`timeout`/`unavailable`/`denied`/`cancelled`) when a slot produced it, or
+    /// the absence explanation when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl CategoryEvidence {
+    fn unproduced(category: EvidenceCategory, reason: impl Into<String>) -> Self {
+        Self {
+            category,
+            slot: None,
+            status: VerificationStatus::NotRun,
+            reason: Some(reason.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2006,6 +2132,114 @@ fn sarif_uri_to_path(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_categories_list_every_category_with_status() {
+        let categories = VerificationResult::default().categories();
+        for expected in EvidenceCategory::ALL {
+            assert!(
+                categories.iter().any(|entry| entry.category == expected),
+                "category {expected:?} must be listed even when nothing produced it"
+            );
+        }
+        let slot_entries = categories
+            .iter()
+            .filter(|entry| entry.slot.is_some())
+            .count();
+        assert_eq!(
+            slot_entries, 8,
+            "every verification slot contributes its own entry, unfolded"
+        );
+        let unproduced: Vec<&CategoryEvidence> = categories
+            .iter()
+            .filter(|entry| entry.slot.is_none())
+            .collect();
+        assert_eq!(
+            unproduced
+                .iter()
+                .map(|entry| entry.category)
+                .collect::<Vec<_>>(),
+            vec![EvidenceCategory::Heuristic, EvidenceCategory::Unverified],
+            "only Heuristic and Unverified have no verification slot"
+        );
+        for entry in unproduced {
+            assert_eq!(entry.status, VerificationStatus::NotRun);
+            assert!(
+                entry.reason.is_some(),
+                "an absent category must say why instead of being omitted"
+            );
+        }
+    }
+
+    #[test]
+    fn categories_keep_slots_separate_where_evidence_level_folds_them() {
+        let result = VerificationResult {
+            build: VerificationCheck::passed("cargo check", 12),
+            ..VerificationResult::default()
+        };
+        assert_eq!(
+            result.evidence_level(),
+            EvidenceLevel::Compiled,
+            "the folded label still exists for existing consumers"
+        );
+        let categories = result.categories();
+        let by_slot = |slot: &str| {
+            categories
+                .iter()
+                .find(|entry| entry.slot.as_deref() == Some(slot))
+                .unwrap_or_else(|| panic!("missing slot {slot}"))
+        };
+        assert_eq!(
+            by_slot("build").category,
+            EvidenceCategory::CompilerVerified
+        );
+        assert_eq!(by_slot("build").status, VerificationStatus::Passed);
+        assert_eq!(
+            by_slot("tests").category,
+            EvidenceCategory::TestVerified,
+            "the absent category is listed rather than omitted"
+        );
+        assert_eq!(
+            by_slot("tests").status,
+            VerificationStatus::NotRun,
+            "a passed build must not be read as a passed test suite"
+        );
+        assert!(
+            !categories
+                .iter()
+                .any(|entry| entry.category == EvidenceCategory::Unverified),
+            "Unverified is listed only when no slot passed, never alongside a pass"
+        );
+    }
+
+    #[test]
+    fn category_evidence_serialises_with_stable_wire_names() {
+        let result = VerificationResult {
+            syntax: VerificationCheck::passed("tree-sitter", 3),
+            ..VerificationResult::default()
+        };
+        let wire = serde_json::to_value(result.categories()).expect("serialize");
+        let entries = wire.as_array().expect("array");
+        let syntax = entries
+            .iter()
+            .find(|entry| entry["slot"] == serde_json::json!("syntax"))
+            .expect("syntax entry");
+        assert_eq!(syntax["category"], serde_json::json!("static_analysis"));
+        assert_eq!(syntax["status"], serde_json::json!("passed"));
+        assert!(
+            syntax.get("reason").is_none(),
+            "a plain run carries no execution reason"
+        );
+        let benchmark = entries
+            .iter()
+            .find(|entry| entry["category"] == serde_json::json!("benchmark_evidence"))
+            .expect("benchmark entry");
+        assert_eq!(benchmark["status"], serde_json::json!("not_run"));
+        assert_eq!(
+            benchmark["category"],
+            serde_json::json!("benchmark_evidence")
+        );
+    }
 
     #[test]
     fn language_detection_handles_common_extensions() {
