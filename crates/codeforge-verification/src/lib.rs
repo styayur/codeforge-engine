@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use codeforge_protocol::policy::{PermissionLevel, PolicyEngine};
+use codeforge_protocol::policy::PolicyEngine;
+pub use codeforge_protocol::policy::{Authorization, GrantSource, PermissionLevel};
 use codeforge_protocol::{
     CancellationToken, VerificationCheck, VerificationResult, VerificationStatus,
 };
@@ -41,6 +42,8 @@ pub struct CommandSpec {
     pub env: BTreeMap<String, String>,
     pub label: String,
     policy_root: Option<PathBuf>,
+    policy_level: PermissionLevel,
+    authorization: Option<Authorization>,
     cancellation: Option<CancellationToken>,
 }
 
@@ -60,6 +63,8 @@ impl CommandSpec {
             max_output_bytes: 2 * 1024 * 1024,
             env: inherited_environment_allowlist(),
             policy_root: None,
+            policy_level: PermissionLevel::Execute,
+            authorization: None,
             cancellation: None,
         }
     }
@@ -84,12 +89,41 @@ impl CommandSpec {
         self
     }
 
-    /// Authorize this execution against the policy file rooted at `root`.
+    /// Authorize this execution against the workspace rooted at `root`.
     ///
-    /// When set, `run_command` refuses to spawn unless the policy grants
-    /// `Execute` for this program (including the program allow-list).
+    /// When set, `run_command` refuses to spawn unless a *trusted* grant (host
+    /// session, trusted out-of-repository configuration, or an `Authorization`
+    /// supplied by the embedding host) opens `Execute` for that workspace and
+    /// names this program. The repository's own `.codeforge/policy.toml` is read
+    /// only as a restriction, so a checked-in config cannot authorize itself.
     pub fn with_policy_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.policy_root = Some(root.into());
+        self
+    }
+
+    /// Authorize this execution under a level other than `Execute`.
+    ///
+    /// Read-only enrichment tools (a linter or a static analyzer run to gather
+    /// diagnostics) use `Analyze`, which is open by default: the engine still
+    /// consults the trusted grant set and the repository's narrowing of the
+    /// program allow-list, but a workspace does not need an execution grant to
+    /// be searched. Anything that can mutate the workspace or run project build
+    /// steps keeps the default `Execute`.
+    pub fn with_policy_level(mut self, level: PermissionLevel) -> Self {
+        self.policy_level = level;
+        self
+    }
+
+    /// Pins the trusted grant set used for this command instead of the ambient
+    /// host authorization.
+    ///
+    /// Only the embedding host calls this. Repository content reaches a
+    /// `CommandSpec` through the project configuration, which never supplies an
+    /// `Authorization`, and that is what keeps a cloned repository from widening
+    /// its own execution scope. Tests use it to stay independent of the
+    /// environment of whatever machine runs them.
+    pub fn with_authorization(mut self, authorization: Authorization) -> Self {
+        self.authorization = Some(authorization);
         self
     }
 
@@ -107,6 +141,14 @@ impl CommandSpec {
         std::iter::once(self.program.clone())
             .chain(self.args.iter().cloned())
             .collect()
+    }
+
+    /// The workspace this execution is policy-bound to, if any.
+    ///
+    /// Exported so evidence and audit surfaces can record *which* boundary a
+    /// command was checked against, rather than inferring it from the `cwd`.
+    pub fn policy_root(&self) -> Option<&std::path::Path> {
+        self.policy_root.as_deref()
     }
 }
 
@@ -147,6 +189,60 @@ impl VerificationPlan {
     pub fn with_cancellation(self, token: CancellationToken) -> Self {
         let attach =
             |slot: Option<CommandSpec>| slot.map(|spec| spec.with_cancellation(token.clone()));
+        Self {
+            syntax: attach(self.syntax),
+            typecheck: attach(self.typecheck),
+            build: attach(self.build),
+            tests: attach(self.tests),
+            fuzz: attach(self.fuzz),
+            differential: attach(self.differential),
+            equivalence: attach(self.equivalence),
+            benchmark: attach(self.benchmark),
+        }
+    }
+
+    /// Pin the trusted grant set used by every command in the plan.
+    ///
+    /// The plan itself is assembled from repository configuration, which is
+    /// untrusted and therefore never carries an `Authorization`. The caller that
+    /// knows the host grant set (the CLI, the MCP surface, the fleet runner)
+    /// stamps it here so the spawn-time check resolves against the same grants
+    /// that admitted the operation, instead of silently falling back to a
+    /// different ambient source.
+    pub fn with_authorization(self, authorization: Authorization) -> Self {
+        let attach = |slot: Option<CommandSpec>| {
+            slot.map(|spec| spec.with_authorization(authorization.clone()))
+        };
+        Self {
+            syntax: attach(self.syntax),
+            typecheck: attach(self.typecheck),
+            build: attach(self.build),
+            tests: attach(self.tests),
+            fuzz: attach(self.fuzz),
+            differential: attach(self.differential),
+            equivalence: attach(self.equivalence),
+            benchmark: attach(self.benchmark),
+        }
+    }
+
+    /// Bind every command that has no policy binding yet to the workspace rooted
+    /// at `root`, so each spawn is checked against the trusted grant set and the
+    /// repository's narrowing of the program allow-list.
+    ///
+    /// Commands that already carry a root keep theirs: a project configuration
+    /// entry sets it explicitly, and a per-command root is narrower than the
+    /// workspace default.
+    pub fn with_policy_root(self, root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        let attach = |slot: Option<CommandSpec>| {
+            slot.map(|spec| {
+                if spec.policy_root.is_none() {
+                    spec.with_policy_root(root.clone())
+                } else {
+                    spec
+                }
+            })
+        };
         Self {
             syntax: attach(self.syntax),
             typecheck: attach(self.typecheck),
@@ -239,14 +335,17 @@ impl VerificationPipeline {
         if spec.cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
             return Err(VerificationError::Cancelled { label: spec.label });
         }
-        if let Some(root) = &spec.policy_root
-            && let Err(denied) =
-                PolicyEngine.require(root, PermissionLevel::Execute, Some(&spec.program))
-        {
-            return Err(VerificationError::Denied {
-                code: denied.code.to_owned(),
-                message: denied.message,
-            });
+        if let Some(root) = &spec.policy_root {
+            let engine = match &spec.authorization {
+                Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
+                None => PolicyEngine::new(),
+            };
+            if let Err(denied) = engine.require(root, spec.policy_level, Some(&spec.program)) {
+                return Err(VerificationError::Denied {
+                    code: denied.code.to_owned(),
+                    message: denied.message,
+                });
+            }
         }
         let started = Instant::now();
         let mut command = Command::new(&spec.program);
@@ -576,16 +675,67 @@ mod tests {
             std::iter::empty::<&str>(),
             std::env::current_dir().expect("cwd"),
         )
-        .with_policy_root(dir.path());
+        .with_policy_root(dir.path())
+        .with_authorization(Authorization::empty());
         let error = match VerificationPipeline.run_command(spec).await {
             Err(VerificationError::Denied { code, .. }) => code,
             other => panic!("expected denied, got {other:?}"),
         };
-        assert_eq!(error, "CF_POLICY_COMMAND_DENIED");
+        assert_eq!(
+            error, "CF_POLICY_DENIED",
+            "an ungranted level must be refused as a level denial"
+        );
     }
 
+    /// Criterion A-3 at the real spawn boundary: the allow-list admits exactly
+    /// the programs the host named, and nothing else reaches `Command::spawn`.
     #[tokio::test]
-    async fn policy_root_enforces_program_allowlist() {
+    async fn trusted_grant_admits_listed_program_and_refuses_others() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+        let authorization = Authorization::for_workspace(
+            GrantSource::HostSession,
+            dir.path(),
+            [PermissionLevel::Execute],
+            [rustc.clone()],
+        );
+        let pipeline = VerificationPipeline;
+        let allowed = CommandSpec::new(&rustc, ["--version"], dir.path())
+            .with_policy_root(dir.path())
+            .with_authorization(authorization.clone());
+        let result = pipeline
+            .run_command(allowed)
+            .await
+            .expect("allow-listed program must actually run");
+        assert_eq!(
+            result.exit_code,
+            Some(0),
+            "listed program output: {}",
+            result.stdout
+        );
+
+        let refused = CommandSpec::new(
+            "codeforge-executable-that-does-not-exist",
+            std::iter::empty::<&str>(),
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(authorization);
+        let error = match pipeline.run_command(refused).await {
+            Err(VerificationError::Denied { code, .. }) => code,
+            other => panic!("expected off-list denial, got {other:?}"),
+        };
+        assert_eq!(
+            error, "CF_POLICY_COMMAND_DENIED",
+            "an off-list program must be refused by the allow-list, not by the level"
+        );
+    }
+
+    /// Criterion A-1: a repository config that grants itself `Execute` and lists
+    /// a program must still be refused, because repository policy is a
+    /// restriction layer only.
+    #[tokio::test]
+    async fn repository_policy_cannot_authorize_its_own_command() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
         std::fs::write(
@@ -594,14 +744,45 @@ mod tests {
         )
         .expect("policy");
         let spec = CommandSpec::new(
-            "curl",
+            "cargo",
             std::iter::empty::<&str>(),
             std::env::current_dir().expect("cwd"),
         )
-        .with_policy_root(dir.path());
+        .with_policy_root(dir.path())
+        .with_authorization(Authorization::empty());
         let error = match VerificationPipeline.run_command(spec).await {
             Err(VerificationError::Denied { code, .. }) => code,
-            other => panic!("expected allow-list denial, got {other:?}"),
+            other => panic!("expected self-grant refusal, got {other:?}"),
+        };
+        assert_eq!(error, "CF_POLICY_DENIED");
+    }
+
+    /// Criterion A-5: the repository may narrow a trusted grant but never widen it.
+    #[tokio::test]
+    async fn repository_allowlist_narrows_a_trusted_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
+        std::fs::write(
+            dir.path().join(".codeforge").join("policy.toml"),
+            "allowed_programs = [\"cargo\"]\n",
+        )
+        .expect("policy");
+        let authorization = Authorization::for_workspace(
+            GrantSource::HostSession,
+            dir.path(),
+            [PermissionLevel::Execute],
+            ["*"],
+        );
+        let refused = CommandSpec::new(
+            "codeforge-executable-that-does-not-exist",
+            std::iter::empty::<&str>(),
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(authorization);
+        let error = match VerificationPipeline.run_command(refused).await {
+            Err(VerificationError::Denied { code, .. }) => code,
+            other => panic!("expected repository narrowing, got {other:?}"),
         };
         assert_eq!(error, "CF_POLICY_COMMAND_DENIED");
     }

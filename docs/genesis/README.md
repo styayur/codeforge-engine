@@ -38,6 +38,8 @@
 - [adr/ADR-0003-agent-interface.md](adr/ADR-0003-agent-interface.md) — Core API 优先、MCP 为适配器
 - [adr/ADR-0004-security-model.md](adr/ADR-0004-security-model.md) — 权限、边界、命令执行、取消、事务
 - [adr/ADR-0005-evidence-model.md](adr/ADR-0005-evidence-model.md) — 证据类别不可折叠、完整性、可追溯
+- [adr/ADR-0006-trusted-authorization-sources.md](adr/ADR-0006-trusted-authorization-sources.md) — 可信授权来源、仓库策略仅作限制、Execute 两问分层
+- [adr/ADR-0007-stdio-transport-concurrency.md](adr/ADR-0007-stdio-transport-concurrency.md) — stdio 传输的并发调度、在飞取消与帧完整性
 
 ## 3. 文档约定
 

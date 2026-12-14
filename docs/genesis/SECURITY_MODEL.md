@@ -37,16 +37,29 @@
 4. 授权**不跨调用继承**（无隐式会话）；句柄不是能力凭证。
 5. `Publish` 必须单独授权，不得由 `Write` 或 `Execute` 隐含。
 
-### 2.2 授权来源（待决策）
+### 2.2 授权来源（已决策，见 [ADR-0006](adr/ADR-0006-trusted-authorization-sources.md)）
 
-| 方案 | 优点 | 缺点 |
-|---|---|---|
-| A. 策略文件（`.codeforge/policy.toml`） | 可审计、可版本化 | 仓库内文件可被修改，需签名或只读来源 |
-| B. 启动参数 / 环境变量 | 简单、进程级 | 无法逐次审批 |
-| C. 逐次审批（MCP `input_required` / CLI 交互） | 最安全 | 自动化场景需降级 |
-| D. 组合（默认 A + 高危用 C） | 覆盖自动化与人工 | 实现复杂度高 |
+生效权限**只能来自可信来源**；仓库内容一律不具备授予能力。
 
-> 建议 D，但需用户确认（见 [RISKS.md](RISKS.md) 决策点）。
+| 来源 | 载体 | 绑工作区 | 状态 |
+|---|---|---|---|
+| 宿主会话环境 | `CODEFORGE_ALLOW_WRITE` / `_EXECUTE` / `_PUBLISH`、`CODEFORGE_ALLOW_PROGRAMS`、`CODEFORGE_GRANT_WORKSPACES` | 可选（未声明即会话级） | 已实现 |
+| 仓库外可信配置文件 | `$CODEFORGE_POLICY_FILE`，或平台配置目录下 `codeforge/policy.toml` 的 `[[grant]]`（`workspace`/`workspaces` + `levels` + `programs`） | 必须（落在判定 root 之内则视为无效） | 已实现 |
+| 嵌入宿主 API 注入 | `Authorization::with_grants` / `for_workspace`，经 `McpServer::with_authorization`、`CodeForgeEngine::with_authorization` 下传 | 必须 | 已实现 |
+| 逐次审批（`input_required`） | MCP 交互回灌 | — | **未实现**，见 R-05 |
+| 仓库内 `.codeforge/policy.toml` | 仅作**限制层** | — | 已实现（自 grant 被忽略并记入 `ignored_self_grants`） |
+
+配置解析失败按 `CF_POLICY_CONFIG_INVALID` **失败即关闭**：可疑或拼错的可信文件不放行任何等级。可信文件中 `levels` 含 `execute` 而 `programs` 为空视为无效配置，需显式 `["*"]`。
+
+### 2.3 Execute 的两问分层
+
+| 问句 | 调用点 | 判定内容 | 拒绝码 |
+|---|---|---|---|
+| `require(root, Execute, None)` | 工具入口（MCP `verification_run`、`diagnostics_run --include-external`、CLI） | 仅等级是否被可信授权打开 | `CF_POLICY_DENIED` |
+| `require(root, Execute, Some(program))` | `VerificationPipeline::run_command` spawn 前 | 等级 ∧ 主机允许列表 ∧ 仓库收窄 | 等级问题 `CF_POLICY_DENIED`；列表问题 `CF_POLICY_COMMAND_DENIED` |
+| `require(root, Analyze, Some(program))` | 只读富化（ruff/clippy/CodeQL 导入） | 默认开启；主机若就该等级声明列表则按列表 | `CF_POLICY_COMMAND_DENIED` |
+
+`ProgramScope::admits(program, level)` 定义列表语义：需要授权的等级未声明列表即拒绝；默认开启的等级未声明列表即不设限。仓库配置的 `commands.*.program` 若含路径分隔符（相对、`..` 或绝对）直接丢弃，杜绝把仓库内文件当作可执行程序；`cwd` 为绝对或含 `..` 同样丢弃。
 
 ## 3. Workspace Boundary 与路径校验
 

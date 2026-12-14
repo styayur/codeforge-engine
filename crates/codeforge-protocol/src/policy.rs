@@ -1,15 +1,49 @@
 //! Unified permission policy shared by every CodeForge entry point.
 //!
-//! The default policy denies `Write`, `Execute` and `Publish`. Authorization
-//! comes from `<root>/.codeforge/policy.toml` (auditable, versionable) or from
-//! explicit process-level grants in the environment. Permission is evaluated
-//! before any write or process spawn.
+//! # Trust direction
+//!
+//! Authorization flows **inward from the host**, never outward from the
+//! repository. Two layers are consulted, and only the first can open a door:
+//!
+//! 1. **Trusted grants** live outside the analyzed repository: the host session
+//!    environment (`CODEFORGE_ALLOW_WRITE`/`_EXECUTE`/`_PUBLISH`,
+//!    `CODEFORGE_ALLOW_PROGRAMS`, `CODEFORGE_GRANT_WORKSPACES`), a trusted TOML
+//!    file resolved from `CODEFORGE_POLICY_FILE` or the platform configuration
+//!    directory, and whatever an embedding caller passes in programmatically.
+//!    Each grant is bound to a workspace prefix, a set of permission levels and,
+//!    for `Execute`, the set of programs it may run.
+//! 2. **Repository policy** (`<root>/.codeforge/policy.toml`) ships with
+//!    untrusted repository content, so it is read as a *restriction* only: it may
+//!    deny a level or narrow the program set. A `true` found there is ignored,
+//!    and [`PolicyDecision::ignored_self_grants`] records that the repository
+//!    attempted to authorize itself so evidence can show it.
+//!
+//! `Read`, `Analyze` and `Prepare` are open unless something denies them.
+//! `Write`, `Execute` and `Publish` stay closed until a trusted grant opens them
+//! for *that* workspace; a grant bound to one workspace never leaks to another.
+//! Permission is always evaluated before any write or process spawn.
+//!
+//! # The two `Execute` questions
+//!
+//! `require(root, Execute, None)` asks the generic question: may this workspace
+//! run processes at all? `require(root, Execute, Some(program))` asks the
+//! specific one: is *this program* authorized? A non-empty program allow-list
+//! must not reject the generic question, otherwise a host that narrowed the list
+//! could not run anything, so the list is only consulted when a program is named.
+//! Callers that spawn a command ask the generic question up front and the
+//! specific one per command; see [`codeforge_verification::CommandSpec`].
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::path::path_within;
+
+/// Sentinel in a trusted program set that authorizes any program.
+pub const ANY_PROGRAM: &str = "*";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PermissionLevel {
     Read,
     Analyze,
@@ -30,6 +64,23 @@ impl PermissionLevel {
             Self::Publish => "publish",
         }
     }
+
+    pub fn parse(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(Self::Read),
+            "analyze" => Some(Self::Analyze),
+            "prepare" => Some(Self::Prepare),
+            "write" => Some(Self::Write),
+            "execute" => Some(Self::Execute),
+            "publish" => Some(Self::Publish),
+            _ => None,
+        }
+    }
+
+    /// Levels that remain closed until a trusted grant opens them.
+    pub const fn needs_grant(self) -> bool {
+        matches!(self, Self::Write | Self::Execute | Self::Publish)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,232 +97,1177 @@ impl std::fmt::Display for PolicyError {
 
 impl std::error::Error for PolicyError {}
 
-fn default_true() -> bool {
-    true
+/// Machine-readable reason for a decision, so evidence and tests can assert on
+/// *why* something was refused rather than string-matching a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionReason {
+    /// Granted by the trusted layer, no restriction hit.
+    Granted,
+    /// Read/analyze/prepare level, open by default.
+    OpenByDefault,
+    /// Repository policy explicitly denied this level.
+    RepositoryDeniedLevel,
+    /// No trusted grant opens this level for this workspace.
+    NotGranted,
+    /// Level is granted but the named program is not in the trusted scope.
+    ProgramNotAuthorized,
+    /// Program is trusted but repository policy narrowed it away.
+    ProgramDeniedByRepository,
 }
 
-fn default_false() -> bool {
-    false
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-struct Permissions {
-    #[serde(default = "default_true")]
-    read: bool,
-    #[serde(default = "default_true")]
-    analyze: bool,
-    #[serde(default = "default_true")]
-    prepare: bool,
-    #[serde(default = "default_false")]
-    write: bool,
-    #[serde(default = "default_false")]
-    execute: bool,
-    #[serde(default = "default_false")]
-    publish: bool,
-}
-
-impl Default for Permissions {
-    fn default() -> Self {
-        Self {
-            read: true,
-            analyze: true,
-            prepare: true,
-            write: false,
-            execute: false,
-            publish: false,
+impl DecisionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::OpenByDefault => "open_by_default",
+            Self::RepositoryDeniedLevel => "repository_denied_level",
+            Self::NotGranted => "not_granted",
+            Self::ProgramNotAuthorized => "program_not_authorized",
+            Self::ProgramDeniedByRepository => "program_denied_by_repository",
         }
+    }
+}
+
+/// Where a trusted grant came from. Recorded in decisions so exported evidence
+/// can name who authorized a side effect.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GrantSource {
+    /// Host session environment variables.
+    SessionEnv,
+    /// Trusted configuration file resolved outside the analyzed repository.
+    TrustedFile(PathBuf),
+    /// Supplied in-process by the embedding host (library caller, desktop app).
+    HostSession,
+}
+
+impl GrantSource {
+    pub fn label(&self) -> String {
+        match self {
+            Self::SessionEnv => "host-session-env".to_owned(),
+            Self::TrustedFile(path) => format!("trusted-file:{}", path.display()),
+            Self::HostSession => "host-session-api".to_owned(),
+        }
+    }
+}
+
+/// One trusted authorization: which workspaces, which levels, which programs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    source: GrantSource,
+    /// Canonicalized workspace prefixes. Empty means "any workspace this host
+    /// session opens", which is how a plain `CODEFORGE_ALLOW_*` grant behaves.
+    workspaces: Vec<PathBuf>,
+    levels: BTreeSet<PermissionLevel>,
+    programs: BTreeSet<String>,
+}
+
+impl Grant {
+    pub fn new<I, J, P>(
+        source: GrantSource,
+        workspaces: impl IntoIterator<Item = PathBuf>,
+        levels: I,
+        programs: J,
+    ) -> Self
+    where
+        I: IntoIterator<Item = PermissionLevel>,
+        J: IntoIterator<Item = P>,
+        P: AsRef<str>,
+    {
+        Self {
+            source,
+            workspaces: workspaces
+                .into_iter()
+                .map(|workspace| canonical_root(&workspace))
+                .collect(),
+            levels: levels.into_iter().collect(),
+            programs: programs
+                .into_iter()
+                .map(|program| program.as_ref().to_owned())
+                .collect(),
+        }
+    }
+
+    pub fn source(&self) -> &GrantSource {
+        &self.source
+    }
+
+    pub fn workspaces(&self) -> &[PathBuf] {
+        &self.workspaces
+    }
+
+    pub fn levels(&self) -> &BTreeSet<PermissionLevel> {
+        &self.levels
+    }
+
+    pub fn programs(&self) -> &BTreeSet<String> {
+        &self.programs
+    }
+
+    fn applies_to(&self, root: &Path) -> bool {
+        // Defense in depth: a file that lives inside the repository being
+        // analyzed is repository content no matter what `CODEFORGE_POLICY_FILE`
+        // says, so it may never carry authority over that repository.
+        if let GrantSource::TrustedFile(path) = &self.source
+            && path_within(root, &canonical_root(path))
+        {
+            return false;
+        }
+        self.workspaces.is_empty()
+            || self
+                .workspaces
+                .iter()
+                .any(|workspace| path_within(workspace, root))
+    }
+}
+
+/// Union of the programs a set of grants authorizes for `Execute`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProgramScope {
+    /// Nothing is authorized to run.
+    #[default]
+    None,
+    /// Any program is authorized (trusted grants only; `*` is never honored
+    /// from repository policy).
+    Any,
+    /// Exactly these programs are authorized.
+    Listed(BTreeSet<String>),
+}
+
+impl ProgramScope {
+    fn absorb(&mut self, programs: &BTreeSet<String>) {
+        if programs.contains(ANY_PROGRAM) {
+            *self = Self::Any;
+            return;
+        }
+        if programs.is_empty() {
+            return;
+        }
+        match self {
+            Self::None => *self = Self::Listed(programs.clone()),
+            Self::Listed(existing) => existing.extend(programs.iter().cloned()),
+            Self::Any => {}
+        }
+    }
+
+    /// Whether `program` may run when asked under `level`.
+    ///
+    /// `None` means the host stated no list *for that level*. For a
+    /// grant-required level (`Write`/`Execute`/`Publish`) that is a denial — the
+    /// caller must name what may run. For an open-by-default level (`Read`,
+    /// `Analyze`, `Prepare`) it is simply unbound, so read-only enrichment keeps
+    /// working without an execution grant.
+    pub fn admits(&self, program: &str, level: PermissionLevel) -> bool {
+        match self {
+            Self::None => !level.needs_grant(),
+            Self::Any => true,
+            Self::Listed(listed) => listed.iter().any(|candidate| candidate == program),
+        }
+    }
+
+    /// Stable description for evidence output.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::None => "none".to_owned(),
+            Self::Any => "*".to_owned(),
+            Self::Listed(listed) => listed.iter().cloned().collect::<Vec<_>>().join(","),
+        }
+    }
+}
+
+/// The complete trusted view for one process: grants from env, trusted files and
+/// the embedding host. Deliberately snapshotted once so that the authority in
+/// force cannot drift mid-session and can be written into evidence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Authorization {
+    grants: Vec<Grant>,
+}
+
+impl Authorization {
+    /// An authorization that opens nothing beyond the read levels.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Reads the ambient host environment and trusted configuration files.
+    pub fn ambient() -> Self {
+        let mut grants = Vec::new();
+        if let Some(grant) = session_grant_from_env() {
+            grants.push(grant);
+        }
+        for path in trusted_config_paths() {
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            // A malformed or over-privileged trusted file authorizes nothing;
+            // failing closed is safer than partially honoring it.
+            if let Ok(parsed) = Self::from_trusted_toml(&content, &path) {
+                grants.extend(parsed.grants);
+            }
+        }
+        Self { grants }
+    }
+
+    pub fn with_grants<I: IntoIterator<Item = Grant>>(grants: I) -> Self {
+        Self {
+            grants: grants.into_iter().collect(),
+        }
+    }
+
+    /// Builds a single host-supplied grant bound to `root`. Convenience for
+    /// embedding callers and tests that must not touch the process environment.
+    pub fn for_workspace<I, J, P>(source: GrantSource, root: &Path, levels: I, programs: J) -> Self
+    where
+        I: IntoIterator<Item = PermissionLevel>,
+        J: IntoIterator<Item = P>,
+        P: AsRef<str>,
+    {
+        Self::with_grants([Grant::new(source, [root.to_path_buf()], levels, programs)])
+    }
+
+    /// Parses the trusted out-of-repository configuration document.
+    ///
+    /// Unknown keys and unknown level names fail the whole document closed: a
+    /// typo must not silently downgrade to a narrower or wider grant set than the
+    /// operator intended.
+    pub fn from_trusted_toml(content: &str, path: &Path) -> Result<Self, PolicyError> {
+        let file: TrustedFile = toml::from_str(content).map_err(|source| PolicyError {
+            code: "CF_POLICY_CONFIG_INVALID",
+            message: format!("cannot parse trusted policy {}: {source}", path.display()),
+        })?;
+        let mut grants = Vec::with_capacity(file.grant.len());
+        for entry in file.grant {
+            let mut levels = BTreeSet::new();
+            for label in &entry.levels {
+                let Some(level) = PermissionLevel::parse(label) else {
+                    return Err(PolicyError {
+                        code: "CF_POLICY_CONFIG_INVALID",
+                        message: format!(
+                            "unknown permission level {label:?} in trusted policy {}",
+                            path.display()
+                        ),
+                    });
+                };
+                levels.insert(level);
+            }
+            if levels.contains(&PermissionLevel::Execute) && entry.programs.is_empty() {
+                return Err(PolicyError {
+                    code: "CF_POLICY_CONFIG_INVALID",
+                    message: format!(
+                        "trusted policy {} grants execute without naming programs; list the \
+                         programs or use [\"*\"] deliberately",
+                        path.display()
+                    ),
+                });
+            }
+            let workspaces: Vec<PathBuf> = entry
+                .workspace
+                .iter()
+                .map(PathBuf::from)
+                .chain(entry.workspaces.iter().map(PathBuf::from))
+                .collect();
+            grants.push(Grant {
+                source: GrantSource::TrustedFile(path.to_path_buf()),
+                workspaces: workspaces
+                    .iter()
+                    .map(|workspace| canonical_root(workspace))
+                    .collect(),
+                levels,
+                programs: entry.programs.iter().cloned().collect(),
+            });
+        }
+        Ok(Self { grants })
+    }
+
+    pub fn grants(&self) -> &[Grant] {
+        &self.grants
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.grants.is_empty()
+    }
+
+    /// Grants that apply to `root`, keyed for reuse within one decision.
+    fn matching(&self, root: &Path) -> Vec<&Grant> {
+        self.grants
+            .iter()
+            .filter(|grant| grant.applies_to(root))
+            .collect()
+    }
+
+    fn opening(&self, root: &Path, level: PermissionLevel) -> Vec<&Grant> {
+        self.matching(root)
+            .into_iter()
+            .filter(|grant| grant.levels.contains(&level))
+            .collect()
+    }
+
+    /// Programs the host authorized for `level` in `root`, ignoring grants that
+    /// do not open that level.
+    ///
+    /// A grant naming only `Execute` leaves an `Analyze`-level question with
+    /// `ProgramScope::None` ("no statement"), so read-only enrichment stays
+    /// available; a grant that states programs for the asked level binds it.
+    pub fn program_scope(&self, root: &Path, level: PermissionLevel) -> ProgramScope {
+        let mut scope = ProgramScope::None;
+        for grant in self.opening(root, level) {
+            scope.absorb(grant.programs());
+        }
+        scope
+    }
+
+    pub fn sources_for(&self, root: &Path, level: PermissionLevel) -> Vec<String> {
+        self.opening(root, level)
+            .into_iter()
+            .map(|grant| grant.source.label())
+            .collect()
+    }
+}
+
+/// Resolved outcome of one policy question, kept so callers can log *why* and
+/// *who authorized* a side effect instead of only that it was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyDecision {
+    pub allowed: bool,
+    pub level: PermissionLevel,
+    pub program: Option<String>,
+    pub reason: DecisionReason,
+    pub code: Option<&'static str>,
+    pub message: String,
+    pub grant_sources: Vec<String>,
+    pub program_scope: ProgramScope,
+    pub repository_policy_file: Option<PathBuf>,
+    /// Levels the repository tried to grant for itself; always ignored.
+    pub ignored_self_grants: Vec<&'static str>,
+}
+
+/// The audit tail every decision carries, grouped so the constructors stay
+/// readable and a caller cannot accidentally drop one field.
+struct DecisionContext {
+    grant_sources: Vec<String>,
+    program_scope: ProgramScope,
+    repository_policy_file: Option<PathBuf>,
+    ignored_self_grants: Vec<&'static str>,
+}
+
+impl DecisionContext {
+    fn allow(
+        self,
+        level: PermissionLevel,
+        program: Option<&str>,
+        reason: DecisionReason,
+    ) -> PolicyDecision {
+        PolicyDecision {
+            allowed: true,
+            level,
+            program: program.map(str::to_owned),
+            reason,
+            code: None,
+            message: String::new(),
+            grant_sources: self.grant_sources,
+            program_scope: self.program_scope,
+            repository_policy_file: self.repository_policy_file,
+            ignored_self_grants: self.ignored_self_grants,
+        }
+    }
+
+    fn deny(
+        self,
+        level: PermissionLevel,
+        program: Option<&str>,
+        reason: DecisionReason,
+        code: &'static str,
+        message: String,
+    ) -> PolicyDecision {
+        PolicyDecision {
+            allowed: false,
+            level,
+            program: program.map(str::to_owned),
+            reason,
+            code: Some(code),
+            message,
+            grant_sources: self.grant_sources,
+            program_scope: self.program_scope,
+            repository_policy_file: self.repository_policy_file,
+            ignored_self_grants: self.ignored_self_grants,
+        }
+    }
+}
+
+impl PolicyDecision {
+    /// The refusal as an error, or `None` when the decision allowed the action.
+    pub fn error(&self) -> Option<PolicyError> {
+        (!self.allowed).then(|| PolicyError {
+            code: self.code.unwrap_or("CF_POLICY_DENIED"),
+            message: self.message.clone(),
+        })
+    }
+
+    /// JSON view for evidence bundles and tool envelopes.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "level": self.level.label(),
+            "program": self.program,
+            "allowed": self.allowed,
+            "reason": self.reason.as_str(),
+            "code": self.code,
+            "grant_sources": self.grant_sources,
+            "program_scope": self.program_scope.describe(),
+            "repository_policy_file": self
+                .repository_policy_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            "ignored_self_grants": self.ignored_self_grants,
+        })
+    }
+}
+
+/// Repository-side restrictions. Read-only as an authority source: whatever it
+/// says about *allowing* is ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RepoPermissions {
+    read: Option<bool>,
+    analyze: Option<bool>,
+    prepare: Option<bool>,
+    write: Option<bool>,
+    execute: Option<bool>,
+    publish: Option<bool>,
+}
+
+impl RepoPermissions {
+    fn statement(&self, level: PermissionLevel) -> Option<bool> {
+        match level {
+            PermissionLevel::Read => self.read,
+            PermissionLevel::Analyze => self.analyze,
+            PermissionLevel::Prepare => self.prepare,
+            PermissionLevel::Write => self.write,
+            PermissionLevel::Execute => self.execute,
+            PermissionLevel::Publish => self.publish,
+        }
+    }
+
+    fn as_options(&self) -> [(&'static str, Option<bool>); 6] {
+        [
+            ("read", self.read),
+            ("analyze", self.analyze),
+            ("prepare", self.prepare),
+            ("write", self.write),
+            ("execute", self.execute),
+            ("publish", self.publish),
+        ]
     }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
-struct PolicyFile {
-    permissions: Permissions,
+struct RepoPolicyFile {
+    permissions: RepoPermissions,
     allowed_programs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct EffectivePolicy {
-    permissions: Permissions,
-    allowed_programs: Vec<String>,
+struct RepoPolicy {
+    file: RepoPolicyFile,
+    path: PathBuf,
+    present: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct PolicyEngine;
+impl RepoPolicy {
+    fn load(root: &Path) -> Self {
+        let path = root.join(".codeforge").join("policy.toml");
+        let parsed = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| toml::from_str::<RepoPolicyFile>(&content).ok());
+        match parsed {
+            Some(file) => Self {
+                file,
+                path,
+                present: true,
+            },
+            None => Self {
+                file: RepoPolicyFile::default(),
+                path,
+                present: false,
+            },
+        }
+    }
+
+    fn denies(&self, level: PermissionLevel) -> bool {
+        self.present && self.file.permissions.statement(level) == Some(false)
+    }
+
+    fn ignored_self_grants(&self) -> Vec<&'static str> {
+        if !self.present {
+            return Vec::new();
+        }
+        self.file
+            .permissions
+            .as_options()
+            .into_iter()
+            .filter(|(label, statement)| {
+                *statement == Some(true)
+                    && PermissionLevel::parse(label).is_some_and(PermissionLevel::needs_grant)
+            })
+            .map(|(label, _)| label)
+            .collect()
+    }
+
+    /// The repository may only narrow the trusted program set; an empty list is
+    /// "no statement", not "deny everything".
+    fn narrows(&self, program: &str) -> bool {
+        self.present
+            && !self.file.allowed_programs.is_empty()
+            && !self
+                .file
+                .allowed_programs
+                .iter()
+                .any(|candidate| candidate == program)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedGrant {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    workspaces: Vec<String>,
+    #[serde(default)]
+    levels: Vec<String>,
+    #[serde(default)]
+    programs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedFile {
+    #[serde(default)]
+    grant: Vec<TrustedGrant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PolicyEngine {
+    authorization: Authorization,
+}
+
+impl Default for PolicyEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl PolicyEngine {
+    /// Snapshots the ambient host authorization for this process.
+    pub fn new() -> Self {
+        Self::with_authorization(Authorization::ambient())
+    }
+
+    /// Uses an explicitly supplied authorization, which is how tests and the
+    /// embedding host avoid depending on process environment.
+    pub const fn with_authorization(authorization: Authorization) -> Self {
+        Self { authorization }
+    }
+
+    pub const fn authorization(&self) -> &Authorization {
+        &self.authorization
+    }
+
     pub fn require(
         &self,
         root: &Path,
         level: PermissionLevel,
         program: Option<&str>,
     ) -> Result<(), PolicyError> {
-        let policy = load_policy(root);
-        let allowed = match level {
-            PermissionLevel::Read => policy.permissions.read,
-            PermissionLevel::Analyze => policy.permissions.analyze,
-            PermissionLevel::Prepare => policy.permissions.prepare,
-            PermissionLevel::Write => policy.permissions.write,
-            PermissionLevel::Execute => policy.permissions.execute,
-            PermissionLevel::Publish => policy.permissions.publish,
+        let decision = self.explain(root, level, program);
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(PolicyError {
+                code: decision.code.unwrap_or("CF_POLICY_DENIED"),
+                message: decision.message,
+            })
+        }
+    }
+
+    /// Full decision including the authorization source and any repository
+    /// self-grant attempt, for evidence and diagnostics.
+    ///
+    /// Order is fixed: a repository denial is reported before an ungranted level,
+    /// the level question is answered before any program is named, and only then
+    /// does the program allow-list narrow the answer. A `program: None` question
+    /// therefore never fails because a list happens to be populated.
+    pub fn explain(
+        &self,
+        root: &Path,
+        level: PermissionLevel,
+        program: Option<&str>,
+    ) -> PolicyDecision {
+        let canonical = canonical_root(root);
+        let repo = RepoPolicy::load(&canonical);
+        let opening = self.authorization.opening(&canonical, level);
+        let context = DecisionContext {
+            grant_sources: opening.iter().map(|grant| grant.source.label()).collect(),
+            program_scope: self.authorization.program_scope(&canonical, level),
+            repository_policy_file: repo.present.then(|| repo.path.clone()),
+            ignored_self_grants: repo.ignored_self_grants(),
         };
-        if !allowed {
-            return Err(deny_error(level, program.unwrap_or_default()));
-        }
-        if level == PermissionLevel::Execute
-            && !policy.allowed_programs.is_empty()
-            && !policy
-                .allowed_programs
-                .iter()
-                .any(|candidate| program.is_some_and(|program| candidate == program))
-        {
-            return Err(PolicyError {
-                code: "CF_POLICY_COMMAND_DENIED",
-                message: format!(
-                    "program {:?} is not on the configured command allow-list",
-                    program.unwrap_or_default()
+
+        if repo.denies(level) {
+            return context.deny(
+                level,
+                program,
+                DecisionReason::RepositoryDeniedLevel,
+                level_denial_code(level),
+                format!(
+                    "{} access is denied for this workspace by repository policy {}",
+                    level.label(),
+                    repo.path.display()
                 ),
-            });
+            );
         }
-        Ok(())
+
+        if opening.is_empty() && level.needs_grant() {
+            return context.deny(
+                level,
+                program,
+                DecisionReason::NotGranted,
+                level_denial_code(level),
+                format!(
+                    "{} (no trusted grant opens {} for {}; repository policy cannot \
+                     self-authorize)",
+                    hint_for(level),
+                    level.label(),
+                    canonical.display(),
+                ),
+            );
+        }
+
+        if let Some(program) = program {
+            if !context.program_scope.admits(program, level) {
+                let scope = context.program_scope.describe().to_owned();
+                return context.deny(
+                    level,
+                    Some(program),
+                    DecisionReason::ProgramNotAuthorized,
+                    "CF_POLICY_COMMAND_DENIED",
+                    format!(
+                        "program {program:?} is not on the authorized command allow-list \
+                         (scope: {scope})"
+                    ),
+                );
+            }
+            if repo.narrows(program) {
+                return context.deny(
+                    level,
+                    Some(program),
+                    DecisionReason::ProgramDeniedByRepository,
+                    "CF_POLICY_COMMAND_DENIED",
+                    format!(
+                        "program {program:?} is authorized by the host but excluded by the \
+                         repository allow-list in {}",
+                        repo.path.display()
+                    ),
+                );
+            }
+        }
+
+        let reason = if level.needs_grant() {
+            DecisionReason::Granted
+        } else {
+            DecisionReason::OpenByDefault
+        };
+        context.allow(level, program, reason)
     }
 }
 
-fn deny_error(level: PermissionLevel, program: &str) -> PolicyError {
-    let (code, message) = match level {
-        PermissionLevel::Write => (
-            "CF_POLICY_DENIED",
-            format!(
-                "write access is denied by policy (level: {})",
-                level.label()
-            ),
-        ),
-        PermissionLevel::Execute => (
-            "CF_POLICY_COMMAND_DENIED",
-            format!(
-                "process execution is denied by policy{}",
-                if program.is_empty() {
-                    String::new()
-                } else {
-                    format!(" for program {program:?}")
-                }
-            ),
-        ),
-        PermissionLevel::Publish => (
-            "CF_POLICY_PUBLISH_DENIED",
-            "publish access is denied by policy".to_owned(),
-        ),
-        _ => (
-            "CF_POLICY_DENIED",
-            format!("access is denied by policy (level: {})", level.label()),
-        ),
-    };
-    PolicyError { code, message }
+fn level_denial_code(level: PermissionLevel) -> &'static str {
+    match level {
+        PermissionLevel::Publish => "CF_POLICY_PUBLISH_DENIED",
+        _ => "CF_POLICY_DENIED",
+    }
 }
 
-fn load_policy(root: &Path) -> EffectivePolicy {
-    let path = root.join(".codeforge").join("policy.toml");
-    let mut policy = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| toml::from_str::<PolicyFile>(&content).ok())
-        .map(|file| EffectivePolicy {
-            permissions: file.permissions,
-            allowed_programs: file.allowed_programs,
-        })
-        .unwrap_or_default();
+fn hint_for(level: PermissionLevel) -> &'static str {
+    match level {
+        PermissionLevel::Write => {
+            "grant write from the host session (CODEFORGE_ALLOW_WRITE=1) \
+            or a trusted policy file"
+        }
+        PermissionLevel::Execute => {
+            "grant execute from the host session \
+            (CODEFORGE_ALLOW_EXECUTE=1 with CODEFORGE_ALLOW_PROGRAMS) or a trusted policy file"
+        }
+        PermissionLevel::Publish => {
+            "grant publish separately (CODEFORGE_ALLOW_PUBLISH=1); it is \
+            never implied by write or execute"
+        }
+        _ => "this level is open by default",
+    }
+}
 
+fn canonical_root(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_fallback(path))
+}
+
+/// Used when the path does not exist yet, so a grant can still be bound to it.
+fn normalize_fallback(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn trusted_config_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(explicit) = std::env::var("CODEFORGE_POLICY_FILE")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        paths.push(PathBuf::from(explicit));
+    }
+    if let Some(dir) = platform_config_dir() {
+        paths.push(dir.join("codeforge").join("policy.toml"));
+    }
+    paths.retain(|path| path.is_file());
+    paths
+}
+
+fn platform_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = non_empty_env("APPDATA") {
+            return Some(PathBuf::from(appdata));
+        }
+        non_empty_env("USERPROFILE")
+            .map(|profile| PathBuf::from(profile).join("AppData").join("Roaming"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
+            return Some(PathBuf::from(xdg));
+        }
+        non_empty_env("HOME").map(|home| PathBuf::from(home).join(".config"))
+    }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn session_grant_from_env() -> Option<Grant> {
+    let mut levels = BTreeSet::new();
     if env_flag("CODEFORGE_ALLOW_WRITE") {
-        policy.permissions.write = true;
+        levels.insert(PermissionLevel::Write);
     }
     if env_flag("CODEFORGE_ALLOW_EXECUTE") {
-        policy.permissions.execute = true;
+        levels.insert(PermissionLevel::Execute);
     }
     if env_flag("CODEFORGE_ALLOW_PUBLISH") {
-        policy.permissions.publish = true;
+        levels.insert(PermissionLevel::Publish);
     }
-    if let Ok(programs) = std::env::var("CODEFORGE_ALLOW_PROGRAMS") {
-        let programs: Vec<String> = programs
-            .split(',')
-            .map(str::trim)
-            .filter(|program| !program.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if !programs.is_empty() {
-            policy.allowed_programs = programs;
-        }
+    if levels.is_empty() {
+        return None;
     }
-    policy
+    let mut programs = env_set("CODEFORGE_ALLOW_PROGRAMS");
+    if levels.contains(&PermissionLevel::Execute) && programs.is_empty() {
+        // Backwards-compatible session default: an execute grant with no stated
+        // program list authorizes any program, exactly as before.
+        programs.insert(ANY_PROGRAM.to_owned());
+    }
+    // Stored in canonical form like every other grant source: `canonicalize`
+    // yields a `\\?\` verbatim prefix on Windows and `path_within` treats a plain
+    // spelling as outside that boundary, so a raw path would authorize nothing.
+    let workspaces: Vec<PathBuf> = env_set("CODEFORGE_GRANT_WORKSPACES")
+        .into_iter()
+        .map(|workspace| canonical_root(Path::new(&workspace)))
+        .collect();
+    Some(Grant {
+        source: GrantSource::SessionEnv,
+        workspaces,
+        levels,
+        programs,
+    })
 }
 
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+    std::env::var(name).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+fn env_set(name: &str) -> BTreeSet<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn engine_for(root: &Path, levels: &[PermissionLevel], programs: &[&str]) -> PolicyEngine {
+        PolicyEngine::with_authorization(Authorization::for_workspace(
+            GrantSource::HostSession,
+            root,
+            levels.iter().copied(),
+            programs.iter().map(|program| (*program).to_owned()),
+        ))
+    }
+
+    fn repo_policy(root: &Path, body: &str) {
+        std::fs::create_dir_all(root.join(".codeforge")).expect("mkdir");
+        std::fs::write(root.join(".codeforge").join("policy.toml"), body).expect("policy");
+    }
+
+    /// Criterion A-1: repository content cannot raise its own ceiling.
     #[test]
-    fn default_policy_denies_side_effects_and_allows_reads() {
+    fn repository_policy_cannot_self_authorize() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = PolicyEngine;
-        assert!(
-            engine
-                .require(dir.path(), PermissionLevel::Read, None)
-                .is_ok()
+        repo_policy(
+            dir.path(),
+            "[permissions]\nwrite = true\nexecute = true\npublish = true\n\
+             allowed_programs = [\"cargo\"]\n",
         );
+        let engine = PolicyEngine::with_authorization(Authorization::empty());
+        for level in [
+            PermissionLevel::Write,
+            PermissionLevel::Execute,
+            PermissionLevel::Publish,
+        ] {
+            let decision = engine.explain(dir.path(), level, None);
+            assert!(
+                !decision.allowed,
+                "repository self-grant must not open {}",
+                level.label()
+            );
+            assert_eq!(decision.reason, DecisionReason::NotGranted);
+        }
+        let expected = ["execute", "publish", "write"];
+        for label in expected {
+            assert!(
+                engine
+                    .explain(dir.path(), PermissionLevel::Read, None)
+                    .ignored_self_grants
+                    .contains(&label),
+                "attempted self-grant {label:?} must be reported for evidence"
+            );
+        }
         assert!(
             engine
-                .require(dir.path(), PermissionLevel::Analyze, None)
-                .is_ok()
+                .explain(dir.path(), PermissionLevel::Read, None)
+                .allowed,
+            "reads stay open and are not blocked by an unrelated self-grant"
         );
+    }
+
+    /// Criterion A-2: a correctly scoped trusted grant does open the flow, and the
+    /// source is recorded so evidence can name who authorized it.
+    #[test]
+    fn trusted_grant_opens_write_and_records_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = engine_for(dir.path(), &[PermissionLevel::Write], &[]);
+        let decision = engine.explain(dir.path(), PermissionLevel::Write, None);
+        assert!(decision.allowed, "{}", decision.message);
+        assert_eq!(decision.reason, DecisionReason::Granted);
+        assert_eq!(decision.grant_sources, vec!["host-session-api".to_owned()]);
         assert!(
-            engine
-                .require(dir.path(), PermissionLevel::Prepare, None)
-                .is_ok()
+            !engine
+                .explain(dir.path(), PermissionLevel::Publish, None)
+                .allowed,
+            "write must never imply publish"
         );
         assert_eq!(
             engine
-                .require(dir.path(), PermissionLevel::Write, None)
-                .expect_err("write denied")
+                .explain(dir.path(), PermissionLevel::Publish, None)
                 .code,
-            "CF_POLICY_DENIED"
+            Some("CF_POLICY_PUBLISH_DENIED")
         );
+    }
+
+    /// Criterion A-3 plus the generic/specific fix: a non-empty program list must
+    /// not reject the generic `program: None` gate, and only named programs are
+    /// filtered against the list.
+    #[test]
+    fn generic_execute_gate_is_not_rejected_by_the_program_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = engine_for(dir.path(), &[PermissionLevel::Execute], &["cargo"]);
+        engine
+            .require(dir.path(), PermissionLevel::Execute, None)
+            .expect("generic execute gate must pass under a non-empty allow-list");
+        engine
+            .require(dir.path(), PermissionLevel::Execute, Some("cargo"))
+            .expect("allow-listed program runs");
+        let denied = engine
+            .require(dir.path(), PermissionLevel::Execute, Some("curl"))
+            .expect_err("off-list program is refused");
+        assert_eq!(denied.code, "CF_POLICY_COMMAND_DENIED");
+        let decision = engine.explain(dir.path(), PermissionLevel::Execute, Some("curl"));
+        assert_eq!(decision.reason, DecisionReason::ProgramNotAuthorized);
+        assert_eq!(
+            decision.program_scope,
+            ProgramScope::Listed(["cargo".to_owned()].into_iter().collect())
+        );
+    }
+
+    #[test]
+    fn execute_without_a_trusted_grant_denies_by_level_not_by_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = PolicyEngine::with_authorization(Authorization::empty());
+        for program in [None, Some("cargo")] {
+            let decision = engine.explain(dir.path(), PermissionLevel::Execute, program);
+            assert!(!decision.allowed);
+            assert_eq!(decision.reason, DecisionReason::NotGranted);
+            assert_eq!(decision.code, Some("CF_POLICY_DENIED"));
+        }
+    }
+
+    /// Criterion A-4: a grant bound to one workspace cannot be reused elsewhere.
+    #[test]
+    fn grant_is_bound_to_its_workspace() {
+        let granted = tempfile::tempdir().expect("granted tempdir");
+        let other = tempfile::tempdir().expect("other tempdir");
+        let engine = engine_for(
+            granted.path(),
+            &[PermissionLevel::Write, PermissionLevel::Execute],
+            &["cargo"],
+        );
+        assert!(
+            engine
+                .explain(granted.path(), PermissionLevel::Write, None)
+                .allowed
+        );
+        let leaked = engine.explain(other.path(), PermissionLevel::Write, None);
+        assert!(
+            !leaked.allowed,
+            "grant must not follow the caller elsewhere"
+        );
+        assert_eq!(leaked.reason, DecisionReason::NotGranted);
+        assert!(
+            !engine
+                .explain(other.path(), PermissionLevel::Execute, Some("cargo"))
+                .allowed,
+            "execute must not leak either"
+        );
+    }
+
+    /// Criterion A-5 companion: the repository may only tighten.
+    #[test]
+    fn repository_policy_only_restricts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        repo_policy(dir.path(), "[permissions]\nwrite = false\n");
+        let engine = engine_for(
+            dir.path(),
+            &[PermissionLevel::Write, PermissionLevel::Execute],
+            &["cargo"],
+        );
+        let decision = engine.explain(dir.path(), PermissionLevel::Write, None);
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, DecisionReason::RepositoryDeniedLevel);
+        assert_eq!(decision.code, Some("CF_POLICY_DENIED"));
+        assert!(
+            engine
+                .explain(dir.path(), PermissionLevel::Execute, None)
+                .allowed,
+            "a repository denial of write must not reach unrelated levels"
+        );
+
+        let narrowed = tempfile::tempdir().expect("narrowed tempdir");
+        repo_policy(narrowed.path(), "allowed_programs = [\"cargo\"]\n");
+        let engine = engine_for(narrowed.path(), &[PermissionLevel::Execute], &["*"]);
+        engine
+            .require(narrowed.path(), PermissionLevel::Execute, Some("cargo"))
+            .expect("host-trusted and repository-listed");
+        let decision = engine.explain(narrowed.path(), PermissionLevel::Execute, Some("sh"));
+        assert!(!decision.allowed);
+        assert_eq!(
+            decision.reason,
+            DecisionReason::ProgramDeniedByRepository,
+            "a wildcard host grant must still obey the repository narrowing"
+        );
+        assert_eq!(decision.program_scope, ProgramScope::Any);
+    }
+
+    #[test]
+    fn trusted_document_binds_workspaces_levels_and_programs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body = format!(
+            "[[grant]]\nworkspace = '{}'\nlevels = [\"write\", \"execute\"]\n\
+             programs = [\"cargo\", \"git\"]\n",
+            dir.path().to_string_lossy()
+        );
+        let path = dir.path().join("outside.toml");
+        let authorization = Authorization::from_trusted_toml(&body, &path).expect("parse");
+        assert_eq!(authorization.grants().len(), 1);
+        let grant = &authorization.grants()[0];
+        assert_eq!(grant.source, GrantSource::TrustedFile(path.clone()));
+        assert_eq!(grant.levels().len(), 2);
+        assert!(grant.programs().contains("git"));
+        let engine = PolicyEngine::with_authorization(authorization);
+        engine
+            .require(dir.path(), PermissionLevel::Execute, Some("git"))
+            .expect("listed program");
         assert_eq!(
             engine
-                .require(dir.path(), PermissionLevel::Execute, None)
-                .expect_err("execute denied")
+                .require(dir.path(), PermissionLevel::Execute, Some("curl"))
+                .expect_err("unlisted")
                 .code,
             "CF_POLICY_COMMAND_DENIED"
         );
         assert_eq!(
             engine
-                .require(dir.path(), PermissionLevel::Publish, None)
-                .expect_err("publish denied")
-                .code,
-            "CF_POLICY_PUBLISH_DENIED"
+                .explain(dir.path(), PermissionLevel::Execute, None)
+                .grant_sources,
+            vec![format!("trusted-file:{}", path.display())]
         );
     }
 
     #[test]
-    fn policy_file_grants_and_program_allowlist_filters() {
+    fn malformed_trusted_documents_fail_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
-        std::fs::write(
-            dir.path().join(".codeforge").join("policy.toml"),
-            "allowed_programs = [\"cargo\"]\n\n[permissions]\nexecute = true\n",
-        )
-        .expect("policy");
-        let engine = PolicyEngine;
-        assert!(
-            engine
-                .require(dir.path(), PermissionLevel::Execute, Some("cargo"))
-                .is_ok()
+        let path = dir.path().join("outside.toml");
+        let unknown_level = format!(
+            "[[grant]]\nworkspace = '{}'\nlevels = [\"write\", \"superuser\"]\n",
+            dir.path().to_string_lossy()
         );
-        let denied = engine
-            .require(dir.path(), PermissionLevel::Execute, Some("curl"))
-            .expect_err("curl denied");
-        assert_eq!(denied.code, "CF_POLICY_COMMAND_DENIED");
+        assert_eq!(
+            Authorization::from_trusted_toml(&unknown_level, &path)
+                .expect_err("unknown level")
+                .code,
+            "CF_POLICY_CONFIG_INVALID"
+        );
+        let unknown_key = format!(
+            "[[grant]]\nworkspace = '{}'\nlevels = [\"write\"]\nadmin = true\n",
+            dir.path().to_string_lossy()
+        );
+        assert!(
+            Authorization::from_trusted_toml(&unknown_key, &path).is_err(),
+            "a typo must not silently change the grant set"
+        );
+        let unlisted_execute = format!(
+            "[[grant]]\nworkspace = '{}'\nlevels = [\"execute\"]\n",
+            dir.path().to_string_lossy()
+        );
+        assert_eq!(
+            Authorization::from_trusted_toml(&unlisted_execute, &path)
+                .expect_err("execute must name its programs")
+                .code,
+            "CF_POLICY_CONFIG_INVALID",
+            "an execute grant with no program list must not be accepted as unbounded"
+        );
+    }
+
+    #[test]
+    fn policy_file_inside_the_repository_carries_no_authority() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let planted = dir.path().join(".codeforge").join("host.toml");
+        std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
+        std::fs::write(&planted, "").expect("write");
+        let authorization = Authorization::with_grants([Grant::new(
+            GrantSource::TrustedFile(planted),
+            [],
+            [PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        )]);
+        let engine = PolicyEngine::with_authorization(authorization);
+        let decision = engine.explain(dir.path(), PermissionLevel::Write, None);
+        assert!(
+            !decision.allowed,
+            "a grant file shipped inside the workspace is repository content"
+        );
+        assert_eq!(decision.reason, DecisionReason::NotGranted);
+    }
+
+    #[test]
+    fn program_scope_unions_across_grants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Grant::new(
+            GrantSource::HostSession,
+            [dir.path().to_path_buf()],
+            [PermissionLevel::Execute],
+            ["cargo".to_owned()],
+        );
+        let second = Grant::new(
+            GrantSource::SessionEnv,
+            [dir.path().to_path_buf()],
+            [PermissionLevel::Execute],
+            ["git".to_owned()],
+        );
+        let authorization = Authorization::with_grants([first, second]);
+        let engine = PolicyEngine::with_authorization(authorization.clone());
+        for program in ["cargo", "git"] {
+            engine
+                .require(dir.path(), PermissionLevel::Execute, Some(program))
+                .expect("union of both grants");
+        }
+        assert!(
+            !engine
+                .explain(dir.path(), PermissionLevel::Execute, Some("curl"))
+                .allowed
+        );
+        assert_eq!(
+            authorization
+                .program_scope(
+                    &canonical_root(Path::new("/definitely/not/granted")),
+                    PermissionLevel::Execute
+                )
+                .describe(),
+            "none"
+        );
+    }
+
+    /// The allow-list binds the level that states it. A host that only grants
+    /// `Execute` for `cargo` must still get read-only enrichment (an `Analyze`
+    /// question, which is open by default), but a host that names programs for
+    /// `Analyze` narrows which analyzers may spawn.
+    #[test]
+    fn program_list_is_level_scoped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let execute_only = Grant::new(
+            GrantSource::HostSession,
+            [dir.path().to_path_buf()],
+            [PermissionLevel::Execute],
+            ["cargo".to_owned()],
+        );
+        let engine = PolicyEngine::with_authorization(Authorization::with_grants([execute_only]));
+        engine
+            .require(dir.path(), PermissionLevel::Analyze, Some("ruff"))
+            .expect("an Execute-only list does not bind the Analyze level");
+
+        let analyzers = Grant::new(
+            GrantSource::HostSession,
+            [dir.path().to_path_buf()],
+            [PermissionLevel::Analyze],
+            ["clippy".to_owned()],
+        );
+        let engine = PolicyEngine::with_authorization(Authorization::with_grants([analyzers]));
+        engine
+            .require(dir.path(), PermissionLevel::Analyze, Some("clippy"))
+            .expect("listed analyzer");
+        let error = engine
+            .require(dir.path(), PermissionLevel::Analyze, Some("ruff"))
+            .expect_err("unlisted analyzer");
+        assert_eq!(error.code, "CF_POLICY_COMMAND_DENIED");
     }
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 use codeforge_protocol::{
     Diagnostic, Language, SarifLocation, SarifLog, SourceRange, sarif_to_diagnostics,
 };
-use codeforge_verification::{CommandSpec, VerificationPipeline};
+use codeforge_verification::{CommandSpec, PermissionLevel, VerificationPipeline};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -214,6 +214,8 @@ pub async fn analyze_codeql(
     )
     .timeout(Duration::from_secs(timeout_secs))
     .max_output_bytes(1024 * 1024)
+    .with_policy_root(root)
+    .with_policy_level(PermissionLevel::Analyze)
     .label("codeql");
     let process = VerificationPipeline.run_command(spec).await?;
     if !process.success() || process.output_truncated {

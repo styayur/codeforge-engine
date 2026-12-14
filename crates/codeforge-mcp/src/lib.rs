@@ -7,7 +7,7 @@ mod policy;
 mod registry;
 pub mod tools;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use codeforge_protocol::CancellationToken;
@@ -19,11 +19,15 @@ use crate::tools::McpServer;
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "codeforge-mcp";
 
-pub use jsonrpc::run_stdio;
+/// Cancellations remembered for a request that has not registered its token yet.
+const MAX_CANCEL_TOMBSTONES: usize = 128;
+
+pub use jsonrpc::{run_stdio, run_stream};
 
 pub struct Server {
     tools: McpServer,
     inflight: Arc<Mutex<HashMap<Value, CancellationToken>>>,
+    cancelled: Arc<Mutex<(HashSet<Value>, VecDeque<Value>)>>,
 }
 
 impl Default for Server {
@@ -37,23 +41,27 @@ impl Server {
         Self {
             tools: McpServer::new(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            cancelled: Arc::new(Mutex::new((HashSet::new(), VecDeque::new()))),
         }
     }
 
     pub async fn handle(&self, request: Request) -> Option<Value> {
         match request.method.as_str() {
-            "initialize" => Some(self.initialize(request)),
-            "ping" => Some(success(
-                request.id.clone().unwrap_or(Value::Null),
-                json!({}),
-            )),
-            "tools/list" => Some(self.tools_list(request)),
-            "tools/call" => Some(self.tools_call(request).await),
             "notifications/cancelled" => {
                 self.cancel_notification(&request);
                 None
             }
             "notifications/initialized" => None,
+            _ if request.is_notification() => {
+                // Every other method must answer, so an id-less message cannot be
+                // served. Running a write whose result nobody can read would be
+                // worse than ignoring it, and JSON-RPC says to ignore it.
+                None
+            }
+            "initialize" => Some(self.initialize(request)),
+            "ping" => Some(success(request.id.unwrap_or(Value::Null), json!({}))),
+            "tools/list" => Some(self.tools_list(request)),
+            "tools/call" => Some(self.tools_call(request).await),
             _ => Some(error(
                 request.id.unwrap_or(Value::Null),
                 -32601,
@@ -66,20 +74,75 @@ impl Server {
     fn cancel_notification(&self, request: &Request) {
         // CN-01 transport hook: `notifications/cancelled` carries the request id
         // we must abort. Tools that observe the token will see `is_cancelled`
-        // flip; those that do not are unaffected. We always drop the entry so a
-        // duplicate notification cannot resurrect a stale token.
+        // flip; those that do not are unaffected.
         let Some(id) = request
             .params
             .as_ref()
             .and_then(Value::as_object)
-            .and_then(|params| params.get("requestId").cloned())
+            .and_then(|params| params.get("requestId"))
+            .filter(|id| !id.is_null())
+            .cloned()
         else {
             return;
         };
-        if let Ok(mut guard) = self.inflight.lock()
-            && let Some(token) = guard.remove(&id)
-        {
+        let token = self
+            .inflight
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&id));
+        match token {
+            Some(token) => token.cancel(),
+            // Either the request has not started, in which case the tombstone
+            // aborts it at registration, or it already finished, in which case
+            // the tombstone is inert until it ages out.
+            None => self.remember_cancellation(&id),
+        }
+    }
+
+    fn remember_cancellation(&self, id: &Value) {
+        let Ok(mut guard) = self.cancelled.lock() else {
+            return;
+        };
+        if !guard.0.insert(id.clone()) {
+            return;
+        }
+        guard.1.push_back(id.clone());
+        while guard.1.len() > MAX_CANCEL_TOMBSTONES {
+            if let Some(stale) = guard.1.pop_front() {
+                guard.0.remove(&stale);
+            }
+        }
+    }
+
+    fn take_cancellation(&self, id: &Value) -> bool {
+        let Ok(mut guard) = self.cancelled.lock() else {
+            return false;
+        };
+        if !guard.0.remove(id) {
+            return false;
+        }
+        if let Some(position) = guard.1.iter().position(|entry| entry == id) {
+            guard.1.remove(position);
+        }
+        true
+    }
+
+    /// Publishes a token under `id` before honouring any pending cancellation so
+    /// neither message order can strand a running request.
+    fn register(&self, id: &Value) -> CancellationToken {
+        let token = CancellationToken::new();
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.insert(id.clone(), token.clone());
+        }
+        if self.take_cancellation(id) {
             token.cancel();
+        }
+        token
+    }
+
+    fn unregister(&self, id: &Value) {
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.remove(id);
         }
     }
 
@@ -153,19 +216,14 @@ impl Server {
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        let token = CancellationToken::new();
-        if let Ok(mut guard) = self.inflight.lock() {
-            guard.insert(id.clone(), token.clone());
-        }
+        let token = self.register(&id);
         let started = std::time::Instant::now();
         let outcome = self
             .tools
             .handle_tool_with_cancellation(name, &arguments, Some(token.clone()))
             .await;
         let duration_ms = started.elapsed().as_millis() as u64;
-        if let Ok(mut guard) = self.inflight.lock() {
-            guard.remove(&id);
-        }
+        self.unregister(&id);
 
         let (text, is_error) = match outcome {
             Ok((data, capability, warnings, truncated, evidence)) => (
@@ -202,26 +260,23 @@ impl Server {
 mod tests {
     use super::*;
 
+    fn cancel(id: Value) -> Request {
+        Request {
+            id: None,
+            method: "notifications/cancelled".to_owned(),
+            params: Some(json!({ "requestId": id, "reason": "user aborted" })),
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_notification_fires_registered_token() {
         // CN-01 transport: an inflight request registered under `id` must be
         // cancelled when a `notifications/cancelled` for the same id arrives.
         let server = Server::new();
-        let token = CancellationToken::new();
         let id = json!(42);
-        server
-            .inflight
-            .lock()
-            .expect("inflight lock")
-            .insert(id.clone(), token.clone());
+        let token = server.register(&id);
         assert!(!token.is_cancelled());
-        server
-            .handle(Request {
-                id: None,
-                method: "notifications/cancelled".to_owned(),
-                params: Some(json!({ "requestId": id, "reason": "user aborted" })),
-            })
-            .await;
+        server.handle(cancel(id.clone())).await;
         assert!(token.is_cancelled(), "notification must cancel the token");
         assert!(
             server
@@ -231,6 +286,75 @@ mod tests {
                 .get(&id)
                 .is_none(),
             "notification must drop the entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_earlier_than_registration_is_not_lost() {
+        // The transport queues a request on a permit, so a client that aborts
+        // immediately can cancel an id that has not registered a token yet. The
+        // tombstone must hand that request an already-fired token.
+        let server = Server::new();
+        let id = json!("queued-1");
+        assert!(server.handle(cancel(id.clone())).await.is_none());
+        let token = server.register(&id);
+        assert!(
+            token.is_cancelled(),
+            "a cancellation that arrived first must still abort the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_without_an_id_cancels_nothing() {
+        let server = Server::new();
+        let id = json!(7);
+        let token = server.register(&id);
+        server
+            .handle(Request {
+                id: None,
+                method: "notifications/cancelled".to_owned(),
+                params: Some(json!({ "requestId": Value::Null })),
+            })
+            .await;
+        assert!(
+            !token.is_cancelled(),
+            "a null requestId must not address a real request"
+        );
+        server.handle(cancel(json!(null))).await;
+        assert!(!server.register(&json!(99)).is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn request_only_methods_arriving_as_notifications_are_ignored() {
+        // No id means no answer is possible, so nothing that writes or spends a
+        // budget may run; only the notification methods are served that way.
+        let server = Server::new();
+        for method in [
+            "initialize",
+            "ping",
+            "tools/list",
+            "tools/call",
+            "unknown/method",
+        ] {
+            let request = Request {
+                id: None,
+                method: method.to_owned(),
+                params: Some(json!({ "name": "change_apply", "arguments": {} })),
+            };
+            assert!(
+                server.handle(request).await.is_none(),
+                "{method} as a notification must not produce a response"
+            );
+        }
+        assert!(
+            server
+                .handle(Request {
+                    id: None,
+                    method: "notifications/initialized".to_owned(),
+                    params: None,
+                })
+                .await
+                .is_none()
         );
     }
 }

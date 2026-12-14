@@ -90,7 +90,7 @@
 
 ### 3.5 超时与取消（所有工具）
 
-- 取消：MCP `notifications/cancelled` / CLI `SIGINT` / Rust API `CancelToken`。**必须传播到解析与子进程**（现状不满足，见 §7）。
+- 取消：MCP `notifications/cancelled` / Rust API `CancelToken`。**MCP 侧已实现**：令牌贯穿 protocol/verification/transform，且 stdio 传输改为并发调度后，取消通知在请求执行期间真实可达（不再排在其后），真实子进程验收见 [ADR-0007](adr/ADR-0007-stdio-transport-concurrency.md)。**CLI `SIGINT` 仍未接令牌**（全仓无 `tokio::signal`/`ctrlc`），属 §7 待办。
 - 超时：每个工具有默认值与硬上限；超时返回 `kind: "timeout"`，且必须清理子进程树。
 - 进度：长任务（`diagnostics_run`、`impact_analyze`、`verification_run`）必须支持 `progressToken`。
 
@@ -162,10 +162,10 @@
 ### 4.7 `diagnostics_run`
 
 - **用途**：运行内置规则与（可选）外部分析器。
-- **权限**：仅内置规则 → `Analyze`；启用外部工具 → `Execute`
+- **权限**：仅内置规则 → `Analyze`；启用外部工具 → 入口先过 `Execute` 等级闸门（`CF_POLICY_DENIED`），实际 spawn 的 ruff/clippy 以 `Analyze` 绑主机程序允许列表（`CF_POLICY_COMMAND_DENIED`）
 - **输入**：`{ root, engines?: ["builtin", "ruff", "clippy", …], languages?, paths?, baseline?: path, max_findings? }`
 - **输出**：`{ findings: [{rule_id, severity, confidence, category, path, range, message, explanation, fix?: {available, safe_flag, requires_approval}, engine, provenance}], baseline?: {new, existing, resolved, ambiguous}, truncated }`
-- **错误**：`CF_ANALYSIS_UNAVAILABLE`、`CF_POLICY_COMMAND_DENIED`、`CF_VERIFY_TIMEOUT`
+- **错误**：`CF_ANALYSIS_UNAVAILABLE`、`CF_POLICY_DENIED`、`CF_POLICY_COMMAND_DENIED`、`CF_VERIFY_TIMEOUT`
 - **超时/取消**：默认 300s；外部工具按工具上限；必须清理进程树。
 - **证据**：每个引擎一条 `external_command` 证据（命令、退出码、耗时、输出哈希、工具版本）。
 - **能力边界**：
@@ -211,14 +211,14 @@
 ### 4.11 `verification_run`
 
 - **用途**：执行验证计划。
-- **权限**：`Execute`
+- **权限**：入口过 `Execute` 等级闸门（`CF_POLICY_DENIED`）；每条命令 spawn 前再按具体程序过允许列表与仓库收窄（`CF_POLICY_COMMAND_DENIED`）
 - **输入**：`{ root, plan_id | checks: [...], timeout_ms?, max_output_bytes?, isolation?: "none"|"process_group"|"sandbox" }`
 - **输出**：`{ results: [{id, kind, status: "passed"|"failed"|"unavailable"|"skipped"|"not_run"|"timeout"|"cancelled", evidence_category, exit_code?, duration_ms, output_hash, truncated, message}], summary: {passed, failed, unavailable, skipped, not_run} }`
-- **错误**：`CF_POLICY_COMMAND_DENIED`、`CF_VERIFY_TIMEOUT`、`CF_VERIFY_CANCELLED`、`CF_VERIFY_UNAVAILABLE`
+- **错误**：`CF_POLICY_DENIED`、`CF_POLICY_COMMAND_DENIED`、`CF_VERIFY_PLAN_MISMATCH`、`CF_VERIFY_TIMEOUT`、`CF_VERIFY_CANCELLED`、`CF_VERIFY_UNAVAILABLE`
 - **证据**：每个检查一条 `external_command` 证据（结构化退出码、工具版本、cwd、env 摘要、输出哈希、耗时）。
 - **能力边界（关键）**：
-  - 现状超时只杀直接子进程（`crates/codeforge-verification/src/lib.rs:219`），孙进程可能存活。
-  - **禁止**把 `skipped`/`not_run`/`unavailable` 视为通过（现状 `accepted()` 会，`crates/codeforge-protocol/src/lib.rs:882-887`）。
+  - 超时与取消走 `kill_tree`/进程组终止路径（`crates/codeforge-verification/src/lib.rs`）；Windows 与 Linux 的实际残留率仍需在各自 runner 验证。
+  - `skipped`/`not_run`/`unavailable` 不计为通过；验收以退出码与原因令牌绑定判定。
   - 证据类别必须逐项标注，不得合并为单一等级（见 [EVIDENCE_MODEL.md](EVIDENCE_MODEL.md)）。
 
 ### 4.12 `evidence_export`
@@ -280,7 +280,8 @@ MCP 约束（已验证，见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md)）：
 |---|---|---|
 | `change_apply` | 写入非原子、undo 无边界校验、符号链接逃逸 | `transform/src/lib.rs:208,229,237,284-301` |
 | `verification_run` | 只杀直接子进程；`accepted()` 把 skipped 视为通过 | `verification/src/lib.rs:219`；`protocol/src/lib.rs:882-887` |
-| 全部工具 | ✅ 已修复：取消令牌接入 `codeforge-protocol::CancellationToken`，贯穿 protocol/verification/transform/MCP；`codeforge-scheduler` crate 已删（`b6d485f`/`2412483`/`32f337d`/`c79a3c5`） | 见 ACCEPTANCE_MATRIX CN-01…CN-04 |
+| 全部工具 | ✅ 已修复：取消令牌接入 `codeforge-protocol::CancellationToken`，贯穿 protocol/verification/transform/MCP；`codeforge-scheduler` crate 已删（`b6d485f`/`2412483`/`32f337d`/`c79a3c5`）。stdio 传输改为并发调度 + 在飞取消（[ADR-0007](adr/ADR-0007-stdio-transport-concurrency.md)），长任务执行期间取消真实可达 | 见 ACCEPTANCE_MATRIX CN-01…CN-04 |
+| CLI 交互 | `SIGINT`/`SIGTERM` 未接 `CancellationToken`，CLI 长任务只能靠超时收尾 | 全仓无 `tokio::signal`/`ctrlc` 引用 |
 | 全部工具 | 统一错误信封缺失；CLI 退出码由错误文案子串决定 | `cli/src/main.rs:484-499` |
 | `evidence_export` | 无哈希、无结构化退出码、无工具版本 | `protocol/src/lib.rs:806-814,1335-1355` |
 | `diagnostics_run` | 外部引擎失败被静默吞掉 | `core/src/lib.rs:679,710` |

@@ -23,46 +23,58 @@
 | TX-05 历史路径重校验 | done | transform `undo` |
 | TX-06 多文件部分失败回滚 | done | `apply_rolls_back_preceding_files_when_later_write_fails`（故障注入：将第二目标改为目录 → 断言首文件字节回原、历史目录无残留 `.json`） |
 | CE-01 参数数组、无 shell | done | `Command::new` 设计；verification 从不调用 shell |
-| CE-02 程序允许列表/显式授权 | done | 政策引擎唯一化至 `codeforge-protocol`；`VerificationPipeline::run_command` 按 `policy_root` 校验 `Execute`+允许列表；`.codeforge.toml` 自定义命令绑定仓库政策；单测 `policy_root_default_denies_execution`、`policy_root_enforces_program_allowlist` |
-| CE-03 禁止工作区内可执行发现 | done | `discover_tools`/`ToolAdapter::discover` 仅 PATH |
+| CE-02 程序允许列表/显式授权 | done | 政策引擎唯一化至 `codeforge-protocol`；`VerificationPipeline::run_command` 按 `policy_root` 校验**具体程序**（`CommandSpec::policy_level` 默认 `Execute`，只读富化用 `Analyze`）；`.codeforge.toml` 命令绑定仓库政策；单测 `policy_root_default_denies_execution`、`trusted_grant_admits_listed_program_and_refuses_others`（原 `policy_root_enforces_program_allowlist` 依赖仓库自 grant，已随 ADR-0006 删除） |
+| CE-02b 仓库不得自授权（可信来源分层） | done | 见 AU-01…AU-06 与 [ADR-0006](adr/ADR-0006-trusted-authorization-sources.md) |
+| CE-03 禁止工作区内可执行发现 | done | `discover_tools`/`ToolAdapter::discover` 仅 PATH；`.codeforge.toml` 的 `commands.*.program` 含路径分隔符直接丢弃（`config::ignores_repository_designated_program_paths`）。注：`ExternalToolAdapter` 未覆写 `analyze`，发现的工具仅登记状态、**不会被 spawn** |
 | CE-04 环境允许列表、默认清空 | done | `run_command` `env_clear` + `inherited_environment_allowlist`；测试 `child_environment_is_limited_to_allowlist_and_explicit_entries` |
 | CE-05 cwd 必须工作区内 | done（config 层） | `config::command` 拒绝绝对/父级 cwd |
 | CE-06 超时/输出上限必填 | done | `CommandSpec` 默认 300s/2MiB |
 | CE-07 取消终止整个进程树 | done（超时路径） | `timeout_terminates_descendant_process_tree`；取消令牌路径步骤 6 |
-| CN-01…CN-04 取消贯穿 | done | 验证层：`pre_cancelled_token_short_circuits_spawn`、`cancellation_kills_child_and_marks_reason`（CN-01/03/04）；事务层：`apply_refuses_to_touch_disk_when_cancellation_is_already_fired`（CN-02）；MCP：`cancelled_notification_fires_registered_token`、`change_apply_short_circuits_on_cancelled_token`（贯穿 L1 请求表 → L3 事务/进程） |
+| CN-01…CN-04 取消贯穿 | done | 验证层：`pre_cancelled_token_short_circuits_spawn`、`cancellation_kills_child_and_marks_reason`（CN-01/03/04）；事务层：`apply_refuses_to_touch_disk_when_cancellation_is_already_fired`（CN-02）；MCP：`cancelled_notification_fires_registered_token`、`change_apply_short_circuits_on_cancelled_token`、`a_cancellation_earlier_than_registration_is_not_lost`（贯穿 L1 请求表 → L3 事务/进程）；**传输层**：[ADR-0007](adr/ADR-0007-stdio-transport-concurrency.md) 的并发调度使取消通知在请求执行期间可达，进程内 `jsonrpc::tests::a_long_request_does_not_block_later_requests` 等 5 例 + 真实子进程 `stdio_cancellation.rs`（§3.2） |
 | VG/VR 验证判定与槽位 | done | `accepted_requires_positive_evidence_for_required_slots`、`format_and_lint_config_do_not_impersonate_other_slots`、Go/C 槽位修正 |
 | R-08 误改写反例 | done | `go_presence_check_does_not_rewrite_index_threshold`（含 `>= 0x10`） |
 | CM-01…CM-05 并发修改 | done | `.codeforge/workspace.lock` 排他锁（`create_new` + `Drop` 按持有者令牌释放）；单测 `workspace_lock_excludes_concurrent_holders_and_releases`、`apply_refuses_a_workspace_already_locked` |
 | EV-01 证据写出丢弃 `_after` | done | `write_evidence` 单一 `after` 参数；fleet 测试全绿 |
 | EV-02 最新证据按修改时间而非字典序 | done | `evidence::tests::latest_uses_modification_time_not_lexical_order` |
 | EV-03 证据绑定执行（结构化退出码/取消理由） | done | `VerificationCheck` 增 `exit_code`/`reason`；`run_optional` 记录退出码与 `timeout`/`denied`/`unavailable` 理由；单测 `compile_failure_is_failed`、`timeout_binds_timeout_reason_and_executes_via_failed_status`、`policy_denial_binds_denied_reason` |
-| VH-01 验证计划防调包（plan_hash） | done | `tools::tests::verification_run_rejects_mismatched_plan_hash` |
+| VH-01 验证计划防调包（plan_hash） | done | `tools::tests::verification_run_rejects_mismatched_plan_hash`（改在可信授权下到达该分支：`McpServer::authorized_for(root,[Execute],["*"])`） |
+| AU-01 仓库自带 write/execute/publish=true 不能取得权限 | done | `policy::tests::repository_policy_cannot_self_authorize`、`verification::tests::repository_policy_cannot_authorize_its_own_command`、`tools::tests::repository_policy_cannot_escalate_the_tool_surface`（拒绝码 `CF_POLICY_DENIED`，`ignored_self_grants` 记录被忽略的自 grant） |
+| AU-02 可信且范围正确的授权成功执行 | done | `tools::tests::trusted_grant_runs_apply_and_absence_refuses_before_side_effect`（真实字节改写）、`trusted_grant_executes_configured_verification_command`（真实 `rustc --version` 退出码 0） |
+| AU-03 允许列表内通过、列表外拒绝 | done | `policy::tests::program_scope_unions_across_grants`、`program_list_is_level_scoped`；`tools::tests::grant_without_the_program_denies_the_spawn`（`reason=denied` + `CF_POLICY_COMMAND_DENIED`） |
+| AU-04 授权不可复用于其他工作区 | done | `path::tests::path_within_requires_component_boundaries`（拒绝 `/ws-evil` 字符串前缀命中与 `..`）；`policy::tests::grant_is_bound_to_its_workspace`；`tools::tests::grant_does_not_reuse_across_workspaces` |
+| AU-05 拒绝发生在副作用之前 | done | AU-01/AU-02 用例在拒绝后回读源文件字节不变；CN 系列取消用例同口径 |
+| AU-06 通用 Execute 闸门不被允许列表提前否决 | done | `policy::tests::generic_execute_gate_is_not_rejected_by_the_program_list`、`execute_without_a_trusted_grant_denies_by_level_not_by_list` |
+| AU-07 可信配置文件解析失败与越权声明失败即关闭 | done（部分） | `policy::tests::malformed_trusted_documents_fail_closed`（未知等级、未知键、`execute` 无 `programs` 均 `CF_POLICY_CONFIG_INVALID`）；`policy_file_inside_the_repository_carries_no_authority`。**未验**：符号链接指向仓库内的“可信”文件、UNC/junction 组合 |
+| AU-08 真实外部宿主注入授权的端到端 | in-progress | **会话环境来源已通**：`codeforge-mcp/tests/stdio_cancellation.rs` 以真实子进程 + `CODEFORGE_ALLOW_EXECUTE`/`_ALLOW_PROGRAMS`/`_GRANT_WORKSPACES` 跑通握手与 `verification_run`（在飞取消，见 §3.2），不再是单测级注入；`apps/desktop`/CLI 以 `Authorization::for_workspace` 注入的全链仍 pending |
+| AU-09 会话环境 grant 的工作区绑定在 Windows 上真实生效 | done | `session_grant_from_env` 曾以结构体字面量绕过 `Grant::new` 的 `canonical_root`，使 `CODEFORGE_GRANT_WORKSPACES` 的原始拼写永远匹配不上 `canonicalize` 后的 `\\?\` root（`path_within` 的 `prefix_eq` 不跨前缀形态等价），子进程实测返回 `CF_POLICY_DENIED`。现三来源统一规范化；回归即 §3.2 的真实子进程用例。**未验**：授权先于目录创建下发时回落为非逐字拼写，之后仍被拒绝（失败即关闭，见 ADR-0006 决策 3） |
 
 ## 2. 12 工具能力矩阵（§6）
 
-> 全部 12 工具已于 `a3485b5` 登录 `codeforge-mcp`。`done` = 有单测/端到端证据；`impl` = 业务实现完整、经 stdio smoke 验证但缺专用单测。`dependency_trace` 按设计返回 `unavailable`（无编译器级 import 解析）。经 `c8f057f`（六工具）与 `6ebff6c`（`symbol_lookup`/`verification_run`）补齐针对性行为单测后，12 工具全部为 `done`；`verification_run` 的「skipped/unavailable 不计通过」以纯 `verification_results`/`accepted()` 断言验证，未依赖真实进程执行。
+> 五层口径必须分开记录，不得互相顶替：**发行流程**（能否打出候选包）≠ **接口存在**（工具已登录、入参出参成形）≠ **能力实现**（返回真实结果而非固定降级）≠ **服务端成功路径验收**（在受控授权下真实跑通并留下可核对证据）≠ **真实 Agent 验收**（外部客户端自主选择并据结果调整）。工具恒返回 `unavailable` 只能记为「接口存在」，不得记为能力完成；只测默认拒绝路径不得记为授权后成功流程已验证。
 
-| 工具 | 状态 | 说明 |
-|---|---|---|
-| project_inspect | done | 单测 `project_inspect_reports_languages`；stdio smoke 实数据（语言/工具链/VCS） |
-| project_map | done | 单测 `project_map_groups_modules_without_import_edges`：目录分组 + 空边 + `CF_NO_IMPORT_RESOLUTION` 告警 |
-| code_search | done | 单测 `code_search_finds_literal_match`；文本/正则均可 |
-| symbol_lookup | done | 单测 `symbol_lookup_honors_language_filter`、`symbol_lookup_labels_heuristic_and_flags_ambiguity`（`heuristic`/`definition` provenance + 跨文件命中 `CF_ANALYSIS_AMBIGUOUS`） |
-| dependency_trace | done | 单测 `dependency_trace_reports_unavailable_honestly`（`CF_ANALYSIS_UNAVAILABLE`） |
-| impact_analyze | done | 单测 `impact_analyze_requires_targets`、`impact_analyze_returns_heuristic_envelope`（符号名精确边 + `related_tests`/`partial` + `heuristic` provenance） |
-| diagnostics_run | done | 单测 `diagnostics_run_reports_builtin_findings_envelope`、`diagnostics_run_denies_external_engine_without_execute_grant`（不可信仓库经 `include_external` 触发的 `CF_POLICY_COMMAND_DENIED`） |
-| change_preview | done | 单测 `change_preview_returns_hashed_edit_preview`、`change_preview_rejects_unknown_source_kind`（before≠after 哈希 + preview_id TTL/容量 + `requires_approval`） |
-| change_apply | done | 单测 `change_apply_is_denied_by_default_policy`；事务 via `apply_preview` + before/after 哈希 |
-| verification_plan | done | 单测 `verification_plan_binds_deterministic_plan_hash`：`plan_hash` 稳定而 `plan_id` 每次不同 + 每项 `available` PATH 探测（不声称未装编译器） |
-| verification_run | done | 单测 `verification_run_rejects_mismatched_plan_hash`、`verification_summary_never_counts_skipped_or_unavailable_as_passed`（`Execute` 门控 + skipped/unavailable 不计通过、必填槽 unavailable 时 `accepted()` 为假） |
-| evidence_export | done | 单测 `evidence_export_inline_labels_integrity_unverified`、`evidence_export_rejects_unknown_format`（JSON/SARIF/Markdown + `CF_EVIDENCE_UNVERIFIED` 告警，指纹≠签名） |
+| 工具 | 接口存在 | 能力实现 | 服务端成功路径验收 | 真实 Agent | 证据 / 缺口 |
+|---|---|---|---|---|---|
+| project_inspect | ✓ | ✓ | ✓ | ✗ blocked | `project_inspect_reports_languages`；stdio harness `ok:true`（语言/工具链/VCS） |
+| project_map | ✓ | 部分 | 部分 | ✗ blocked | 目录分组真实；依赖边恒空（`project_map_groups_modules_without_import_edges` 只证明“空边 + 告警”，不证明依赖分析能力）。缺口见 C 项 |
+| code_search | ✓ | ✓ | ✓ | ✗ blocked | `code_search_finds_literal_match`、`code_search_honors_language_filter`；harness `ok:true` |
+| symbol_lookup | ✓ | ✓（启发式，已标注） | ✓ | ✗ blocked | `symbol_lookup_labels_heuristic_and_flags_ambiguity`（`heuristic`/`definition` provenance + 跨文件 `CF_ANALYSIS_AMBIGUOUS`） |
+| dependency_trace | ✓ | ✗ 未实现 | ✗ | ✗ blocked | 入口硬编码 `CF_ANALYSIS_UNAVAILABLE`（`tools.rs` dispatch），**不得记为能力完成**。缺口见 C 项 |
+| impact_analyze | ✓ | 部分（启发式） | ✓ | ✗ blocked | `impact_analyze_returns_heuristic_envelope`：符号名精确边 + `related_tests`/`partial` + `heuristic` provenance |
+| diagnostics_run | ✓ | ✓（内置规则） | 部分 | ✗ blocked | `diagnostics_run_reports_builtin_findings_envelope`；`diagnostics_run_denies_external_engine_without_execute_grant` 证明等级闸门（`CF_POLICY_DENIED`，且 Analyze 级内置仍可运行）。外部引擎（ruff/clippy）在受控授权下的真实成功流程未验 |
+| change_preview | ✓ | ✓ | ✓ | ✗ blocked | `change_preview_returns_hashed_edit_preview`（before≠after 哈希 + preview_id TTL/容量 + `requires_approval`） |
+| change_apply | ✓ | ✓ | ✓ | ✗ blocked | 授权后成功路径：`trusted_grant_runs_apply_and_absence_refuses_before_side_effect`（可信 Write 授权 → 文件字节真实改变 → 无授权时拒绝且字节不变）；取消路径 `change_apply_short_circuits_on_cancelled_token` |
+| verification_plan | ✓ | ✓ | ✓ | ✗ blocked | `verification_plan_binds_deterministic_plan_hash`（`plan_hash` 稳定、`plan_id` 每次不同、逐项 PATH 探测） |
+| verification_run | ✓ | ✓ | ✓ | ✗ blocked | 授权后成功执行：`trusted_grant_executes_configured_verification_command`（真实 `rustc --version`、`status=passed`、`exit_code=0`、命令行与 `verification` 证据哈希在位）；列表外拒绝：`grant_without_the_program_denies_the_spawn`（`reason=denied` + `CF_POLICY_COMMAND_DENIED`）；防调包 `verification_run_rejects_mismatched_plan_hash`；`verification_summary_never_counts_skipped_or_unavailable_as_passed` |
+| evidence_export | ✓ | 部分 | 部分 | ✗ blocked | `evidence_export_inline_labels_integrity_unverified`、`evidence_export_rejects_unknown_format`（JSON/SARIF/Markdown + `CF_EVIDENCE_UNVERIFIED`）。缺口：未关联 request→preview→apply→verification、落盘走裸 `std::fs::write`、单一等级未分类。见 D 项 |
+
+> 上表替代此前把 12 工具一律记为 `done` 的口径。`a3485b5` 的登录与 `c8f057f`/`6ebff6c` 的单测补齐只支撑「接口存在」与部分「能力实现」，不足以支撑「服务端成功路径验收」。
 
 ## 3. 端到端 Agent 验收（§8 8 场景）
 
 | 场景 | 状态 | 备注 |
 |---|---|---|
 | 项目视图→查询→诊断 | in-progress | **server-side 已通**：`scripts/verify_mcp_agent_acceptance.py`（`f711055`）经真实 stdio 跑通 initialize→tools/list(12)→project_inspect/code_search/symbol_lookup/diagnostics_run/verification_plan 全 `ok:true`；真实**外部 Agent** 自主决策链仍未纳入（见 §3.1） |
-| 变更预览→授权→应用 | in-progress | server-side：`change_preview`（默认 Prepare 通过）与 `change_apply` 默认拒绝（`CF_POLICY_DENIED`）已由 `f711055` harness 跑通且工作区哈希不变；「授权→应用」需真实外部 Agent 显式 Write 授权，未纳入 |
+| 变更预览→授权→应用 | impl（服务端已通，外部 Agent 未通） | **服务端成功路径已验**：`change_preview`（Read 级）→ 宿主注入可信 Write 授权 → `change_apply` 真实改写字节并返回 before/after 哈希（`tools::tests::trusted_grant_runs_apply_and_absence_refuses_before_side_effect`）。此前把「需真实外部 Agent 授权」当作该流程的阻塞条件是口径错误：授权由宿主注入即可测，与是否有大模型客户端无关。`f711055` harness 只覆盖默认拒绝分支。真实 Agent 自主决定申请授权并复核结果，仍标 blocked |
 | 应用→验证→证据导出 | pending | — |
 | 真实客户端交互 | blocked | 本机无外部 MCP 客户端；已提供可复现 stdio 脚本 `scripts/verify_mcp_agent_acceptance.py`（`f711055`）覆盖 server-side 条件 3–8；外部 Agent 自主条件 1–2 仍标 `blocked`，不把脚本运行记为真过 |
 
@@ -73,13 +85,29 @@
 | G1 条件 | 脚本检查 | 结果 |
 |---|---|---|
 | #3 只读链 | project_inspect / code_search / symbol_lookup / diagnostics_run(builtin) / verification_plan 均 `ok:true`；tools/list = 12 | PASS |
-| #4 拒绝先于副作用 | change_apply→`CF_POLICY_DENIED`(denied)、verification_run→`CF_POLICY_COMMAND_DENIED`(denied)，且工作区哈希集合前后一致 | PASS |
+| #4 拒绝先于副作用 | change_apply→`CF_POLICY_DENIED`(denied)、verification_run→`CF_POLICY_DENIED`(denied)（ADR-0006 后等级闸门先于程序列表，故两者同为等级拒绝码），且工作区哈希集合前后一致 | PASS |
 | #5 能力边界 | dependency_trace→`CF_ANALYSIS_UNAVAILABLE`(unavailable) | PASS |
-| #6 取消可存活 | `notifications/cancelled` 后 `ping` 仍应答（顺序单管道无法抢占在飞调用） | PASS（抢占竞态见下） |
+| #6 取消可存活 | `notifications/cancelled` 后 `ping` 仍应答 | PASS（脚本是顺序单管道，无法抢占在飞调用；抢占路径见 §3.2） |
 | #7 全程不写盘 | workspace 文件 sha256 集合 before == after | PASS |
 | #8 验收记录 | 脚本输出结构化 JSON（调用序列 / 请求响应样本 / 错误样本 / 未验证项） | PASS |
 
-> **不得据此宣称 G1 达成**：#1/#2（真实外部 Agent 自主选择工具并据结果调整）需外部 MCP 客户端，本机未接入，标 BLOCKED；#6 的「取消在副作用之前触发」由 Rust 单测（`cancelled_notification_fires_registered_token`、`change_apply_short_cuits_on_cancelled_token`）证明，非本脚本。
+> **不得据此宣称 G1 达成**：#1/#2（真实外部 Agent 自主选择工具并据结果调整）需外部 MCP 客户端，本机未接入，标 BLOCKED；#6 的「取消在副作用之前触发」与「取消打断在飞执行」分别由 Rust 单测与 §3.2 的真实子进程用例证明，非本脚本。
+
+### 3.2 真实 stdio 子进程取消验收（第一类：程序化服务端验收，不依赖外部 Agent）
+
+`crates/codeforge-mcp/tests/stdio_cancellation.rs` 用 `env!("CARGO_BIN_EXE_codeforge-mcp")` 启动真实服务进程，授权只来自宿主会话环境变量（`CODEFORGE_ALLOW_EXECUTE`/`CODEFORGE_ALLOW_PROGRAMS`/`CODEFORGE_GRANT_WORKSPACES`），对一条约 20s 的验证命令做在飞取消。本机 `stable-x86_64-pc-windows-gnu` 实跑（3.64s，exit 0）：
+
+| 判据 | 观测 | 本机结果 |
+|---|---|---|
+| 握手版本一致 | `initialize` 应答 `protocolVersion: "2024-11-05"` | PASS |
+| 长任务在飞时 intake 不阻塞 | `verification_run` 未返回期间 `tools/list` 应答 12 工具 | PASS |
+| 取消及时终止 | 运行 3s 后发 `notifications/cancelled`，10s 预算内收到应答，且 `_meta.duration_ms >= 1000` 证明确实在飞 | PASS |
+| 取消如实上报 | 槽位 `reason == "cancelled"`、`summary.passed == 0`，不计为通过 | PASS |
+| 后续请求仍可工作 | 取消后 `project_inspect` 返回 `ok:true` | PASS |
+| 客户端断线后服务退出 | 关闭 stdin 写端后 30s 内进程正常退出 | PASS |
+| 后代进程清理 | 心跳行数在取消后不再增长 | **本机未执行**（`#[cfg(unix)]`；Windows 用 `ping`，无后代）——由 `codeforge-verification` 的 `timeout_terminates_descendant_process_tree`/`cancellation_kills_child_and_marks_reason` 覆盖同一 `run_command` 杀死路径，Linux/macOS runner 仍待验 |
+
+> Windows 实测教训：断线信号必须是**关闭写端句柄**，`ChildStdin::shutdown` 在 Windows 是空操作（`Blocking::poll_shutdown` 直接 `Ready(Ok(()))`），只调 `shutdown` 会让服务端永远等输入而不退出。详见 [ADR-0007](adr/ADR-0007-stdio-transport-concurrency.md)。
 
 ## 4. CI / 供应链（§8）
 

@@ -43,10 +43,108 @@ fn reserved_component_stem(name: &OsStr) -> Option<String> {
     None
 }
 
+/// Returns whether `path` is `root` itself or lives underneath it, comparing
+/// path components rather than bytes.
+///
+/// Byte/`Path::starts_with` comparison is not enough here: on Windows the same
+/// directory can be spelled with a different drive-letter case, and a naive
+/// string prefix also matches sibling directories that merely share a name
+/// prefix (`C:\ws` would accept `C:\ws-evil`).
+///
+/// A `..` component in either argument defeats component comparison without
+/// normalizing, so it fails closed: callers are expected to pass canonicalized
+/// paths, and an unnormalized one is treated as outside the boundary.
+pub fn path_within(root: &Path, path: &Path) -> bool {
+    let path_components = significant_components(path);
+    if path_components
+        .iter()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return false;
+    }
+    let mut root_components = significant_components(root).into_iter();
+    for component in &path_components {
+        match root_components.next() {
+            None => return true,
+            Some(ancestor) => {
+                if !component_eq(&ancestor, component) {
+                    return false;
+                }
+            }
+        }
+    }
+    // `path` is shorter than `root` and matched so far, so it is an ancestor
+    // rather than a descendant; only an exactly equal path is "within".
+    root_components.next().is_none()
+}
+
+fn significant_components(path: &Path) -> Vec<Component<'_>> {
+    path.components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect()
+}
+
+fn component_eq(left: &Component<'_>, right: &Component<'_>) -> bool {
+    match (left, right) {
+        (Component::Prefix(left), Component::Prefix(right)) => prefix_eq(left.kind(), right.kind()),
+        (Component::RootDir, Component::RootDir) => true,
+        (Component::CurDir, Component::CurDir) => true,
+        (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(left), Component::Normal(right)) => os_eq(left, right),
+        _ => false,
+    }
+}
+
+/// Drive-letter and UNC-host spelling are case-insensitive on Windows, and a
+/// verbatim (`\\?\`) prefix denotes the same location as its plain form once the
+/// path has been canonicalized.
+fn prefix_eq(left: std::path::Prefix<'_>, right: std::path::Prefix<'_>) -> bool {
+    use std::path::Prefix;
+    if left == right {
+        return true;
+    }
+    match (left, right) {
+        (Prefix::Disk(a), Prefix::Disk(b)) | (Prefix::VerbatimDisk(a), Prefix::VerbatimDisk(b)) => {
+            a.eq_ignore_ascii_case(&b)
+        }
+        (Prefix::UNC(sa, ca), Prefix::UNC(sb, cb))
+        | (Prefix::VerbatimUNC(sa, ca), Prefix::VerbatimUNC(sb, cb)) => {
+            os_eq(sa, sb) && os_eq(ca, cb)
+        }
+        _ => false,
+    }
+}
+
+fn os_eq(left: &OsStr, right: &OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::windows_reserved_device_name;
+    use super::{path_within, windows_reserved_device_name};
     use std::path::Path;
+
+    #[test]
+    fn path_within_requires_component_boundaries() {
+        assert!(path_within(Path::new("/ws"), Path::new("/ws")));
+        assert!(path_within(Path::new("/ws"), Path::new("/ws/src/main.rs")));
+        assert!(
+            !path_within(Path::new("/ws"), Path::new("/ws-evil")),
+            "a sibling that only shares a string prefix is not inside the root"
+        );
+        assert!(!path_within(Path::new("/ws/src"), Path::new("/ws")));
+        assert!(!path_within(Path::new("/ws"), Path::new("/other/src")));
+        let escaped = Path::new("/ws").join("..").join("other").join("x");
+        assert!(!path_within(Path::new("/ws"), &escaped));
+    }
 
     #[test]
     fn detects_windows_reserved_device_names() {

@@ -27,11 +27,13 @@ passed G1".
 
 Condition 6's substantive claim (cancel fires before an in-flight tool touches
 disk) needs a client that issues a second message WHILE the first tool is still
-running. `run_stdio` processes requests strictly one at a time, so a single
-sequential pipe cannot pre-empt an in-flight call; the mid-flight race is proven
-by the Rust unit tests instead
-(`cancelled_notification_fires_registered_token`,
-`change_apply_short_circuits_on_cancelled_token`). This script only checks that
+running. This harness drives one request at a time over a single sequential pipe,
+so it cannot pre-empt an in-flight call. The transport itself no longer serialises
+requests (see docs/genesis/adr/ADR-0007-stdio-transport-concurrency.md), and
+mid-flight cancellation is proven by
+`crates/codeforge-mcp/tests/stdio_cancellation.rs`, which starts a ~20s
+verification command in a real subprocess, cancels it after 3s, and asserts prompt
+termination, honest reporting and continued service. This script only checks that
 the notification is accepted and the server stays healthy.
 
 Offline: standard library only, no network, no third-party deps.
@@ -227,8 +229,9 @@ def main():
         "unverified": [
             "G1#1/#2 a real external agent autonomously selecting tools and "
             "adapting to results (needs an external MCP client)",
-            "G1#6 mid-flight cancel-before-side-effect (single sequential stdio "
-            "pipe cannot pre-empt an in-flight call; covered by Rust unit tests)",
+            "G1#6 mid-flight cancel-before-side-effect (this harness drives one "
+            "request at a time; covered by "
+            "crates/codeforge-mcp/tests/stdio_cancellation.rs over a real subprocess)",
         ],
     }
 
@@ -298,7 +301,11 @@ def main():
         vr = denial["verification_run"]
         record["denial_samples"] = denial
         record["checks"]["write_denied"] = ca.get("code") == "CF_POLICY_DENIED" and ca.get("kind") == "denied"
-        record["checks"]["execute_denied"] = vr.get("code") == "CF_POLICY_COMMAND_DENIED" and vr.get("kind") == "denied"
+        # Both refusals happen at the level gate, before any program is named, so
+        # both carry CF_POLICY_DENIED. CF_POLICY_COMMAND_DENIED is reserved for a
+        # granted level whose host allow-list excludes the concrete program, which
+        # only the spawn path can observe.
+        record["checks"]["execute_denied"] = vr.get("code") == "CF_POLICY_DENIED" and vr.get("kind") == "denied"
         if not (record["checks"]["write_denied"] and record["checks"]["execute_denied"]):
             passed = False
             log("FAIL expected write/execute denials, got %s" % denial)

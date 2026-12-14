@@ -23,7 +23,7 @@ use codeforge_verification::VerificationPlan;
 use codeforge_workspace::{WorkspaceManager, hash_bytes};
 
 use crate::envelope::{Capability, ErrorKind, EvidenceItem, ToolError, Warning};
-use crate::policy::{PermissionLevel, PolicyEngine};
+use crate::policy::{Authorization, Grant, GrantSource, PermissionLevel, PolicyEngine};
 
 const MAX_PREVIEWS: usize = 64;
 const PREVIEW_TTL: Duration = Duration::from_secs(300);
@@ -46,15 +46,53 @@ impl Default for McpServer {
 }
 
 impl McpServer {
+    /// Snapshots the ambient host authorization (session env plus trusted files).
     pub fn new() -> Self {
+        Self::with_authorization(Authorization::ambient())
+    }
+
+    /// Builds the surface with an explicit trusted grant set.
+    ///
+    /// This is the path an embedding host uses to authorize specific workspaces
+    /// without touching the process environment, and the path tests use to stay
+    /// independent of the machine running them.
+    pub fn with_authorization(authorization: Authorization) -> Self {
         Self {
-            policy: PolicyEngine,
+            policy: PolicyEngine::with_authorization(authorization),
             previews: RwLock::new(HashMap::new()),
         }
     }
 
+    /// Authorizes exactly one workspace, as if the host had written a trusted
+    /// grant bound to that root.
+    pub fn authorized_for<P, I, J>(root: &Path, levels: I, programs: J) -> Self
+    where
+        P: AsRef<str>,
+        I: IntoIterator<Item = PermissionLevel>,
+        J: IntoIterator<Item = P>,
+    {
+        Self::with_authorization(Authorization::with_grants([Grant::new(
+            GrantSource::HostSession,
+            [root.to_path_buf()],
+            levels,
+            programs,
+        )]))
+    }
+
     pub fn policy(&self) -> &PolicyEngine {
         &self.policy
+    }
+
+    /// Opens the core engine carrying this server's trusted grant set.
+    ///
+    /// Without the hand-down, the tool surface and the spawn-time check would
+    /// resolve authority from two different snapshots, so a host that injected an
+    /// `Authorization` could admit a call here and then refuse every command in
+    /// the verification plan.
+    fn engine(&self, root: &Path) -> Result<CodeForgeEngine, ToolError> {
+        CodeForgeEngine::open(root)
+            .map(|engine| engine.with_authorization(self.policy.authorization().clone()))
+            .map_err(core_error)
     }
 
     pub async fn handle_tool(
@@ -149,7 +187,7 @@ impl McpServer {
             });
         }
         if section("toolchain") {
-            let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+            let engine = self.engine(&root)?;
             data["toolchain"] = json!(
                 engine
                     .engine_statuses()
@@ -500,7 +538,7 @@ impl McpServer {
             .unwrap_or(1000)
             .clamp(1, 10_000);
 
-        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let engine = self.engine(&root)?;
         let report = engine
             .review(ReviewOptions {
                 languages,
@@ -638,7 +676,7 @@ impl McpServer {
             ToolError::invalid_input("CF_INVALID_INPUT", "source.path is required")
         })?;
         let fix_index = source.get("fix_index").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let engine = CodeForgeEngine::open(root).map_err(core_error)?;
+        let engine = self.engine(root)?;
         let language = Language::from_extension(
             Path::new(path)
                 .extension()
@@ -711,7 +749,7 @@ impl McpServer {
                 )
             })?;
 
-        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let engine = self.engine(&root)?;
         let record = match cancellation {
             Some(token) => engine
                 .apply_preview_with_cancellation(&stored, "MCP change_apply", false, token)
@@ -746,7 +784,7 @@ impl McpServer {
             .require(&root_arg(arguments)?, PermissionLevel::Read, None)?;
         let root = root_arg(arguments)?;
         let full = bool_arg(arguments, "full").unwrap_or(true);
-        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let engine = self.engine(&root)?;
         let plan = engine.build_verification_plan(full);
         let checks = plan_checks(&plan);
         let plan_id = uuid::Uuid::new_v4().to_string();
@@ -779,7 +817,7 @@ impl McpServer {
         let root = root_arg(arguments)?;
         self.policy.require(&root, PermissionLevel::Execute, None)?;
         let full = bool_arg(arguments, "full").unwrap_or(true);
-        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let engine = self.engine(&root)?;
         let plan = engine.build_verification_plan(full);
         let checks = plan_checks(&plan);
         let plan_hash = hash_bytes(
@@ -847,7 +885,7 @@ impl McpServer {
             self.policy.require(&root, PermissionLevel::Read, None)?;
         }
         let format = string_arg(arguments, "format").unwrap_or_else(|_| "json".to_owned());
-        let engine = CodeForgeEngine::open(&root).map_err(core_error)?;
+        let engine = self.engine(&root)?;
         let report = engine
             .review(ReviewOptions {
                 languages: Vec::new(),
@@ -988,6 +1026,8 @@ fn verification_results(result: &VerificationResult) -> (Vec<Value>, Value) {
                 "duration_ms": check.duration_ms,
                 "message": check.message,
                 "command": check.command,
+                "exit_code": check.exit_code,
+                "reason": check.reason,
             })
         })
         .collect::<Vec<_>>();
@@ -1384,9 +1424,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn change_apply_is_denied_by_default_policy() {
+    async fn change_apply_is_denied_without_a_trusted_grant() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let server = McpServer::new();
+        let server = McpServer::with_authorization(Authorization::empty());
         let arguments = json!({ "root": dir.path().to_str().unwrap(), "preview_id": "missing" });
         let error = server
             .handle_tool("change_apply", &arguments)
@@ -1426,13 +1466,9 @@ mod tests {
     #[tokio::test]
     async fn verification_run_rejects_mismatched_plan_hash() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
-        std::fs::write(
-            dir.path().join(".codeforge").join("policy.toml"),
-            "[permissions]\nexecute = true\n",
-        )
-        .expect("policy");
-        let server = McpServer::new();
+        // A trusted host grant, not a repository file: the plan-hash binding is
+        // only reachable once authorization comes from outside the repository.
+        let server = McpServer::authorized_for(dir.path(), [PermissionLevel::Execute], ["*"]);
         let arguments =
             json!({ "root": dir.path().to_str().unwrap(), "plan_hash": "definitely-stale" });
         let error = server
@@ -1443,6 +1479,244 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Conflict);
     }
 
+    /// Criterion A-2 on the verification surface: with a trusted grant that names
+    /// the compiler, `verification_run` must really execute the configured check
+    /// and report a passing status backed by an exit code. Admitting the call past
+    /// the level gate is not the success flow, and `unavailable` is not a pass.
+    #[tokio::test]
+    async fn trusted_grant_executes_configured_verification_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".codeforge.toml"),
+            "[commands.syntax]\nprogram = \"rustc\"\nargs = [\"--version\"]\ncwd = \".\"\ntimeout_secs = 120\n",
+        )
+        .expect("write config");
+        let root = dir.path().to_str().unwrap().to_owned();
+        let server = McpServer::authorized_for(dir.path(), [PermissionLevel::Execute], ["rustc"]);
+        let (plan, ..) = server
+            .handle_tool("verification_plan", &json!({ "root": root, "full": false }))
+            .await
+            .expect("plan");
+        let plan_hash = plan["plan_hash"].as_str().expect("plan_hash").to_owned();
+        let (data, _cap, _warnings, _truncated, evidence) = server
+            .handle_tool(
+                "verification_run",
+                &json!({ "root": root, "plan_hash": plan_hash }),
+            )
+            .await
+            .expect("trusted grant must execute the configured command");
+        let syntax = data["results"]
+            .as_array()
+            .expect("results array")
+            .iter()
+            .find(|check| check["id"] == json!("syntax"))
+            .expect("syntax slot reported");
+        assert_eq!(
+            syntax["status"],
+            json!("passed"),
+            "an authorized command must report the observed outcome, got {syntax:?}"
+        );
+        assert_eq!(syntax["exit_code"], json!(0), "pass must bind exit code 0");
+        assert!(
+            syntax["command"]
+                .as_array()
+                .is_some_and(|line| line.first().is_some_and(|program| program == "rustc")),
+            "the recorded command line must be the one that ran, got {:?}",
+            syntax["command"]
+        );
+        assert_eq!(data["plan_hash"], json!(plan_hash));
+        assert!(
+            evidence
+                .iter()
+                .any(|item| item.kind == "verification" && item.hash.is_some()),
+            "an executed plan must leave hashed verification evidence"
+        );
+    }
+
+    /// A trusted grant that omits the configured program admits the level but
+    /// refuses the spawn, and the refusal must be visible as a denied reason on
+    /// the slot rather than a silent pass or an unavailable.
+    #[tokio::test]
+    async fn grant_without_the_program_denies_the_spawn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".codeforge.toml"),
+            "[commands.syntax]\nprogram = \"rustc\"\nargs = [\"--version\"]\ncwd = \".\"\ntimeout_secs = 120\n",
+        )
+        .expect("write config");
+        let root = dir.path().to_str().unwrap();
+        let server = McpServer::authorized_for(dir.path(), [PermissionLevel::Execute], ["git"]);
+        let (data, ..) = server
+            .handle_tool("verification_run", &json!({ "root": root, "full": false }))
+            .await
+            .expect("the level gate opens; the program gate is downstream");
+        let syntax = data["results"]
+            .as_array()
+            .expect("results array")
+            .iter()
+            .find(|check| check["id"] == json!("syntax"))
+            .expect("syntax slot reported");
+        assert_eq!(syntax["status"], json!("unavailable"));
+        assert_eq!(syntax["reason"], json!("denied"));
+        assert!(
+            syntax["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("CF_POLICY_COMMAND_DENIED")),
+            "the allow-list refusal must be named, got {:?}",
+            syntax["message"]
+        );
+        assert_eq!(data["summary"]["passed"], json!(0));
+    }
+
+    /// Criterion A-1 at the tool surface: a repository that ships a policy
+    /// granting itself write, execute and publish still gets refused, and the
+    /// refusal is the level code rather than the command allow-list code.
+    #[tokio::test]
+    async fn repository_policy_cannot_escalate_the_tool_surface() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.py"), "x = 1\n").expect("write");
+        std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
+        std::fs::write(
+            dir.path().join(".codeforge").join("policy.toml"),
+            "[permissions]\nwrite = true\nexecute = true\npublish = true\n",
+        )
+        .expect("policy");
+        let server = McpServer::with_authorization(Authorization::empty());
+        let root = dir.path().to_str().unwrap();
+
+        let preview_args = json!({
+            "root": root,
+            "source": {
+                "kind": "edits",
+                "edits": [{ "path": "a.py", "replacement": "x = 11\n" }]
+            }
+        });
+        let (preview_data, ..) = server
+            .handle_tool("change_preview", &preview_args)
+            .await
+            .expect("preview is a read-level operation");
+        let preview_id = preview_data["preview_id"]
+            .as_str()
+            .expect("preview_id")
+            .to_owned();
+
+        let error = server
+            .handle_tool(
+                "change_apply",
+                &json!({ "root": root, "preview_id": preview_id }),
+            )
+            .await
+            .expect_err("repository policy must not authorize a write");
+        assert_eq!(error.code, "CF_POLICY_DENIED");
+        assert_eq!(error.kind, ErrorKind::Denied);
+        let error = server
+            .handle_tool("verification_run", &json!({ "root": root }))
+            .await
+            .expect_err("repository policy must not authorize execution");
+        assert_eq!(error.code, "CF_POLICY_DENIED");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).expect("read a"),
+            "x = 1\n",
+            "a refusal must leave no side effect behind"
+        );
+    }
+
+    /// Criteria A-2 and A-5: a correctly scoped trusted grant runs the real
+    /// write path, while the same call without a grant refuses before touching
+    /// the bytes.
+    #[tokio::test]
+    async fn trusted_grant_runs_apply_and_absence_refuses_before_side_effect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.py"), "x = 1\n").expect("write");
+        let root = dir.path().to_str().unwrap().to_owned();
+        let server = McpServer::authorized_for(
+            dir.path(),
+            [PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        );
+        let preview_args = json!({
+            "root": root,
+            "source": {
+                "kind": "edits",
+                "edits": [{ "path": "a.py", "replacement": "x = 11\n" }]
+            }
+        });
+        let (preview_data, ..) = server
+            .handle_tool("change_preview", &preview_args)
+            .await
+            .expect("preview");
+        let preview_id = preview_data["preview_id"]
+            .as_str()
+            .expect("preview_id")
+            .to_owned();
+        let (applied, ..) = server
+            .handle_tool(
+                "change_apply",
+                &json!({ "root": root, "preview_id": preview_id }),
+            )
+            .await
+            .expect("trusted write must apply");
+        assert!(applied["applied"][0]["after_hash"].is_string());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).expect("read a"),
+            "x = 11\n",
+            "an authorized apply must change the file"
+        );
+
+        // Same workspace, no grant: refused before any write, bytes untouched.
+        let ungranted = McpServer::with_authorization(Authorization::empty());
+        let (preview_data, ..) = ungranted
+            .handle_tool("change_preview", &preview_args)
+            .await
+            .expect("preview");
+        let preview_id = preview_data["preview_id"]
+            .as_str()
+            .expect("preview_id")
+            .to_owned();
+        let error = ungranted
+            .handle_tool(
+                "change_apply",
+                &json!({ "root": root, "preview_id": preview_id }),
+            )
+            .await
+            .expect_err("write without a trusted grant");
+        assert_eq!(error.code, "CF_POLICY_DENIED");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).expect("read a"),
+            "x = 11\n",
+            "the refusal may not rewrite the file"
+        );
+    }
+
+    /// Criterion A-4 at the tool surface: a grant bound to one workspace is not
+    /// reusable on another, even within the same server process.
+    #[tokio::test]
+    async fn grant_does_not_reuse_across_workspaces() {
+        let granted = tempfile::tempdir().expect("granted tempdir");
+        let other = tempfile::tempdir().expect("other tempdir");
+        std::fs::write(other.path().join("a.py"), "x = 1\n").expect("write");
+        let server = McpServer::authorized_for(
+            granted.path(),
+            [PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        );
+        let error = server
+            .handle_tool(
+                "change_apply",
+                &json!({
+                    "root": other.path().to_str().unwrap(),
+                    "preview_id": "irrelevant"
+                }),
+            )
+            .await
+            .expect_err("grant must not follow the root argument");
+        assert_eq!(error.code, "CF_POLICY_DENIED");
+        assert_eq!(
+            std::fs::read_to_string(other.path().join("a.py")).expect("read a"),
+            "x = 1\n"
+        );
+    }
+
     #[tokio::test]
     async fn change_apply_short_circuits_on_cancelled_token() {
         // CN-01/CN-02 across the MCP boundary: a pre-cancelled token must abort
@@ -1451,13 +1725,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join("a.py"), "x = 1\n").expect("write a");
-        std::fs::create_dir_all(root.join(".codeforge")).expect("mkdir");
-        std::fs::write(
-            root.join(".codeforge").join("policy.toml"),
-            "[permissions]\nwrite = true\n",
-        )
-        .expect("policy");
-        let server = McpServer::new();
+        let server =
+            McpServer::authorized_for(root, [PermissionLevel::Write], std::iter::empty::<&str>());
         let preview_args = json!({
             "root": root.to_str().unwrap(),
             "source": {
@@ -1600,12 +1869,13 @@ mod tests {
 
     #[tokio::test]
     async fn diagnostics_run_denies_external_engine_without_execute_grant() {
-        // An untrusted repository cannot self-authorize spawning external
-        // analyzers: include_external requires an Execute grant that the default
-        // policy denies.
+        // Spawning external analyzers is an Execute-class operation, so it needs
+        // a trusted grant that opens `Execute`. The refusal is the *level* code:
+        // no program was ever consulted, because the level gate comes first. An
+        // empty authorization keeps the assertion independent of the machine.
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
-        let server = McpServer::new();
+        let server = McpServer::with_authorization(Authorization::empty());
         let arguments = json!({
             "root": dir.path().to_str().unwrap(),
             "include_external": true,
@@ -1614,8 +1884,17 @@ mod tests {
             .handle_tool("diagnostics_run", &arguments)
             .await
             .expect_err("external analysis needs an execute grant");
-        assert_eq!(error.code, "CF_POLICY_COMMAND_DENIED");
+        assert_eq!(error.code, "CF_POLICY_DENIED");
         assert_eq!(error.kind, ErrorKind::Denied);
+        // Builtin-only diagnostics stay available at the Analyze level.
+        let arguments = json!({
+            "root": dir.path().to_str().unwrap(),
+            "include_external": false,
+        });
+        server
+            .handle_tool("diagnostics_run", &arguments)
+            .await
+            .expect("builtin diagnostics need no grant");
     }
 
     #[tokio::test]

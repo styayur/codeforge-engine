@@ -22,7 +22,8 @@ use codeforge_protocol::{
 };
 use codeforge_transform::{ApplyOptions, PreparedChange, TransactionManager, TransformError};
 use codeforge_verification::{
-    CommandSpec, VerificationError, VerificationPipeline, VerificationPlan,
+    Authorization, CommandSpec, PermissionLevel, VerificationError, VerificationPipeline,
+    VerificationPlan,
 };
 use codeforge_workspace::{WorkspaceError, WorkspaceManager};
 use serde::{Deserialize, Serialize};
@@ -151,6 +152,7 @@ pub struct CodeForgeEngine {
     workspace: WorkspaceManager,
     registry: EngineRegistry,
     config: CodeForgeConfig,
+    authorization: Authorization,
     diagnostics: RwLock<Vec<Diagnostic>>,
     analysis_cache: RwLock<HashMap<PathBuf, CachedFileAnalysis>>,
 }
@@ -174,9 +176,22 @@ impl CodeForgeEngine {
             workspace,
             registry,
             config,
+            authorization: Authorization::ambient(),
             diagnostics: RwLock::new(Vec::new()),
             analysis_cache: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Replace the trusted grant set this engine resolves execution against.
+    ///
+    /// Only the embedding host calls this: a surface that already resolved an
+    /// `Authorization` (an injected session grant, a trusted configuration file
+    /// parsed once) hands it down so the spawn-time check and the tool-surface
+    /// check agree. Repository content never reaches this setter.
+    #[must_use]
+    pub fn with_authorization(mut self, authorization: Authorization) -> Self {
+        self.authorization = authorization;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -595,6 +610,9 @@ impl CodeForgeEngine {
             .map(|record| record.path)
             .collect::<Vec<_>>();
         let plan = self.verification_plan(root, &languages, full);
+        let plan = plan
+            .with_policy_root(root)
+            .with_authorization(self.authorization.clone());
         let plan = match cancellation {
             Some(token) => plan.with_cancellation(token),
             None => plan,
@@ -737,6 +755,9 @@ impl CodeForgeEngine {
                 args.extend(python_files);
                 let spec = CommandSpec::new(ruff.clone(), args, &self.root)
                     .label("ruff")
+                    .with_policy_root(&self.root)
+                    .with_policy_level(PermissionLevel::Analyze)
+                    .with_authorization(self.authorization.clone())
                     .timeout(std::time::Duration::from_secs(120))
                     .max_output_bytes(32 * 1024 * 1024);
                 if let Ok(result) = pipeline.run_command(spec).await
@@ -767,6 +788,9 @@ impl CodeForgeEngine {
                 &self.root,
             )
             .label("clippy")
+            .with_policy_root(&self.root)
+            .with_policy_level(PermissionLevel::Analyze)
+            .with_authorization(self.authorization.clone())
             .timeout(std::time::Duration::from_secs(300))
             .max_output_bytes(64 * 1024 * 1024);
             let allowed = files.iter().cloned().collect::<HashSet<_>>();

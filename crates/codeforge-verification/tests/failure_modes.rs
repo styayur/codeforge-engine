@@ -59,7 +59,8 @@ async fn policy_denial_binds_denied_reason() {
         std::iter::empty::<&str>(),
         std::env::current_dir().expect("cwd"),
     )
-    .with_policy_root(temp.path());
+    .with_policy_root(temp.path())
+    .with_authorization(codeforge_verification::Authorization::empty());
     let result = VerificationPipeline.run_optional(Some(spec)).await;
     assert_eq!(result.status, VerificationStatus::Unavailable);
     assert_eq!(result.reason.as_deref(), Some("denied"));
@@ -67,7 +68,9 @@ async fn policy_denial_binds_denied_reason() {
         result
             .message
             .as_deref()
-            .is_some_and(|message| message.contains("CF_POLICY_COMMAND_DENIED"))
+            .is_some_and(|message| message.contains("CF_POLICY_DENIED")),
+        "an ungranted level must surface the level denial code, got {:?}",
+        result.message
     );
 }
 
