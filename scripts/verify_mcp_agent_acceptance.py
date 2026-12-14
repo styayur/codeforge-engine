@@ -29,6 +29,11 @@ slot rather than per evidence level, that integrity/provenance/signature stay
 three separate claims, and that every hash on disk can be recomputed by this
 script's own `hashlib` — not by the server that produced it.
 
+The `initialize` handshake is also asserted, not just recorded: the server must
+report `2024-11-05`. ADR-0011 reuses this script against the binary unpacked from
+a release archive, so the same harness is what proves the shipped MCP server can
+handshake, list its tools and complete the chain.
+
 WHAT THIS IS NOT
 ----------------
 Conditions 1 and 2 require a REAL EXTERNAL agent (not this repo, not a mock) to
@@ -93,6 +98,20 @@ READONLY_TOOLS = (
 
 def log(message):
     print(message, flush=True)
+
+
+def display_path(path):
+    """Repository-relative when that is meaningful, otherwise absolute.
+
+    `os.path.relpath` raises `ValueError` when the two paths are on different
+    Windows drives, and the binary may legitimately come from an archive unpacked
+    outside the repository (ADR-0011 decision 4), so the relative form is an
+    optimisation and never a requirement.
+    """
+    try:
+        return os.path.relpath(path, REPO_ROOT).replace(os.sep, "/")
+    except ValueError:
+        return path.replace(os.sep, "/")
 
 
 class ClientError(Exception):
@@ -236,6 +255,11 @@ def envelope_of(tool_result):
 
 EVIDENCE_REQUEST_ID = "harness-evidence-chain"
 UNRELATED_REQUEST_ID = "harness-unrelated-request"
+# The server's declared constant lives in crates/codeforge-mcp/src/lib.rs
+# (`PROTOCOL_VERSION`). Duplicating it here is deliberate: a harness that read the
+# value back from the server would agree with the server about anything, including
+# a regression. A protocol bump must change this literal on purpose.
+EXPECTED_PROTOCOL_VERSION = "2024-11-05"
 # ADR-0010 decision 1: entries unfold per verification *slot*, so `static_analysis`
 # appears three times and the array is 9 or 10 long while every category name shows
 # up at least once. Asserting a length of 8 was wrong.
@@ -637,7 +661,7 @@ def main():
     log("workspace files: %s" % sorted(before))
 
     record = {
-        "binary": os.path.relpath(binary, REPO_ROOT).replace(os.sep, "/"),
+        "binary": display_path(binary),
         "protocol_version": None,
         "calls": [],
         "checks": {},
@@ -679,6 +703,15 @@ def main():
             },
         )
         record["protocol_version"] = init.get("protocolVersion")
+        record["checks"]["protocol_version_matches_server"] = (
+            record["protocol_version"] == EXPECTED_PROTOCOL_VERSION
+        )
+        if not record["checks"]["protocol_version_matches_server"]:
+            passed = False
+            log(
+                "FAIL protocolVersion %r, expected %r"
+                % (record["protocol_version"], EXPECTED_PROTOCOL_VERSION)
+            )
         client.notify("notifications/initialized")
 
         listing = client.request("tools/list", {})
