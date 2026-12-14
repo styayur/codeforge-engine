@@ -38,7 +38,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::path::path_within;
+use crate::path::{path_might_be_within, path_within};
 
 /// Sentinel in a trusted program set that authorizes any program.
 pub const ANY_PROGRAM: &str = "*";
@@ -207,8 +207,13 @@ impl Grant {
         // Defense in depth: a file that lives inside the repository being
         // analyzed is repository content no matter what `CODEFORGE_POLICY_FILE`
         // says, so it may never carry authority over that repository.
+        //
+        // This check has to fail closed, so it uses the conservative predicate:
+        // `canonicalize` cannot resolve a document that does not exist yet, and a
+        // strict comparison would then report an in-workspace document as outside
+        // the canonicalized root and hand that document authority.
         if let GrantSource::TrustedFile(path) = &self.source
-            && path_within(root, &canonical_root(path))
+            && path_might_be_within(root, &canonical_root(path))
         {
             return false;
         }
@@ -1109,15 +1114,19 @@ mod tests {
         assert_eq!(decision.program_scope, ProgramScope::Any);
     }
 
+    /// A trusted document lives **outside** the workspace it authorizes; the grant
+    /// binds to that one workspace, opens only the listed levels and programs, and
+    /// names its source for evidence.
     #[test]
     fn trusted_document_binds_workspaces_levels_and_programs() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let host = tempfile::tempdir().expect("host tempdir");
         let body = format!(
             "[[grant]]\nworkspace = '{}'\nlevels = [\"write\", \"execute\"]\n\
              programs = [\"cargo\", \"git\"]\n",
-            dir.path().to_string_lossy()
+            workspace.path().to_string_lossy()
         );
-        let path = dir.path().join("outside.toml");
+        let path = host.path().join("trusted.toml");
         let authorization = Authorization::from_trusted_toml(&body, &path).expect("parse");
         assert_eq!(authorization.grants().len(), 1);
         let grant = &authorization.grants()[0];
@@ -1126,21 +1135,51 @@ mod tests {
         assert!(grant.programs().contains("git"));
         let engine = PolicyEngine::with_authorization(authorization);
         engine
-            .require(dir.path(), PermissionLevel::Execute, Some("git"))
+            .require(workspace.path(), PermissionLevel::Execute, Some("git"))
             .expect("listed program");
         assert_eq!(
             engine
-                .require(dir.path(), PermissionLevel::Execute, Some("curl"))
+                .require(workspace.path(), PermissionLevel::Execute, Some("curl"))
                 .expect_err("unlisted")
                 .code,
             "CF_POLICY_COMMAND_DENIED"
         );
         assert_eq!(
             engine
-                .explain(dir.path(), PermissionLevel::Execute, None)
+                .explain(workspace.path(), PermissionLevel::Execute, None)
                 .grant_sources,
             vec![format!("trusted-file:{}", path.display())]
         );
+    }
+
+    /// A document inside the workspace it authorizes carries no authority even
+    /// when `canonicalize` cannot resolve it. A deleted document, or one under a
+    /// parent that was never created, falls back to a plain spelling that the
+    /// strict comparison places outside the canonicalized root — which would hand
+    /// the grant authority over the very repository the document sits in.
+    #[test]
+    fn unresolvable_document_inside_the_workspace_carries_no_authority() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let path = workspace.path().join("nested").join("trusted.toml");
+        let body = format!(
+            "[[grant]]\nworkspace = '{}'\nlevels = [\"write\", \"execute\"]\n\
+             programs = [\"cargo\", \"git\"]\n",
+            workspace.path().to_string_lossy()
+        );
+        let authorization = Authorization::from_trusted_toml(&body, &path).expect("parse");
+        assert_eq!(authorization.grants().len(), 1);
+        let engine = PolicyEngine::with_authorization(authorization);
+        for level in [PermissionLevel::Write, PermissionLevel::Execute] {
+            for program in [None, Some("git"), Some("cargo")] {
+                let decision = engine.explain(workspace.path(), level, program);
+                assert!(
+                    !decision.allowed,
+                    "a document inside the workspace must not authorize {} (program={program:?})",
+                    level.label()
+                );
+                assert_eq!(decision.reason, DecisionReason::NotGranted);
+            }
+        }
     }
 
     #[test]

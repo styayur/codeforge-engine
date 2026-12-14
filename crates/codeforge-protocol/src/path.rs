@@ -55,6 +55,38 @@ fn reserved_component_stem(name: &OsStr) -> Option<String> {
 /// normalizing, so it fails closed: callers are expected to pass canonicalized
 /// paths, and an unnormalized one is treated as outside the boundary.
 pub fn path_within(root: &Path, path: &Path) -> bool {
+    components_within(root, path, PrefixSpelling::Strict)
+}
+
+/// Conservative variant of [`path_within`] for boundaries where reporting a path
+/// as *outside* would **open** access instead of closing it.
+///
+/// The only difference is that the Windows verbatim (`\\?\`) and plain spellings
+/// of one location count as the same. A caller that canonicalized its root but
+/// holds a document path `canonicalize` could not resolve — the file does not
+/// exist yet — would otherwise be told the document lies outside a root that
+/// plainly contains it. Every other rejection still holds: `..`, sibling
+/// directories that merely share a string prefix, and ancestors are all reported
+/// as outside.
+///
+/// The strict comparison stays fail-closed for grant matching (ADR-0006 records
+/// that an uncanonicalized workspace authorizes nothing), so this predicate
+/// exists solely where a false negative would grant authority rather than deny
+/// it, such as treating a trusted document inside the analyzed workspace as
+/// repository content.
+pub fn path_might_be_within(root: &Path, path: &Path) -> bool {
+    components_within(root, path, PrefixSpelling::AnyForm)
+}
+
+#[derive(Clone, Copy)]
+enum PrefixSpelling {
+    /// Only identically spelled prefixes match.
+    Strict,
+    /// Verbatim and plain spellings of one location match.
+    AnyForm,
+}
+
+fn components_within(root: &Path, path: &Path, spelling: PrefixSpelling) -> bool {
     let path_components = significant_components(path);
     if path_components
         .iter()
@@ -67,7 +99,7 @@ pub fn path_within(root: &Path, path: &Path) -> bool {
         match root_components.next() {
             None => return true,
             Some(ancestor) => {
-                if !component_eq(&ancestor, component) {
+                if !component_eq(&ancestor, component, spelling) {
                     return false;
                 }
             }
@@ -84,9 +116,11 @@ fn significant_components(path: &Path) -> Vec<Component<'_>> {
         .collect()
 }
 
-fn component_eq(left: &Component<'_>, right: &Component<'_>) -> bool {
+fn component_eq(left: &Component<'_>, right: &Component<'_>, spelling: PrefixSpelling) -> bool {
     match (left, right) {
-        (Component::Prefix(left), Component::Prefix(right)) => prefix_eq(left.kind(), right.kind()),
+        (Component::Prefix(left), Component::Prefix(right)) => {
+            prefix_eq(left.kind(), right.kind(), spelling)
+        }
         (Component::RootDir, Component::RootDir) => true,
         (Component::CurDir, Component::CurDir) => true,
         (Component::ParentDir, Component::ParentDir) => true,
@@ -95,14 +129,23 @@ fn component_eq(left: &Component<'_>, right: &Component<'_>) -> bool {
     }
 }
 
-/// Drive-letter and UNC-host spelling are case-insensitive on Windows, and a
-/// verbatim (`\\?\`) prefix denotes the same location as its plain form once the
-/// path has been canonicalized.
-fn prefix_eq(left: std::path::Prefix<'_>, right: std::path::Prefix<'_>) -> bool {
+/// Drive-letter and UNC-host spelling are case-insensitive on Windows.
+///
+/// Under [`PrefixSpelling::Strict`] a verbatim (`\\?\`) prefix never matches the
+/// plain spelling of the same drive, so an uncanonicalized path stays outside a
+/// canonicalized root. Under [`PrefixSpelling::AnyForm`] both are reduced to the
+/// plain spelling first, because they denote one location once the path has been
+/// canonicalized.
+fn prefix_eq(
+    left: std::path::Prefix<'_>,
+    right: std::path::Prefix<'_>,
+    spelling: PrefixSpelling,
+) -> bool {
     use std::path::Prefix;
-    if left == right {
-        return true;
-    }
+    let (left, right) = match spelling {
+        PrefixSpelling::Strict => (left, right),
+        PrefixSpelling::AnyForm => (plain_form(left), plain_form(right)),
+    };
     match (left, right) {
         (Prefix::Disk(a), Prefix::Disk(b)) | (Prefix::VerbatimDisk(a), Prefix::VerbatimDisk(b)) => {
             a.eq_ignore_ascii_case(&b)
@@ -112,6 +155,15 @@ fn prefix_eq(left: std::path::Prefix<'_>, right: std::path::Prefix<'_>) -> bool 
             os_eq(sa, sb) && os_eq(ca, cb)
         }
         _ => false,
+    }
+}
+
+fn plain_form(prefix: std::path::Prefix<'_>) -> std::path::Prefix<'_> {
+    use std::path::Prefix;
+    match prefix {
+        Prefix::VerbatimDisk(drive) => Prefix::Disk(drive),
+        Prefix::VerbatimUNC(server, share) => Prefix::UNC(server, share),
+        other => other,
     }
 }
 
@@ -129,7 +181,7 @@ fn os_eq(left: &OsStr, right: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{path_within, windows_reserved_device_name};
+    use super::{path_might_be_within, path_within, windows_reserved_device_name};
     use std::path::Path;
 
     #[test]
@@ -144,6 +196,62 @@ mod tests {
         assert!(!path_within(Path::new("/ws"), Path::new("/other/src")));
         let escaped = Path::new("/ws").join("..").join("other").join("x");
         assert!(!path_within(Path::new("/ws"), &escaped));
+    }
+
+    #[test]
+    fn conservative_containment_rejects_everything_strict_rejects() {
+        assert!(path_might_be_within(Path::new("/ws"), Path::new("/ws")));
+        assert!(path_might_be_within(
+            Path::new("/ws"),
+            Path::new("/ws/src/main.rs")
+        ));
+        assert!(
+            !path_might_be_within(Path::new("/ws"), Path::new("/ws-evil")),
+            "a sibling that only shares a string prefix is not inside the root"
+        );
+        assert!(!path_might_be_within(
+            Path::new("/ws/src"),
+            Path::new("/ws")
+        ));
+        assert!(!path_might_be_within(
+            Path::new("/ws"),
+            Path::new("/other/src")
+        ));
+        let escaped = Path::new("/ws").join("..").join("other").join("x");
+        assert!(!path_might_be_within(Path::new("/ws"), &escaped));
+    }
+
+    /// The strict comparison stays fail-closed for grant matching (ADR-0006), so
+    /// the two predicates must differ on prefix spelling and on nothing else.
+    #[cfg(windows)]
+    #[test]
+    fn only_prefix_spelling_differs_between_the_two_predicates() {
+        let canonical_root = Path::new(r"\\?\D:\ws");
+        let plain_document = Path::new(r"D:\ws\trusted.toml");
+        assert!(
+            path_might_be_within(canonical_root, plain_document),
+            "a document the root plainly contains must be reported as inside it"
+        );
+        assert!(
+            !path_within(canonical_root, plain_document),
+            "strict comparison keeps failing closed on mixed spelling"
+        );
+        assert!(path_within(
+            canonical_root,
+            Path::new(r"\\?\D:\ws\trusted.toml")
+        ));
+        assert!(
+            !path_might_be_within(canonical_root, Path::new(r"\\?\D:\ws-evil\x")),
+            "the conservative predicate must still reject sibling directories"
+        );
+        assert!(path_might_be_within(
+            Path::new(r"\\?\UNC\host\share"),
+            Path::new(r"\\host\share\src\x.rs")
+        ));
+        assert!(!path_might_be_within(
+            Path::new(r"\\?\D:\ws"),
+            Path::new(r"E:\ws\trusted.toml")
+        ));
     }
 
     #[test]

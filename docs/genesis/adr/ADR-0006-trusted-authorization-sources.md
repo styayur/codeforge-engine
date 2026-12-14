@@ -19,6 +19,7 @@ ADR-0004 把授权来源留成待决策项 D-01。G1 复核发现此前的实现
 1. **信任方向单一化。** 生效权限只来自可信来源，按优先级合成：宿主会话环境（`CODEFORGE_ALLOW_WRITE/_EXECUTE/_PUBLISH`、`CODEFORGE_ALLOW_PROGRAMS`、`CODEFORGE_GRANT_WORKSPACES`）、仓库外的可信配置文件（`$CODEFORGE_POLICY_FILE` 或平台配置目录下的 `codeforge/policy.toml`）、嵌入宿主以 API 注入的 `Authorization`。仓库内 `.codeforge/policy.toml` 一律不再授予 `Write`/`Execute`/`Publish`，只作为**限制层**读取。
 2. **仓库提权可见但无效。** 解析仓库策略时收集被忽略的自 grant，写入 `PolicyDecision.ignored_self_grants`，供日志与证据引用；不静默丢弃。
 3. **可信授权必须绑定工作区。** `Grant.workspaces` 经 `canonicalize` 后用组件级前缀判定（`codeforge-protocol::path::path_within`）：区分大小写按平台语义、拒绝 `..`、拒绝只共享字符串前缀的兄弟目录。未绑定工作区的 grant 视为会话级，只在环境来源允许，可信文件若落在被判定 root 之内则视为无效（等同仓库内容）。**三种来源一律在构造 `Grant` 时规范化**（`Grant::new`、可信文件解析、会话环境各自调用 `canonical_root`）：`path_within` 的 `prefix_eq` 只比较同形态前缀，`\\?\` 逐字拼写与普通 `D:\` 拼写**不**视为等价，因此未规范化的工作区在 Windows 上失败即关闭。G1 实测到该约束的真实后果——会话环境 grant 曾用结构体字面量绕过 `Grant::new` 的规范化，使 `CODEFORGE_GRANT_WORKSPACES` 永远匹配不上已规范化的 root（详见「验证」末行）。
+   **两个判定方向必须分开（2026-12-14 修订）。** 「工作区是否匹配」失败即关闭是正确的：`path_within` 返回 `false` 等于拒绝授权。但「可信文件是否落在被判定 root 之内」返回 `false` 的含义相反——它表示该文件不是仓库内容，于是 grant **取得**授权；同一套严格拼写规则在这里是失败即**打开**。因此该判据改用保守谓词 `path_might_be_within`：唯一差别是把 `\\?\` 逐字拼写与普通拼写视为同一位置（`canonicalize` 无法解析尚未存在或已被删除的文档时会回落到普通拼写），其余拒绝（`..`、只共享字符串前缀的兄弟目录、祖先路径、异盘符）全部保留。**grant 的工作区匹配仍用严格谓词**，本条原决策不变，授权强度未放松。
 4. **Execute 拆成两问。**
    - 等级问句：`require(root, Execute, None)` —— 只回答“这个工作区是否允许执行任何外部程序”，由工具入口（MCP `verification_run`、`diagnostics_run --include-external`、CLI）使用。
    - 程序问句：`require(root, Execute, Some(program))` —— 等级 ∧ 主机允许列表 ∧ 仓库收窄，由 spawn 前的 `VerificationPipeline::run_command` 使用。
@@ -56,6 +57,8 @@ ADR-0004 把授权来源留成待决策项 D-01。G1 复核发现此前的实现
 | 所有外部程序一律 `Execute` 级 | 只读检索需要执行授权，默认不可用，实际鼓励用户放宽 |
 | 在 `run_command` 内直接读环境而不接收 `Authorization` | 无法支持宿主注入与测试隔离，且判定与执行可能来自不同快照 |
 | 用官方 MCP SDK 承担授权判定 | SDK 不管权限模型；提权面仍在引擎侧 |
+| 让 `prefix_eq` 全局把逐字与普通拼写视为等价 | 会同时放松 grant 的工作区匹配：目标目录创建前下发的授权会在目录出现后自动生效，撤销本条「失败即关闭」。保守谓词只作用于仓库内容判据，不触碰授权强度 |
+| 在 `applies_to` 里先 `canonicalize` 文档的父目录再拼接文件名 | 父目录同样可能不存在（删除、未创建、junction 改向），回落时仍失败即打开；显式保守谓词让「无法判定即视为仓库内容」成为可读、可测的契约 |
 
 ## 验证
 
@@ -70,11 +73,46 @@ ADR-0004 把授权来源留成待决策项 D-01。G1 复核发现此前的实现
 | 拒绝发生在副作用之前 | `tools.rs::repository_policy_cannot_escalate_the_tool_surface`、`change_apply_short_circuits_on_cancelled_token` | 拒绝后回读源文件哈希不变 |
 | 通用等级闸门不被允许列表提前否决 | `policy.rs::generic_execute_gate_is_not_rejected_by_the_program_list` | `Some(None)` 通过、非列表程序仍拒 |
 | 会话环境授权在真实 stdio 子进程上生效 | `codeforge-mcp/tests/stdio_cancellation.rs::cancelling_a_running_tool_call_over_stdio_terminates_it_and_keeps_serving` | 子进程仅靠 `CODEFORGE_ALLOW_EXECUTE`/`_PROGRAMS`/`_GRANT_WORKSPACES` 完成握手与 `verification_run`，不再返回 `CF_POLICY_DENIED` |
+| 工作区内的可信文档不取得授权（含无法解析的情形） | `policy.rs::unresolvable_document_inside_the_workspace_carries_no_authority` | Write/Execute × {`None`, `git`, `cargo`} 全部 `NotGranted`；换回严格判据后该测试在 Windows 上失败（实测，见修订记录） |
+| 严格与保守谓词只差前缀拼写 | `path.rs::only_prefix_spelling_differs_between_the_two_predicates`（`#[cfg(windows)]`） | 混合拼写：保守 `true`／严格 `false`；同形态两者 `true`；兄弟目录与异盘符两者 `false`；`\\?\UNC\` 与普通 UNC 等价 |
+| 保守谓词保留其余全部拒绝 | `path.rs::conservative_containment_rejects_everything_strict_rejects` | 兄弟目录、祖先路径、`..`、异根全部 `false` |
+
+## 修订记录：平台不对称缺陷（2026-12-14）
+
+远端 CI 在分支 head `ea8dd55` 的 ubuntu-latest 上失败（run `49273322560`，步骤「Rust tests and language fixtures」）：`policy::tests::trusted_document_binds_workspaces_levels_and_programs` 于 `policy.rs:1130` panic，`CF_POLICY_DENIED` / "no trusted grant opens execute for /tmp/.tmpFG83WN"；同一 run 的 windows-latest 与 MSRV job 通过。head `69a02e9` 复现同一失败（run `49281945450`，ubuntu job `151626760574`，`policy.rs:1130:14`，"no trusted grant opens execute for /tmp/.tmpBhv4WP"，`test result: FAILED. 22 passed; 1 failed`），同 run **windows-latest success**、MSRV success，且 Windows 日志显式为 `test policy::tests::trusted_document_binds_workspaces_levels_and_programs ... ok`——平台不对称在真实 runner 上确证，不只是本机推断。
+
+根因是**测试夹具与产品判据互相矛盾**，且矛盾只在一种拼写形态下暴露：
+
+- 夹具把可信文档写到 `dir.path().join("outside.toml")`——即**它所授权的工作区之内**，与文件名 `outside.toml` 和决策 3 的仓库内容规则相反；而且从未真正落盘。
+- ubuntu 上两侧都是普通拼写，`path_within` 正确判定「文档在 root 之内」，规则生效，grant 被拒 ⇒ 测试失败（**产品行为是正确的**）。
+- Windows 上 `canonicalize(workspace)` 返回 `\\?\D:\...` 逐字形态，文档因不存在而走 `normalize_fallback` 得到普通形态 `D:\...`，严格 `prefix_eq` 判定「不在之内」⇒ 规则**静默不生效**，grant 取得授权 ⇒ 测试通过。
+
+也就是说：这条测试在本仓唯一发布 Windows 安装器的平台上，是靠着一条没有生效的安全规则通过的。本机探针实测（复用同一套 `canonical_root`/`path_within` 逻辑）：
+
+```text
+workspace canonical   = \\?\D:\temp\user\wscheck
+document canonicalize = Err(NotFound)
+canonical_root(doc)   = D:\temp\user\wscheck\outside.toml
+path_within(ws, doc)  = false        <-- 文档确实在 ws 之内
+```
+
+修复（不放松任何授权强度）：
+
+| 变更 | 位置 |
+|---|---|
+| 夹具改用第二个 tempdir 存放可信文档，使其真正位于被授权工作区之外 | `policy.rs::trusted_document_binds_workspaces_levels_and_programs` |
+| 新增测试覆盖「文档在工作区之内」，并刻意使用**无法解析**的路径（父目录未创建）以暴露回落形态 | `policy.rs::unresolvable_document_inside_the_workspace_carries_no_authority` |
+| `applies_to` 的仓库内容判据改用保守谓词 `path_might_be_within` | `policy.rs:206-220` |
+| 保守谓词与严格谓词只差前缀拼写，由单测分别锁定 | `path.rs` |
+
+负载性验证：把 `applies_to` 临时改回严格 `path_within` 后，新测试在 Windows 上失败，断言消息为 "a document inside the workspace must not authorize write (program=None)"——证明严格判据下工作区内的文档确实能取得 Write 授权。改回保守谓词后全绿。
 
 ## 未验证
 
 - 未实测 Windows 上“可信文件放在工作区内被符号链接指向外部”的组合判定；仅验证了普通路径与 root 内文件两种情形。
 - 未在远端 CI（Linux/macOS/Windows runner）验证环境授权与真实 `cargo`/`rustc` 程序名差异下的允许列表。
-- `prefix_eq` **不**把 `\\?\` 逐字前缀与普通 `D:\` 拼写视为等价（有意的失败即关闭）。后果：授权若在目标目录创建前下发，`canonicalize` 回落到非逐字拼写，即使目录随后出现也会被拒绝；宿主应在目录存在后下发授权。真实 UNC/junction/符号链接改向的组合判定仍未在 Windows 上验证。
+- 严格谓词 `path_within`/`prefix_eq` **仍不**把 `\\?\` 逐字前缀与普通 `D:\` 拼写视为等价（有意的失败即关闭，2026-12-14 修订后保持不变）。后果：grant 的工作区匹配若在授权下发时目标目录尚不存在，`canonicalize` 回落到非逐字拼写，即使目录随后出现也会被拒绝；宿主应在目录存在后下发授权。仓库内容判据已改用保守谓词，不再受该回落影响。
+- 真实 UNC/junction/符号链接改向的组合判定仍未在 Windows 上实测；`\\?\UNC\` 与普通 UNC 的等价性只有单测（手工构造的前缀对象），未在真实共享目录上验证。
+- 保守谓词的 Windows 单测带 `#[cfg(windows)]`，因此**不在 Linux/macOS CI 上运行**：非 Windows 平台的路径解析不产生前缀组件，该差异无法跨平台断言。Linux 侧由 `unresolvable_document_inside_the_workspace_carries_no_authority` 覆盖同一安全性质（该测试在修复前的 ubuntu CI 上即失败，修复后须继续通过）。
 - CLI `benchmark`、fleet 沙箱执行、`apps/desktop` 侧仍未挂 `policy_root`；PB-07 收敛。
 - 未评估既有用户仓库中 `.codeforge/policy.toml` 自 grant 的实际使用面，收紧后的影响范围仅有代码层面判断。
