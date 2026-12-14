@@ -5,7 +5,7 @@
 //! rejects the same dangerous names without duplicating the logic.
 
 use std::ffi::OsStr;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// Returns the first Windows reserved device name (Win32 file namespace) found
 /// among the normal path components, if any. On Windows a component whose stem
@@ -179,10 +179,272 @@ fn os_eq(left: &OsStr, right: &OsStr) -> bool {
     }
 }
 
+/// Why a path could not be bound into a workspace.
+///
+/// Kept separate from each crate's error type so the boundary rule has one
+/// vocabulary; `codeforge-workspace` and `codeforge-transform` map it onto the
+/// error kinds their public APIs already publish.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PathBoundary {
+    /// Names something outside the root: an absolute path, a `..` component, or a
+    /// resolved location that is not underneath the root.
+    #[error("path escapes the workspace: {0:?}")]
+    Outside(PathBuf),
+    /// Not a usable relative target: empty, a `.` component, or a component the
+    /// host filesystem cannot represent.
+    #[error("not a usable workspace-relative path: {0:?}")]
+    InvalidRelative(PathBuf),
+    #[error("path uses a Windows reserved device name ({name}): {path:?}")]
+    ReservedName { name: String, path: PathBuf },
+    /// The target could not be resolved at all, so containment is unknowable.
+    #[error("path cannot be resolved inside the workspace: {path:?} ({reason})")]
+    Unresolvable { path: PathBuf, reason: String },
+}
+
+/// Rejects a Windows reserved device name only where it is actually dangerous.
+///
+/// On Windows such a name resolves to a device rather than a file, so the write
+/// must be blocked; on Unix the same names are ordinary files and must stay
+/// writable. The detector still runs on non-Windows builds with the result
+/// discarded, so the platform-independent rule stays compiled and exercised on
+/// every host rather than only on the Windows runner.
+fn enforce_reserved_names(path: &Path) -> Result<(), PathBoundary> {
+    // Deliberately Windows-only: on unix `CON` and `com1.c` are ordinary, legal
+    // filenames, and rejecting them would remove the ability to write them.
+    #[cfg(windows)]
+    {
+        if let Some(name) = windows_reserved_device_name(path) {
+            return Err(PathBoundary::ReservedName {
+                name,
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// A validated workspace-relative path: a non-empty sequence of ordinary
+/// component names, with no root, prefix and no `..` (ADR-0013 decision 5).
+///
+/// This is the type for text that arrives from an untrusted document — a history
+/// record, an evidence manifest, a cache entry. Validation happens once, in
+/// [`RelativePath::parse`], so every later use is known to be lexical, relative,
+/// and free of the traversal components that make containment unjudgeable.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelativePath {
+    components: Vec<std::ffi::OsString>,
+}
+
+impl RelativePath {
+    /// Parses `path` as a workspace-relative target.
+    ///
+    /// Absolute input is reported as [`PathBoundary::Outside`] rather than as a
+    /// syntax error: a caller that expected a relative name and received
+    /// `E:\other\x.rs` is being told about an escape, not about grammar.
+    pub fn parse(path: &Path) -> Result<Self, PathBoundary> {
+        enforce_reserved_names(path)?;
+        let mut components = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(name) => {
+                    let text = name.to_string_lossy();
+                    // A NUL cannot reach the filesystem through `std`, and `:` is
+                    // either an alternate-data-stream separator or a drive residue
+                    // on Windows. On Unix `:` is an ordinary filename character, so
+                    // rejecting it there would refuse real files for no gain.
+                    let rejected = text.contains('\0') || (cfg!(windows) && text.contains(':'));
+                    if rejected {
+                        return Err(PathBoundary::InvalidRelative(path.to_path_buf()));
+                    }
+                    components.push(name.to_os_string());
+                }
+                Component::ParentDir | Component::Prefix(_) | Component::RootDir => {
+                    return Err(PathBoundary::Outside(path.to_path_buf()));
+                }
+                // `Path::components` already drops interior `.`, so a leading one is
+                // treated the same way rather than becoming a new rejection.
+                Component::CurDir => continue,
+            }
+        }
+        if components.is_empty() {
+            return Err(PathBoundary::InvalidRelative(path.to_path_buf()));
+        }
+        Ok(Self { components })
+    }
+
+    /// The validated component names, in order.
+    pub fn components(&self) -> &[std::ffi::OsString] {
+        &self.components
+    }
+
+    /// The target expressed with the host separator, for joining onto a root.
+    pub fn to_pathbuf(&self) -> PathBuf {
+        self.components.iter().collect()
+    }
+}
+
+impl std::fmt::Debug for RelativePath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("RelativePath")
+            .field(&self.to_pathbuf())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for RelativePath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.to_pathbuf().display())
+    }
+}
+
+/// Serializes as the plain string the field used to hold, so on-disk JSON and
+/// MCP wire formats stay byte-for-byte identical (ADR-0013 decision 5).
+impl serde::Serialize for RelativePath {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_pathbuf().to_string_lossy())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RelativePath {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(Path::new(&text)).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Strips `root` from `path` and returns the remainder as a validated relative
+/// path. `None` means either that `path` is not underneath `root` or that it
+/// **is** `root`, which has no relative form.
+///
+/// Single implementation of the "relative form of a workspace path" rule,
+/// replacing the per-crate copies in `codeforge-workspace` and
+/// `codeforge-transform` (ADR-0013 decision 2).
+pub fn relative_within(root: &Path, path: &Path) -> Option<RelativePath> {
+    if !path_within(root, path) {
+        return None;
+    }
+    let depth = significant_components(root).len();
+    let mut tail = PathBuf::new();
+    for component in significant_components(path).into_iter().skip(depth) {
+        match component {
+            Component::Normal(name) => tail.push(name),
+            _ => return None,
+        }
+    }
+    RelativePath::parse(&tail).ok()
+}
+
+/// A path that has been shown to live inside one specific workspace root.
+///
+/// The point of this type is not to wrap `PathBuf`, it is to make the boundary
+/// decision visible in a signature: a function that takes `&WorkspacePath`
+/// cannot be handed a path that nobody checked (ADR-0013 decision 3).
+///
+/// There is exactly one way to build it — [`WorkspacePath::bind`] — and it
+/// deliberately has no `From<PathBuf>`, `FromStr`, `Deserialize`, public fields
+/// or `Deref<Target = Path>`. `Deref` in particular would let any caller
+/// `join()` its way back to a bare `PathBuf` and reduce "unforgeable" to a
+/// convention.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WorkspacePath {
+    root: PathBuf,
+    absolute: PathBuf,
+    relative: Option<RelativePath>,
+}
+
+impl WorkspacePath {
+    /// Resolves `candidate` against `root` and proves it is inside.
+    ///
+    /// Order matters and is the order `WorkspaceManager::resolve_checked` already
+    /// used: reject a reserved device name, join relative input onto the root,
+    /// canonicalize (so symlinks and `..` are settled by the OS rather than by us),
+    /// then re-check containment on the resolved value. A path that cannot be
+    /// resolved is reported as [`PathBoundary::Unresolvable`] rather than as
+    /// inside or outside — containment is unknowable without it.
+    pub fn bind(root: &Path, candidate: &Path) -> Result<Self, PathBoundary> {
+        enforce_reserved_names(candidate)?;
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            root.join(candidate)
+        };
+        let absolute = joined
+            .canonicalize()
+            .map_err(|error| PathBoundary::Unresolvable {
+                path: candidate.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        if !path_within(root, &absolute) {
+            return Err(PathBoundary::Outside(candidate.to_path_buf()));
+        }
+        let relative = relative_within(root, &absolute);
+        Ok(Self {
+            root: root.to_path_buf(),
+            absolute,
+            relative,
+        })
+    }
+
+    /// Binds a target that does not exist yet, from already-validated text.
+    ///
+    /// Deliberately does **not** canonicalize: canonicalizing a path to be created
+    /// always fails, so using [`WorkspacePath::bind`] as the gate for a new
+    /// artifact would turn every normal write into a refusal (ADR-0013 decision 4).
+    /// What makes this safe at a write site is the combination with the checks the
+    /// writer already does — a link-ancestor walk, `create_new` on the temporary
+    /// file, a read-back comparison, then rename. It does not close the window
+    /// between binding and opening; that is ADR-0010's unresolved TOCTOU item, and
+    /// introducing this type does not claim otherwise.
+    pub fn bind_pending(root: &Path, relative: &RelativePath) -> Result<Self, PathBoundary> {
+        let absolute = root.join(relative.to_pathbuf());
+        if !path_within(root, &absolute) {
+            return Err(PathBoundary::Outside(relative.to_pathbuf()));
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            absolute,
+            relative: Some(relative.clone()),
+        })
+    }
+
+    /// The workspace root this path was bound against.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The resolved location inside [`WorkspacePath::root`].
+    pub fn absolute(&self) -> &Path {
+        &self.absolute
+    }
+
+    /// The location relative to the root. `None` only when this path **is** the
+    /// root, which has no relative form.
+    pub fn relative(&self) -> Option<&RelativePath> {
+        self.relative.as_ref()
+    }
+
+    pub fn is_workspace_root(&self) -> bool {
+        self.relative.is_none()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{path_might_be_within, path_within, windows_reserved_device_name};
-    use std::path::Path;
+    use super::{
+        PathBoundary, RelativePath, WorkspacePath, path_might_be_within, path_within,
+        relative_within, windows_reserved_device_name,
+    };
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn path_within_requires_component_boundaries() {
@@ -317,5 +579,195 @@ mod tests {
                 "unexpectedly flagged {safe:?} as a reserved device name"
             );
         }
+    }
+
+    #[test]
+    fn relative_path_accepts_only_ordinary_relative_components() {
+        let parsed = RelativePath::parse(Path::new("src/../x")).expect_err("`..` is not relative");
+        assert!(matches!(parsed, PathBoundary::Outside(_)));
+        for escaped in ["/etc/passwd", "../escape", "a/../b"] {
+            assert!(
+                matches!(
+                    RelativePath::parse(Path::new(escaped)),
+                    Err(PathBoundary::Outside(_))
+                ),
+                "{escaped:?} must be reported as an escape"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                matches!(
+                    RelativePath::parse(Path::new(r"C:\windows\notepad.exe")),
+                    Err(PathBoundary::Outside(_))
+                ),
+                "a drive-absolute path is an escape, not a relative target"
+            );
+        }
+        for empty in ["", "."] {
+            assert!(
+                matches!(
+                    RelativePath::parse(Path::new(empty)),
+                    Err(PathBoundary::InvalidRelative(_))
+                ),
+                "{empty:?} names the root, not a target"
+            );
+        }
+        // A `.` is a no-op in every position, so it is normalized away instead of
+        // turning a previously accepted target into a refusal.
+        for noisy in ["./src", "a/./b", "src/."] {
+            let parsed = RelativePath::parse(Path::new(noisy))
+                .unwrap_or_else(|error| panic!("{noisy:?} rejected: {error:?}"));
+            assert!(
+                !parsed.to_pathbuf().to_string_lossy().contains('.'),
+                "{noisy:?} kept a `.` component: {parsed:?}"
+            );
+        }
+        assert_eq!(
+            RelativePath::parse(Path::new("./src")).expect("parse"),
+            RelativePath::parse(Path::new("src")).expect("parse")
+        );
+        assert_eq!(
+            RelativePath::parse(Path::new(".codeforge/evidence/bundle.json"))
+                .expect("parse")
+                .to_pathbuf()
+                .to_string_lossy()
+                .replace('\\', "/"),
+            ".codeforge/evidence/bundle.json"
+        );
+    }
+
+    #[test]
+    fn relative_path_round_trips_as_the_plain_string() {
+        let relative = RelativePath::parse(Path::new("history/txn.json")).expect("parse");
+        let encoded = serde_json::to_string(&relative).expect("serialize");
+        assert_eq!(
+            encoded,
+            format!("{:?}", relative.to_pathbuf().to_string_lossy()),
+            "the JSON must look exactly like the PathBuf string this field used to hold"
+        );
+        let decoded: RelativePath = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, relative);
+        assert!(
+            serde_json::from_str::<RelativePath>("\"../outside\"").is_err(),
+            "deserialization must not be a way to smuggle a traversal in"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_path_rejects_reserved_names_and_colons_on_windows() {
+        assert!(matches!(
+            RelativePath::parse(Path::new("src/CON.txt")),
+            Err(PathBoundary::ReservedName { name, .. }) if name == "CON"
+        ));
+        assert!(matches!(
+            RelativePath::parse(Path::new("src/evil:stream")),
+            Err(PathBoundary::InvalidRelative(_))
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn relative_path_keeps_unix_legal_names_on_unix() {
+        // `CON` and `a:b` are ordinary filenames here; the reserved-name and colon
+        // rules are Windows-only, and refusing them on Unix would break real files.
+        assert!(RelativePath::parse(Path::new("src/com1.c")).is_ok());
+        assert!(RelativePath::parse(Path::new("src/a:b")).is_ok());
+        assert!(
+            RelativePath::parse(Path::new("src/NUL")).is_ok(),
+            "the reserved-name rule is enforced on Windows only"
+        );
+    }
+
+    #[test]
+    fn relative_within_strips_only_a_contained_path() {
+        let root = Path::new("/workspace");
+        assert_eq!(
+            relative_within(root, Path::new("/workspace/src/main.rs"))
+                .expect("relative")
+                .to_pathbuf()
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "src/main.rs"
+        );
+        assert!(
+            relative_within(root, Path::new("/workspace")).is_none(),
+            "the root itself has no relative form"
+        );
+        assert!(relative_within(root, Path::new("/workspace-evil/x")).is_none());
+        assert!(relative_within(root, Path::new("/other/x")).is_none());
+        assert!(
+            relative_within(root, Path::new("/workspace/../etc/x")).is_none(),
+            "a lexical `..` is never reported as inside"
+        );
+    }
+
+    #[test]
+    fn bind_requires_an_existing_target_inside_the_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("inside.txt"), "inside").expect("write");
+        std::fs::write(temp.path().join("outside.txt"), "outside").expect("write");
+        let root = root.canonicalize().expect("canonical root");
+
+        let bound = WorkspacePath::bind(&root, Path::new("inside.txt")).expect("bind");
+        assert_eq!(bound.absolute(), &root.join("inside.txt"));
+        assert_eq!(bound.root(), &root);
+        assert_eq!(
+            bound.relative().expect("relative").to_pathbuf(),
+            PathBuf::from("inside.txt")
+        );
+        assert_eq!(
+            WorkspacePath::bind(&root, &root.join("inside.txt")).expect("absolute bind"),
+            bound,
+            "an absolute spelling of the same file binds identically"
+        );
+
+        assert!(matches!(
+            WorkspacePath::bind(&root, Path::new("../outside.txt")),
+            Err(PathBoundary::Outside(_))
+        ));
+        assert!(matches!(
+            WorkspacePath::bind(
+                &root,
+                &temp
+                    .path()
+                    .join("outside.txt")
+                    .canonicalize()
+                    .expect("canon")
+            ),
+            Err(PathBoundary::Outside(_))
+        ));
+        assert!(
+            matches!(
+                WorkspacePath::bind(&root, &root.join("missing.txt")),
+                Err(PathBoundary::Unresolvable { .. })
+            ),
+            "an unresolvable target cannot be judged for containment"
+        );
+    }
+
+    #[test]
+    fn binding_the_root_yields_no_relative_form() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().canonicalize().expect("canonical root");
+        let bound = WorkspacePath::bind(&root, &root).expect("bind root");
+        assert!(bound.is_workspace_root());
+        assert_eq!(bound.absolute(), &root);
+    }
+
+    #[test]
+    fn bind_pending_resolves_without_touching_the_filesystem() {
+        let root = Path::new("/workspace");
+        let relative = RelativePath::parse(Path::new(".codeforge/evidence/new.json")).expect("rel");
+        let bound = WorkspacePath::bind_pending(root, &relative).expect("bind pending");
+        assert!(
+            !bound.absolute().exists(),
+            "a pending target is lexical by construction"
+        );
+        assert_eq!(bound.relative(), Some(&relative));
+        assert_eq!(bound.root(), root);
     }
 }

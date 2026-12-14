@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
+use codeforge_protocol::path::{PathBoundary, RelativePath, WorkspacePath};
 use codeforge_protocol::{
     BenchmarkResult, CancellationToken, FilePatch, Patch, TextEdit, TransactionFile,
     TransactionRecord, Transformation, VerificationResult,
@@ -56,7 +57,9 @@ pub enum TransformError {
 
 #[derive(Debug, Clone)]
 pub struct PreparedFile {
-    pub path: PathBuf,
+    /// The edit target, already proven to sit inside the transaction's workspace.
+    /// A write here has no source other than a bound path (ADR-0013).
+    pub path: WorkspacePath,
     pub relative_path: PathBuf,
     pub before: String,
     pub after: String,
@@ -79,6 +82,7 @@ pub struct ApplyOptions {
 #[derive(Debug, Clone)]
 pub struct TransactionManager {
     workspace_root: PathBuf,
+    root: WorkspacePath,
 }
 
 impl TransactionManager {
@@ -87,8 +91,12 @@ impl TransactionManager {
         if !root.is_dir() {
             return Err(TransformError::MissingWorkspace(root.to_path_buf()));
         }
+        let workspace_root = root.canonicalize()?;
+        let root = WorkspacePath::bind(&workspace_root, &workspace_root)
+            .map_err(|_| TransformError::MissingWorkspace(workspace_root.clone()))?;
         Ok(Self {
-            workspace_root: root.canonicalize()?,
+            workspace_root,
+            root,
         })
     }
 
@@ -96,7 +104,7 @@ impl TransactionManager {
         &self,
         transformations: &[Transformation],
     ) -> Result<PreparedChange, TransformError> {
-        let mut grouped = BTreeMap::<PathBuf, Vec<TextEdit>>::new();
+        let mut grouped = BTreeMap::<WorkspacePath, Vec<TextEdit>>::new();
         for transformation in transformations {
             for file_edit in &transformation.edits {
                 let path = self.resolve_and_validate(&file_edit.file)?;
@@ -111,9 +119,9 @@ impl TransactionManager {
         let mut file_patches = Vec::with_capacity(grouped.len());
         for (path, mut edits) in grouped {
             edits.sort_by_key(|edit| edit.range.start_byte);
-            validate_edits(&path, &edits)?;
-            let before = fs::read_to_string(&path)?;
-            let after = apply_edits(&path, &before, &edits)?;
+            validate_edits(path.absolute(), &edits)?;
+            let before = fs::read_to_string(path.absolute())?;
+            let after = apply_edits(path.absolute(), &before, &edits)?;
             let before_hash = hash_text(&before);
             let after_hash = hash_text(&after);
             let diff = TextDiff::from_lines(&before, &after);
@@ -126,7 +134,7 @@ impl TransactionManager {
                     ChangeTag::Equal => {}
                 }
             }
-            let relative_path = relative_to(&self.workspace_root, &path);
+            let relative_path = relative_form(&path);
             let unified_diff = diff
                 .unified_diff()
                 .header(
@@ -189,10 +197,10 @@ impl TransactionManager {
             return Err(TransformError::VerificationRejected);
         }
 
-        let _lock = acquire_lock(&self.workspace_root)?;
+        let _lock = acquire_lock(&self.root)?;
 
         for file in &prepared.files {
-            let current = fs::read_to_string(&file.path)?;
+            let current = fs::read_to_string(file.path.absolute())?;
             if hash_text(&current) != file.before_hash {
                 return Err(TransformError::StalePreview(file.relative_path.clone()));
             }
@@ -242,11 +250,11 @@ impl TransactionManager {
                 self.rollback(&transaction.id, prepared, &written);
                 return Err(TransformError::Cancelled(written.len()));
             }
-            if let Err(error) = fs::write(&file.path, &file.after) {
+            if let Err(error) = fs::write(file.path.absolute(), &file.after) {
                 self.rollback(&transaction.id, prepared, &written);
                 return Err(error.into());
             }
-            written.push(file.path.clone());
+            written.push(file.path.absolute().to_path_buf());
         }
         if options
             .cancellation
@@ -264,7 +272,7 @@ impl TransactionManager {
             let Some(original) = prepared
                 .files
                 .iter()
-                .find(|candidate| candidate.path == *written_path)
+                .find(|candidate| candidate.path.absolute() == written_path.as_path())
             else {
                 continue;
             };
@@ -280,12 +288,16 @@ impl TransactionManager {
     }
 
     pub fn undo(&self, transaction_id: &str) -> Result<TransactionRecord, TransformError> {
-        let _lock = acquire_lock(&self.workspace_root)?;
+        let _lock = acquire_lock(&self.root)?;
         let transaction = self.load_history(transaction_id)?;
-        let mut targets = Vec::<(PathBuf, TransactionFile)>::new();
+        let mut targets = Vec::<(WorkspacePath, TransactionFile)>::new();
         for file in &transaction.files {
+            // The write target comes from `.codeforge/history/*.json`, which is
+            // repository content rather than a caller argument, so it has to pass
+            // the same binding: a record pointing outside the workspace is refused
+            // here, not at the `fs::write` below.
             let path = self.resolve_and_validate(&file.path)?;
-            let current = fs::read_to_string(&path)?;
+            let current = fs::read_to_string(path.absolute())?;
             if hash_text(&current) != file.after_hash {
                 return Err(TransformError::UndoConflict(file.path.clone()));
             }
@@ -293,15 +305,17 @@ impl TransactionManager {
         }
         let mut restored = Vec::<PathBuf>::new();
         for (path, file) in &targets {
-            if let Err(error) = fs::write(path, &file.before) {
+            let target = path.absolute();
+            if let Err(error) = fs::write(target, &file.before) {
                 for (target_path, target_file) in targets.iter().rev() {
-                    if restored.contains(target_path) {
+                    let target_path = target_path.absolute();
+                    if restored.contains(&target_path.to_path_buf()) {
                         let _ = fs::write(target_path, &target_file.after);
                     }
                 }
                 return Err(error.into());
             }
-            restored.push(path.clone());
+            restored.push(target.to_path_buf());
         }
         fs::remove_file(self.history_path(transaction_id))?;
         Ok(transaction)
@@ -346,28 +360,26 @@ impl TransactionManager {
         self.history_dir().join(format!("{transaction_id}.json"))
     }
 
-    fn resolve_and_validate(&self, path: &Path) -> Result<PathBuf, TransformError> {
-        #[cfg(windows)]
-        {
-            if let Some(name) = codeforge_protocol::path::windows_reserved_device_name(path) {
-                return Err(TransformError::ReservedDeviceName {
-                    name,
-                    path: path.to_path_buf(),
-                });
+    /// Resolves `path` against the workspace and returns it only once containment
+    /// is proven. Same algorithm as every other surface (`codeforge-protocol::path`),
+    /// and the result is the bound type so `fs::write` has no other source.
+    fn resolve_and_validate(&self, path: &Path) -> Result<WorkspacePath, TransformError> {
+        WorkspacePath::bind(&self.workspace_root, path).map_err(|error| {
+            let escaped = |target: &Path| self.workspace_root.join(target);
+            match error {
+                // An unresolvable target stays reported as an escape rather than as
+                // missing: that is what this surface did before the controlled type
+                // existed, and callers map it onto `CF_PATH_ESCAPE`.
+                PathBoundary::Outside(target)
+                | PathBoundary::InvalidRelative(target)
+                | PathBoundary::Unresolvable { path: target, .. } => {
+                    TransformError::OutsideWorkspace(escaped(&target))
+                }
+                PathBoundary::ReservedName { name, path } => {
+                    TransformError::ReservedDeviceName { name, path }
+                }
             }
-        }
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.workspace_root.join(path)
-        };
-        let canonical = candidate
-            .canonicalize()
-            .map_err(|_| TransformError::OutsideWorkspace(candidate.to_path_buf()))?;
-        if !path_starts_with(&self.workspace_root, &canonical) {
-            return Err(TransformError::OutsideWorkspace(candidate));
-        }
-        Ok(canonical)
+        })
     }
 
     fn write_history(&self, transaction: &TransactionRecord) -> Result<(), TransformError> {
@@ -439,9 +451,9 @@ impl TransactionManager {
 /// outside the transaction path share a single owner. This keeps the transform
 /// call sites and the `WorkspaceBusy` error variant unchanged.
 fn acquire_lock(
-    workspace_root: &Path,
+    workspace: &WorkspacePath,
 ) -> Result<codeforge_workspace::WorkspaceLock, TransformError> {
-    codeforge_workspace::WorkspaceLock::acquire(workspace_root).map_err(transform_lock_error)
+    codeforge_workspace::WorkspaceLock::acquire(workspace).map_err(transform_lock_error)
 }
 
 fn transform_lock_error(error: codeforge_workspace::WorkspaceError) -> TransformError {
@@ -503,38 +515,15 @@ fn valid_transaction_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
-fn component_eq(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
-    #[cfg(windows)]
-    {
-        left.to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        left == right
-    }
-}
-
-fn path_starts_with(root: &Path, path: &Path) -> bool {
-    let mut path_components = path.components();
-    for root_comp in root.components() {
-        match path_components.next() {
-            Some(path_comp) if component_eq(root_comp.as_os_str(), path_comp.as_os_str()) => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-fn relative_to(root: &Path, path: &Path) -> PathBuf {
-    let mut path_components = path.components();
-    for root_comp in root.components() {
-        match path_components.next() {
-            Some(path_comp) if component_eq(root_comp.as_os_str(), path_comp.as_os_str()) => {}
-            _ => return path.to_path_buf(),
-        }
-    }
-    path_components.as_path().to_path_buf()
+/// The workspace-relative spelling a patch or history record should carry.
+///
+/// Falls back to the absolute path for the only case with no relative form, the
+/// workspace root itself, which is what the stripped-prefix helper this replaces
+/// did for anything it could not strip.
+fn relative_form(path: &WorkspacePath) -> PathBuf {
+    path.relative()
+        .map(RelativePath::to_pathbuf)
+        .unwrap_or_else(|| path.absolute().to_path_buf())
 }
 
 #[cfg(test)]
@@ -757,14 +746,13 @@ mod tests {
     fn workspace_lock_excludes_concurrent_holders_and_releases() {
         let temp = tempfile::tempdir().expect("tempdir");
         let manager = TransactionManager::new(temp.path()).expect("manager");
-        let root = manager.workspace_root.clone();
-        let lock = acquire_lock(&root).expect("first lock");
+        let lock = acquire_lock(&manager.root).expect("first lock");
         assert!(matches!(
-            acquire_lock(&root),
+            acquire_lock(&manager.root),
             Err(TransformError::WorkspaceBusy(_))
         ));
         drop(lock);
-        acquire_lock(&root).expect("re-acquire after release");
+        acquire_lock(&manager.root).expect("re-acquire after release");
     }
 
     #[test]
@@ -789,7 +777,7 @@ mod tests {
         );
         let manager = TransactionManager::new(temp.path()).expect("manager");
         let prepared = manager.preview(&[transformation]).expect("preview");
-        let lock = acquire_lock(&manager.workspace_root).expect("lock");
+        let lock = acquire_lock(&manager.root).expect("lock");
         let verification = VerificationResult {
             syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
             build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),

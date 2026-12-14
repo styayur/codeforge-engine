@@ -114,7 +114,7 @@ impl FleetConfig {
                 return Err(FleetError::MissingRepository(path));
             }
             let canonical = path.canonicalize()?;
-            if !canonical.starts_with(&self.resolved_workspace_root) {
+            if !codeforge_protocol::path::path_within(&self.resolved_workspace_root, &canonical) {
                 return Err(FleetError::RepositoryOutsideWorkspace(canonical));
             }
             let name = canonical

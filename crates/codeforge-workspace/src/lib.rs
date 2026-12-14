@@ -1,11 +1,17 @@
 //! Workspace discovery, language detection, file hashing, and lightweight indexing.
+//!
+//! Path containment is not decided here. Every entry point that accepts a caller
+//! supplied path resolves it into a [`WorkspacePath`] first
+//! ([`WorkspaceManager::bind`]), so a bare `PathBuf` cannot reach a read or write
+//! in this crate (ADR-0013).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::SystemTime;
 
+use codeforge_protocol::path::{PathBoundary, RelativePath, WorkspacePath, relative_within};
 use codeforge_protocol::{Language, LanguageStats, Result, WorkspaceSummary};
 use ignore::WalkBuilder;
 use sha2::{Digest, Sha256};
@@ -44,6 +50,8 @@ pub enum WorkspaceError {
     FileTooLarge { path: PathBuf, limit: u64 },
     #[error("path escapes the workspace: {0}")]
     OutsideWorkspace(PathBuf),
+    #[error("not a usable workspace-relative path: {0:?}")]
+    InvalidRelative(PathBuf),
     #[error("path uses a Windows reserved device name ({name}): {path:?}")]
     ReservedDeviceName { name: String, path: PathBuf },
     #[error("workspace is busy, another operation holds the lock: {0}")]
@@ -174,7 +182,7 @@ impl WorkspaceManager {
                 continue;
             }
             let path = entry.path();
-            let relative_path = self.relative(path);
+            let relative = relative_within(&self.root, path);
             let language = path
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -182,7 +190,7 @@ impl WorkspaceManager {
             if language.is_none() && !is_known_project_marker(path) {
                 continue;
             }
-            match self.file_record(path, relative_path, language) {
+            match self.file_record(path, relative.as_ref(), language) {
                 Ok(record) => {
                     records.insert(record.path.clone(), record);
                 }
@@ -202,54 +210,57 @@ impl WorkspaceManager {
     }
 
     pub fn refresh_file(&self, path: impl AsRef<Path>) -> Result<FileRecord, WorkspaceError> {
-        let absolute = self.resolve_checked(path)?;
-        let relative = self.relative(&absolute);
+        let binding = self.bind(path.as_ref())?;
+        let absolute = binding.absolute();
         let language = absolute
             .extension()
             .and_then(|ext| ext.to_str())
             .and_then(Language::from_extension);
-        let record = self.file_record(&absolute, relative, language)?;
+        let record = self.file_record(absolute, binding.relative(), language)?;
         if let Ok(mut cache) = self.records.write() {
-            cache.insert(absolute, record.clone());
+            cache.insert(absolute.to_path_buf(), record.clone());
         }
         Ok(record)
     }
 
     pub fn read_text(&self, path: impl AsRef<Path>) -> std::result::Result<String, WorkspaceError> {
-        let path = self.resolve_checked(path)?;
-        let metadata = fs::metadata(&path)?;
+        let binding = self.bind(path.as_ref())?;
+        let metadata = fs::metadata(binding.absolute())?;
         if metadata.len() > self.max_file_bytes {
             return Err(WorkspaceError::FileTooLarge {
-                path,
+                path: binding.absolute().to_path_buf(),
                 limit: self.max_file_bytes,
             });
         }
-        Ok(fs::read_to_string(path)?)
+        Ok(fs::read_to_string(binding.absolute())?)
     }
 
+    /// Resolves `path` and proves it lies inside this workspace, returning the
+    /// controlled type rather than a bare `PathBuf`.
     pub fn resolve_checked(
         &self,
         path: impl AsRef<Path>,
-    ) -> std::result::Result<PathBuf, WorkspaceError> {
-        let path = path.as_ref();
-        enforce_reserved_names(path)?;
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
-        };
-        let canonical = candidate
-            .canonicalize()
-            .map_err(|_| WorkspaceError::OutsideWorkspace(candidate.clone()))?;
-        if strip_prefix_components(&self.root, &canonical).is_none() {
-            return Err(WorkspaceError::OutsideWorkspace(candidate));
-        }
-        Ok(canonical)
+    ) -> std::result::Result<WorkspacePath, WorkspaceError> {
+        self.bind(path.as_ref())
+    }
+
+    /// The single way into [`WorkspacePath`] for this workspace.
+    pub fn bind(&self, path: &Path) -> std::result::Result<WorkspacePath, WorkspaceError> {
+        WorkspacePath::bind(&self.root, path).map_err(|error| boundary_error(&self.root, error))
+    }
+
+    /// This workspace's own root as a bound path, for the sinks that take the root
+    /// rather than a file (the workspace lock).
+    pub fn bound_root(&self) -> std::result::Result<WorkspacePath, WorkspaceError> {
+        let root = self.root.clone();
+        WorkspacePath::bind(&root, &root).map_err(|error| boundary_error(&self.root, error))
     }
 
     pub fn relative(&self, path: impl AsRef<Path>) -> PathBuf {
         let path = path.as_ref();
-        strip_prefix_components(&self.root, path).unwrap_or_else(|| path.to_path_buf())
+        relative_within(&self.root, path)
+            .map(|relative| relative.to_pathbuf())
+            .unwrap_or_else(|| path.to_path_buf())
     }
 
     pub fn set_max_file_bytes(&mut self, limit: u64) {
@@ -259,7 +270,7 @@ impl WorkspaceManager {
     fn file_record(
         &self,
         path: &Path,
-        relative_path: PathBuf,
+        relative: Option<&RelativePath>,
         language: Option<Language>,
     ) -> std::result::Result<FileRecord, WorkspaceError> {
         let metadata = fs::metadata(path)?;
@@ -272,7 +283,8 @@ impl WorkspaceManager {
         let bytes = fs::read(path)?;
         Ok(FileRecord {
             path: path.to_path_buf(),
-            relative_path,
+            relative_path: relative
+                .map_or_else(|| self.relative(path), |relative| relative.to_pathbuf()),
             language,
             size: metadata.len(),
             modified: metadata.modified().ok(),
@@ -281,103 +293,33 @@ impl WorkspaceManager {
     }
 }
 
+/// Translates the shared boundary verdict into this crate's published error kinds.
+///
+/// An unresolvable target stays reported as an escape rather than as missing: that
+/// is what this surface did before the type existed, and `codeforge-mcp` maps
+/// [`WorkspaceError::OutsideWorkspace`] onto `CF_PATH_ESCAPE`, so reclassifying it
+/// here would silently change what agents see for a path they were refused.
+fn boundary_error(root: &Path, error: PathBoundary) -> WorkspaceError {
+    let absolute = |path: PathBuf| -> PathBuf {
+        if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        }
+    };
+    match error {
+        PathBoundary::Outside(path) => WorkspaceError::OutsideWorkspace(absolute(path)),
+        PathBoundary::InvalidRelative(path) => WorkspaceError::InvalidRelative(absolute(path)),
+        PathBoundary::ReservedName { name, path } => {
+            WorkspaceError::ReservedDeviceName { name, path }
+        }
+        PathBoundary::Unresolvable { path, .. } => WorkspaceError::OutsideWorkspace(absolute(path)),
+    }
+}
+
 pub fn hash_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-pub fn hash_file(path: impl AsRef<Path>) -> std::io::Result<String> {
-    Ok(hash_bytes(&fs::read(path)?))
-}
-
-fn component_eq(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
-    #[cfg(windows)]
-    {
-        left.to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        left == right
-    }
-}
-
-/// Strips `root` from `path` component-wise. On Windows the comparison is
-/// case-insensitive so that a case-only mismatch cannot bypass the boundary.
-fn strip_prefix_components(root: &Path, path: &Path) -> Option<PathBuf> {
-    let mut path_components = path.components();
-    for root_comp in root.components() {
-        let path_comp = path_components.next()?;
-        if !component_eq(root_comp.as_os_str(), path_comp.as_os_str()) {
-            return None;
-        }
-    }
-    Some(path_components.as_path().to_path_buf())
-}
-
-/// Rejects a path that uses a Windows reserved device name, but only where it is
-/// actually dangerous. On Windows such a name resolves to a device, so the write
-/// must be blocked; on Unix the same names are ordinary files, so the check is a
-/// no-op there. The shared detector still runs on non-Windows builds (result
-/// discarded) so the platform-independent rule stays compiled and exercised on
-/// every host instead of only on the Windows CI runner.
-fn enforce_reserved_names(path: &Path) -> std::result::Result<(), WorkspaceError> {
-    #[cfg(windows)]
-    {
-        if let Some(name) = codeforge_protocol::path::windows_reserved_device_name(path) {
-            return Err(WorkspaceError::ReservedDeviceName {
-                name,
-                path: path.to_path_buf(),
-            });
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = codeforge_protocol::path::windows_reserved_device_name(path);
-    }
-    Ok(())
-}
-
-pub fn detect_languages(root: impl AsRef<Path>) -> std::io::Result<Vec<Language>> {
-    let root = root.as_ref();
-    let mut languages = HashSet::new();
-    if root.join("pyproject.toml").exists() || root.join("requirements.txt").exists() {
-        languages.insert(Language::Python);
-    }
-    if root.join("Cargo.toml").exists() {
-        languages.insert(Language::Rust);
-    }
-    if root.join("CMakeLists.txt").exists() || root.join("Makefile").exists() {
-        languages.insert(Language::C);
-    }
-    if root.join("package.json").exists() || root.join("tsconfig.json").exists() {
-        languages.insert(Language::JavaScript);
-        if root.join("tsconfig.json").exists() {
-            languages.insert(Language::TypeScript);
-        }
-    }
-    if root.join("pom.xml").exists()
-        || root.join("build.gradle").exists()
-        || root.join("build.gradle.kts").exists()
-    {
-        languages.insert(Language::Java);
-    }
-    if root.join("go.mod").exists() {
-        languages.insert(Language::Go);
-    }
-    if root.join("pubspec.yaml").exists() {
-        languages.insert(Language::Dart);
-    }
-    let manager =
-        WorkspaceManager::open(root).map_err(|error| std::io::Error::other(error.to_string()))?;
-    for record in manager.records() {
-        if let Some(language) = record.language {
-            languages.insert(language);
-        }
-    }
-    let mut ordered = languages.into_iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|language| language.as_str());
-    Ok(ordered)
 }
 
 fn discover_project_markers(root: &Path) -> Vec<String> {
@@ -461,12 +403,18 @@ mod tests {
             .resolve_checked(Path::new("inside.txt"))
             .expect("resolve");
         assert_eq!(
-            resolved,
+            resolved.absolute(),
             temp.path()
                 .canonicalize()
                 .expect("canon")
                 .join("inside.txt")
         );
+        assert_eq!(
+            resolved.relative().map(|relative| relative.to_pathbuf()),
+            Some(PathBuf::from("inside.txt")),
+            "the bound path carries the workspace-relative form the caller asked about"
+        );
+        assert_eq!(resolved.root(), &temp.path().canonicalize().expect("canon"));
         assert_eq!(manager.read_text("inside.txt").expect("read"), "inside");
     }
 
@@ -498,9 +446,13 @@ mod tests {
         assert_eq!(first.bytes, 7);
         assert_eq!(first.hash, hash_bytes(b"{\"a\":1}"));
         assert_eq!(
-            fs::read(&first.path).expect("read"),
+            fs::read(first.path.absolute()).expect("read"),
             b"{\"a\":1}",
             "the hash must describe bytes on disk, not the supplied buffer"
+        );
+        assert!(
+            first.path.root() == manager.root(),
+            "the written artifact is bound to this workspace, not to an arbitrary root"
         );
         assert_eq!(
             first.relative_path,
@@ -517,7 +469,10 @@ mod tests {
             .write_artifact(relative, b"{\"a\":2}")
             .expect("changed content");
         assert!(replaced.written);
-        assert_eq!(fs::read(&replaced.path).expect("read"), b"{\"a\":2}");
+        assert_eq!(
+            fs::read(replaced.path.absolute()).expect("read"),
+            b"{\"a\":2}"
+        );
     }
 
     #[test]
@@ -558,6 +513,103 @@ mod tests {
         assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
     }
 
+    /// The target validator is the same one `codeforge-protocol` uses, so the
+    /// names that cannot denote a file inside the workspace are refused before any
+    /// directory is created — and they keep the error kinds the MCP layer maps to
+    /// `CF_PATH_ESCAPE`.
+    #[test]
+    fn write_artifact_rejects_targets_that_cannot_name_a_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        for rejected in [Path::new("."), Path::new("")] {
+            let error = manager
+                .write_artifact(rejected, b"x")
+                .expect_err("{rejected:?} cannot name a workspace artifact");
+            assert!(
+                matches!(error, WorkspaceError::InvalidRelative(_)),
+                "{rejected:?} produced {error:?}"
+            );
+        }
+        // A `.` is a no-op for containment, so these targets are normalized rather
+        // than refused; the artifact must land at the normalized location.
+        for noisy in ["./noisy.json", "sub/./noisy.json"] {
+            let written = manager
+                .write_artifact(Path::new(noisy), b"x")
+                .unwrap_or_else(|error| panic!("{noisy:?} rejected: {error:?}"));
+            assert_eq!(
+                written.relative_path,
+                PathBuf::from(if noisy.starts_with("sub") {
+                    "sub/noisy.json"
+                } else {
+                    "noisy.json"
+                }),
+                "{noisy:?} resolved to {:?}",
+                written.relative_path
+            );
+        }
+        assert!(
+            !temp.path().join("x.json").exists(),
+            "a refused write must leave no artifact behind"
+        );
+    }
+
+    #[test]
+    fn resolve_checked_returns_a_path_bound_to_this_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(root.join("src")).expect("src");
+        fs::write(
+            root.join("src/main.rs"),
+            "fn main() {}
+",
+        )
+        .expect("write");
+        fs::write(
+            temp.path().join("outside.rs"),
+            "outside
+",
+        )
+        .expect("outside");
+        let manager = WorkspaceManager::open(&root).expect("workspace");
+
+        let binding = manager
+            .resolve_checked(Path::new("src/main.rs"))
+            .expect("resolve");
+        assert_eq!(binding.root(), manager.root());
+        assert_eq!(
+            binding.relative().map(|relative| relative.to_pathbuf()),
+            Some(PathBuf::from("src/main.rs"))
+        );
+        assert_eq!(
+            manager.read_text(binding.absolute()).expect("read"),
+            "fn main() {}
+"
+        );
+
+        let directory = manager
+            .resolve_checked(Path::new("src"))
+            .expect("resolve directory");
+        assert_eq!(
+            directory.relative().map(|relative| relative.to_pathbuf()),
+            Some(PathBuf::from("src")),
+            "a directory target still has a relative form"
+        );
+        assert!(!directory.is_workspace_root());
+
+        let root_binding = manager.bound_root().expect("root binding");
+        assert!(root_binding.is_workspace_root());
+        assert_eq!(root_binding.absolute(), manager.root());
+        assert!(root_binding.relative().is_none());
+
+        let error = manager
+            .resolve_checked(Path::new("src/../../outside.rs"))
+            .expect_err("a traversal that resolves outside the root must not bind");
+        assert!(
+            matches!(error, WorkspaceError::OutsideWorkspace(_)),
+            "resolves outside produced {error:?}"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn write_artifact_rejects_reserved_device_name() {
@@ -584,7 +636,8 @@ mod tests {
     fn write_artifact_is_exclusive_with_other_workspace_writes() {
         let temp = tempfile::tempdir().expect("tempdir");
         let manager = WorkspaceManager::open(temp.path()).expect("workspace");
-        let lock = WorkspaceLock::acquire(manager.root()).expect("lock");
+        let lock =
+            WorkspaceLock::acquire(&manager.bound_root().expect("root binding")).expect("lock");
         let error = manager
             .write_artifact(Path::new(".codeforge/evidence/bundle.json"), b"x")
             .expect_err("a busy workspace must refuse the write");

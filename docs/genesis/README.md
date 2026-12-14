@@ -45,6 +45,7 @@
 - [adr/ADR-0010-evidence-export-correlation.md](adr/ADR-0010-evidence-export-correlation.md) — 证据导出的服务端关联账本、类别不可折叠、受控写出原语与完整性/来源/签名三分
 - [adr/ADR-0011-mcp-delivery-route.md](adr/ADR-0011-mcp-delivery-route.md) — MCP 服务的独立归档投递、不做 CLI 子命令的理由与「从解压归档验证」的证据边界
 - [adr/ADR-0012-supply-chain-gate.md](adr/ADR-0012-supply-chain-gate.md) — `deny.toml` 为何对 cargo-deny 0.22 是无效配置、schema 重写的语义映射、wildcard 与 yanked 的修根因方式、chrono 到期自封 ignore 的取舍
+- [adr/ADR-0013-workspace-path-type.md](adr/ADR-0013-workspace-path-type.md) — 工作区路径为何必须有受控类型、类型放 `protocol` 的可达性理由（含初稿「transform 不依赖 workspace」这一错误前提的更正）、`.` 归一化与保留名的 Windows 专属边界、`bind`/`bind_pending` 之分与 TOCTOU 未闭合的诚实口径
 
 ## 3. 文档约定
 

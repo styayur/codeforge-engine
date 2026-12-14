@@ -7,19 +7,20 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
+use codeforge_protocol::path::{RelativePath, WorkspacePath, path_within, relative_within};
 use uuid::Uuid;
 
-use crate::{
-    WorkspaceError, WorkspaceManager, enforce_reserved_names, hash_bytes, strip_prefix_components,
-};
+use crate::{WorkspaceError, WorkspaceManager, boundary_error, hash_bytes};
 
 /// A file produced through [`WorkspaceManager::write_artifact`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenArtifact {
-    /// Canonical absolute path of the file on disk.
-    pub path: PathBuf,
+    /// The artifact's resolved location, already proven to sit inside the
+    /// workspace. The controlled type is the point: callers cannot hand a write
+    /// target that nobody bound (ADR-0013).
+    pub path: WorkspacePath,
     /// The relative path the caller asked for.
     pub relative_path: PathBuf,
     pub bytes: u64,
@@ -36,14 +37,18 @@ pub struct WrittenArtifact {
 /// `change_apply` and `undo` take the same lock, so an export that runs while an
 /// apply is in flight fails with [`WorkspaceError::WorkspaceBusy`] instead of
 /// recording a mixed snapshot.
+///
+/// It takes a [`WorkspacePath`] rather than a `&Path` because the lock file is
+/// itself a write: accepting an arbitrary root would let any caller drop
+/// `.codeforge/workspace.lock` somewhere outside the workspace they were granted.
 pub struct WorkspaceLock {
     path: PathBuf,
     token: String,
 }
 
 impl WorkspaceLock {
-    pub fn acquire(workspace_root: &Path) -> Result<Self, WorkspaceError> {
-        let path = workspace_root.join(".codeforge").join("workspace.lock");
+    pub fn acquire(workspace: &WorkspacePath) -> Result<Self, WorkspaceError> {
+        let path = workspace.root().join(".codeforge").join("workspace.lock");
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -88,41 +93,33 @@ impl WorkspaceManager {
         relative_path: &Path,
         bytes: &[u8],
     ) -> Result<WrittenArtifact, WorkspaceError> {
-        enforce_reserved_names(relative_path)?;
-        if relative_path.is_absolute() {
-            return Err(WorkspaceError::OutsideWorkspace(
-                relative_path.to_path_buf(),
-            ));
-        }
-        if relative_path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-        {
-            return Err(WorkspaceError::OutsideWorkspace(
-                relative_path.to_path_buf(),
-            ));
-        }
+        // One validator for the target's syntax, reserved names and traversal, and
+        // the same one `codeforge-protocol` uses everywhere else.
+        let relative = RelativePath::parse(relative_path)
+            .map_err(|error| boundary_error(&self.root, error))?;
+        let binding = WorkspacePath::bind_pending(&self.root, &relative)
+            .map_err(|error| boundary_error(&self.root, error))?;
+        let target = binding.absolute();
 
-        let target = self.root.join(relative_path);
-        self.enforce_ancestor_boundaries(&target)?;
-        if let Ok(metadata) = fs::symlink_metadata(&target) {
+        self.enforce_ancestor_boundaries(target)?;
+        if let Ok(metadata) = fs::symlink_metadata(target) {
             if metadata.file_type().is_symlink() {
-                return Err(WorkspaceError::OutsideWorkspace(target));
+                return Err(WorkspaceError::OutsideWorkspace(target.to_path_buf()));
             }
             if !metadata.is_file() {
-                return Err(WorkspaceError::NotRegularFile(target));
+                return Err(WorkspaceError::NotRegularFile(target.to_path_buf()));
             }
         }
 
-        let _lock = WorkspaceLock::acquire(&self.root)?;
+        let _lock = WorkspaceLock::acquire(&binding)?;
 
         let hash = hash_bytes(bytes);
-        if let Ok(persisted) = fs::read(&target)
+        if let Ok(persisted) = fs::read(target)
             && persisted == bytes
         {
             return Ok(WrittenArtifact {
-                path: fs::canonicalize(&target)?,
-                relative_path: relative_path.to_path_buf(),
+                path: self.bind(target)?,
+                relative_path: relative.to_pathbuf(),
                 bytes: bytes.len() as u64,
                 hash,
                 written: false,
@@ -132,7 +129,7 @@ impl WorkspaceManager {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let temporary = temporary_name(&target);
+        let temporary = temporary_name(target);
         {
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
@@ -145,9 +142,9 @@ impl WorkspaceManager {
         let roundtrip = fs::read(&temporary)?;
         if roundtrip != bytes {
             let _ = fs::remove_file(&temporary);
-            return Err(WorkspaceError::ArtifactCorrupted(target));
+            return Err(WorkspaceError::ArtifactCorrupted(target.to_path_buf()));
         }
-        fs::rename(&temporary, &target)?;
+        fs::rename(&temporary, target)?;
         #[cfg(unix)]
         if let Some(parent) = target.parent()
             && let Ok(directory) = fs::File::open(parent)
@@ -155,8 +152,8 @@ impl WorkspaceManager {
             let _ = directory.sync_all();
         }
         Ok(WrittenArtifact {
-            path: fs::canonicalize(&target)?,
-            relative_path: relative_path.to_path_buf(),
+            path: self.bind(target)?,
+            relative_path: relative.to_pathbuf(),
             bytes: bytes.len() as u64,
             hash: hash_bytes(&roundtrip),
             written: true,
@@ -178,10 +175,12 @@ impl WorkspaceManager {
                     return Err(WorkspaceError::OutsideWorkspace(candidate.to_path_buf()));
                 }
                 let canonical = fs::canonicalize(candidate)?;
-                match strip_prefix_components(&self.root, &canonical) {
+                match relative_within(&self.root, &canonical) {
                     // Reaching the workspace root is the boundary; walking further
-                    // up would judge directories this workspace does not own.
-                    Some(remaining) if remaining.as_os_str().is_empty() => return Ok(()),
+                    // up would judge directories this workspace does not own. A path
+                    // with no relative form that is nonetheless within the root can
+                    // only be the root itself.
+                    None if path_within(&self.root, &canonical) => return Ok(()),
                     Some(_) => {}
                     None => return Err(WorkspaceError::OutsideWorkspace(candidate.to_path_buf())),
                 }

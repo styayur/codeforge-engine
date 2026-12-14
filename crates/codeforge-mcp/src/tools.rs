@@ -1282,7 +1282,7 @@ impl McpServer {
                     "sha256": written.hash,
                     "bytes": written.bytes,
                 }));
-                paths.push(written.path);
+                paths.push(written.path.absolute().to_path_buf());
                 hashes.push(json!({
                     "artifact": name,
                     "sha256": written.hash,
@@ -1337,7 +1337,7 @@ impl McpServer {
                     "integrity": "unverified",
                     "redaction": redaction,
                     "manifest": {
-                        "path": manifest_written.path,
+                        "path": manifest_written.path.absolute(),
                         "relative_path": portable_relative(&manifest_written.relative_path),
                         "sha256": manifest_written.hash,
                         "schema_version": 2,
@@ -2008,6 +2008,17 @@ fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
             code: "CF_PATH_ESCAPE".to_owned(),
             kind: ErrorKind::Denied,
             message: format!("path escapes the workspace: {}", path.display()),
+            retryable: false,
+            details: None,
+        },
+        // A target that cannot name a file inside the workspace (empty, `.`, or a
+        // path carrying no ordinary component) is refused with the same code as an
+        // escape: both are "this surface will not write there", not a transport or
+        // input-format fault. Callers already branch on CF_PATH_ESCAPE.
+        codeforge_workspace::WorkspaceError::InvalidRelative(path) => ToolError {
+            code: "CF_PATH_ESCAPE".to_owned(),
+            kind: ErrorKind::Denied,
+            message: format!("not a usable workspace-relative path: {}", path.display()),
             retryable: false,
             details: None,
         },

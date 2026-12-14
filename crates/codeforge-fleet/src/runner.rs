@@ -1328,18 +1328,30 @@ fn workspace_files(root: &Path, language: Language) -> Vec<PathBuf> {
     )
 }
 
+/// Rewrites arguments naming a file in the repository under test so the tool
+/// reaches the sandbox copy instead.
+///
+/// The containment test and the stripped tail come from one predicate, which the
+/// previous `Path::starts_with` + `strip_prefix(..).unwrap_or(path)` pair did not
+/// guarantee: its byte-exact comparison left a differently-cased Windows spelling
+/// aimed at the live tree, and an argument carrying `..` was rewritten onto a
+/// sandbox path that resolved straight back out of the sandbox.
 fn replace_paths(command: &[String], source_root: &Path, sandbox_root: &Path) -> Vec<String> {
     command
         .iter()
         .map(|argument| {
             let path = Path::new(argument);
-            if path.is_absolute() && path.starts_with(source_root) {
-                sandbox_root
-                    .join(path.strip_prefix(source_root).unwrap_or(path))
-                    .to_string_lossy()
-                    .into_owned()
+            let relative = if path.is_absolute() {
+                codeforge_protocol::path::relative_within(source_root, path)
             } else {
-                argument.clone()
+                None
+            };
+            match relative {
+                Some(relative) => sandbox_root
+                    .join(relative.to_pathbuf())
+                    .to_string_lossy()
+                    .into_owned(),
+                None => argument.clone(),
             }
         })
         .collect()
@@ -1473,6 +1485,74 @@ fn error_summary(error: FleetError) -> RepoRunSummary {
 mod tests {
     use super::*;
     use codeforge_protocol::{FleetRunStatus, RepoRunStatus};
+
+    #[test]
+    fn replace_paths_only_rewrites_arguments_inside_the_repository() {
+        // Windows reports a bare `/repo` as drive-relative rather than absolute, so
+        // the fixture is spelled the way each platform writes an absolute path.
+        let absolute = |parts: &[&str]| -> String {
+            let root = if cfg!(windows) {
+                PathBuf::from(r"C:\")
+            } else {
+                PathBuf::from("/")
+            };
+            parts
+                .iter()
+                .fold(root, |mut path, part| {
+                    path.push(part);
+                    path
+                })
+                .to_string_lossy()
+                .into_owned()
+        };
+        let source = PathBuf::from(absolute(&["repo"]));
+        let sandbox = PathBuf::from(absolute(&["sandbox"]));
+        let rewrite = |args: &[String]| replace_paths(args, &source, &sandbox);
+        let plain =
+            |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() };
+        assert_eq!(
+            rewrite(&plain(&["--stdin", "src/main.rs"])),
+            ["--stdin", "src/main.rs"]
+        );
+        assert_eq!(
+            rewrite(&plain(&[&absolute(&["repo", "src", "main.rs"])])),
+            [sandbox
+                .join("src")
+                .join("main.rs")
+                .to_string_lossy()
+                .into_owned()]
+        );
+        assert_eq!(
+            rewrite(&plain(&[&absolute(&["repo"]), &absolute(&["repo"])])),
+            [absolute(&["repo"]).as_str(), absolute(&["repo"]).as_str()]
+        );
+        // A sibling that merely shares the leading characters is not inside.
+        assert_eq!(
+            rewrite(&plain(&[&absolute(&["repo-evil", "x"])])),
+            [absolute(&["repo-evil", "x"]).as_str()]
+        );
+        // `..` is left untouched rather than rewritten onto an escaping path.
+        let sep = std::path::MAIN_SEPARATOR;
+        let escaped = format!("{}{}..{}outside", absolute(&["repo"]), sep, sep);
+        assert_eq!(rewrite(&plain(&[&escaped])), [escaped.as_str()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_paths_matches_a_differently_cased_windows_spelling() {
+        let rewritten = replace_paths(
+            &[r"e:\github\repo\src\main.rs".to_owned()],
+            Path::new(r"E:\GitHub\repo"),
+            Path::new(r"E:\tmp\sandbox"),
+        );
+        assert_eq!(
+            rewritten,
+            [Path::new(r"E:\tmp\sandbox")
+                .join(r"src\main.rs")
+                .to_string_lossy()
+                .into_owned()]
+        );
+    }
 
     #[test]
     fn application_gate_requires_positive_evidence() {

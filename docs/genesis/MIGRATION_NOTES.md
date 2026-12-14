@@ -39,6 +39,7 @@
 | **规则误改写** | `GO-PERFORMANCE-001` 对含 `>= 0` 的父节点整体重写（含 `>= 0x10`）且标 `safe` | 仅精确 `>= 0` 才重写；带反例回归 | R-08 `go_presence_check_does_not_rewrite_index_threshold`（`ecf227f`） |
 | **证据取最新** | fleet `latest()` 按 UUID 字典序 | 按修改时间；被丢弃的 `_after` 写出修复 | EV-01/EV-02 `latest_uses_modification_time_not_lexical_order`（`c7a4770`） |
 | **证据哈希语义** | 指纹易被误读为签名 | 明确标注为指纹；MCP `evidence_export` 附 `CF_EVIDENCE_UNVERIFIED`，integrity=`unverified` | `evidence_export_inline_labels_integrity_unverified`（`a3485b5`+`c8f057f`） |
+| **路径边界改为类型强制**（PB-07 第一阶段，[ADR-0013](adr/ADR-0013-workspace-path-type.md)） | 校验通过后返回**裸 `PathBuf`**，已校验与未校验在类型上不可区分；边界判定有 6 份实现并存，fleet 沙箱改写用的是字节精确 `Path::starts_with` + `strip_prefix(..).unwrap_or(path)` | 写/锁/undo 汇点只接受 `WorkspacePath`（唯一构造入口 `bind`/`bind_pending`），包含判定收敛到 `codeforge-protocol::path` 一份。两处**可观察**收紧：① 空串/`.` 这类"无法为文件命名"的目标，MCP 错误码由旧 `CF_NOT_REGULAR_FILE` 改报 `CF_PATH_ESCAPE`（Denied，不可重试）；② fleet 适配器命令里含 `..` 的绝对参数**不再**被改写成 `<sandbox>\..\x`（旧写法会把工具从沙箱里指回实仓），大小写不同的同一仓库拼写现在会正确改写 | protocol `bind_*`/`relative_*` 7 条、workspace `write_artifact_rejects_targets_that_cannot_name_a_file`/`resolve_checked_returns_a_path_bound_to_this_workspace`、fleet `replace_paths_*` 2 条；既有拒绝样本（`undo_rejects_history_pointing_outside_workspace` 等）断言未改仍绿 |
 | **供应链门禁与 crate 元数据**（[ADR-0012](adr/ADR-0012-supply-chain-gate.md)） | 14 个成员不声明 `publish`（事实上 crates.io 全 404）；`Cargo.lock` 锁 `serde/serde_core/serde_derive 1.0.229` 与 `pin-project-lite 0.2.18`，四者上游**已 yank**；`deny.toml` 存在但从未被任何工作流引用，且对 cargo-deny 0.22 是无效配置 | 成员显式 `publish = false`（根 `[workspace.package]` + 成员 `publish.workspace = true`），配合 `allow-wildcard-paths` 使工作区 path 依赖不再被记为通配版本；`wildcards = "deny"`、`yanked = "deny"` **均未放宽**，lockfile 升到未 yank 的 `1.0.230`/`0.2.19`（semver 兼容位版本）。影响面：若有人想 `cargo publish` 这些 crate，现在必须先移除该声明 | `cargo deny check` exit 0（0 error / 41 warning）、`cargo audit` exit 0（allowed warnings 6 → 2）、三门复验、`security.yml` 的 `cargo-deny` job 已在 ubuntu-latest 绿色执行一次（run `49313824001`，`pull_request`/merge ref） |
 
 ## 3. Rust 公共 API 破坏性移除（死代码清理，D-07/D-08/D-09）
@@ -53,6 +54,20 @@
 | `protocol::TaskRecord`/`TaskStatus` | `codeforge-protocol` | `d591cb4` | scheduler 删除后无构造/读取/序列化；**保留** `EngineMetadata`/`PluginPermission`（`project_inspect` 经适配器实际返回） |
 | `engines/*/engine.toml`（6 份 manifest + 6 README） | 数据文件 | `a37666f` | 仅被已删 plugin 读取；工具元数据已在 `codeforge-engines/src/tools.rs` |
 | `[workspace.package]` 的 `authors`/`homepage`/`keywords`/`categories` | `Cargo.toml` | `c2f8176` | 从未被任何成员 crate 以 `field.workspace = true` 消费（cargo 报 unused-field 警告） |
+
+### 3.1 签名与类型破坏性变更（PB-07 第一阶段，非死代码清理）
+
+以下项**有消费者**，变更是为了让"未绑定的路径"在编译期不可表达。外部 Rust 消费者若直接调用会编译失败；`codeforge` 的 CLI/MCP/HTTP 面不受影响（仅类型签名变化，无字段与线格式变化）。
+
+| 变更对象 | crate | 旧 → 新 | 迁移方式 |
+|---|---|---|---|
+| `WorkspaceLock::acquire` | `codeforge-workspace` | `(&Path)` → `(&WorkspacePath)` | 先 `WorkspaceManager::bound_root()` 或 `WorkspacePath::bind(root, root)`，再取锁 |
+| `WorkspaceManager::resolve_checked` | `codeforge-workspace` | `Result<PathBuf, _>` → `Result<WorkspacePath, _>` | 需要裸路径时用 `.absolute()`；需要相对名时用 `.relative()` |
+| `WrittenArtifact.path` | `codeforge-workspace` | `PathBuf` → `WorkspacePath` | 同上（MCP 侧序列化仍取绝对路径字符串，输出逐字不变） |
+| `PreparedFile.path` | `codeforge-transform` | `PathBuf` → `WorkspacePath` | 字段对 crate 外只读；桌面取的是 `relative_path`，无需改 |
+| `WorkspaceError::InvalidRelative(PathBuf)` | `codeforge-workspace` | 新增变体 | **非穷举 `match`** 的外部消费者会编译失败；MCP 已显式映射到 `CF_PATH_ESCAPE` |
+| `hash_file` / `detect_languages` | `codeforge-workspace` | `pub` → 删除 | 二者为无边界校验的任意路径读原语且 crates 内零引用；改用 `WorkspaceManager::records()`/`refresh_file()` |
+| `serde` 依赖 | `codeforge-workspace` | 移除 | 该 crate 无任何 serde derive（`Cargo.toml` 里是未使用依赖）；`Cargo.lock` 相应少一条边 |
 
 ## 4. 数据格式兼容性
 
@@ -82,7 +97,7 @@
 
 - **MCP 服务的启动路径**：归档内可执行文件名、stdio 传输、握手顺序，以及本服务是 **legacy-only @ `2024-11-05`** 的事实与三类客户端（legacy / dual-era / 只讲 modern）的可连性——照抄 [AGENT_INTERFACE.md](AGENT_INTERFACE.md) §6.1，不得简化成「支持 MCP」。
 - **MCP 客户端配置示例**：`mcpServers` 片段，并说明 `CODEFORGE_ALLOW_*` 是宿主会话级授权、仓库内容不能自提权（[ADR-0006](adr/ADR-0006-trusted-authorization-sources.md)）。
-- **自 rc.4 起的累计修复**：PB-06 Windows 保留设备名拒绝、授权来源门禁、在飞取消、依赖分析、证据关联导出、发行链 MCP 归档——rc.4 的资产里**没有** MCP 二进制，这一点必须在说明里写明，否则用户会去找一个不存在的文件。
+- **自 rc.4 起的累计修复**：PB-06 Windows 保留设备名拒绝、PB-07 第一阶段路径边界类型化（**含 §3.1 的 7 项签名/依赖变更**，对外部 Rust 消费者是破坏性的）、授权来源门禁、在飞取消、依赖分析、证据关联导出、发行链 MCP 归档——rc.4 的资产里**没有** MCP 二进制，这一点必须在说明里写明，否则用户会去找一个不存在的文件。
 - **合入主干带来的安全修复**（`69147ea` 吸收 `origin/main@9c04c55`，见 [RISKS.md](RISKS.md) R-21）：`serde_json 1.0.154 → 1.0.157`（RUSTSEC-2026-0649/0650/0659 三条已修补告警）、四个工作流的 action 全部 SHA 固定、`dompurify 3.4.17 → 3.5.1`、Monaco editor 过滤器补丁。**必须写明已发布的 rc.4 资产仍含这三条告警**（`git show v2.0.0-rc.4:Cargo.lock` 实测为 `1.0.154`），否则读者会把「rc.4 CI 绿」误读成「rc.4 无已知可修告警」。
 - **供应链门禁**（[ADR-0012](adr/ADR-0012-supply-chain-gate.md)）：`cargo deny check` 首次真正在 CI 里执行，且 `security.yml` 新增 `workflow_dispatch` 使门禁能审分支头本身（不再只有 merge ref）；成员 crate 声明 `publish = false`（若要发布需先移除）；`serde`/`pin-project-lite` 升到未 yank 版本；chrono 的 `unmaintained` 走**到期自封** ignore（`2027-06-30`），迁移未决项为 D-16/R-22。
 - **未验证项如实列出**：Linux/tar 投递路线、代码签名、真实外部 Agent 验收（BLOCKED 及其确切前置条件）。
@@ -96,5 +111,6 @@
 - 外部 Rust crate 是否引用第 3 节移除的符号（仅证 crates 内零引用，见 [RISKS.md](RISKS.md) §3）。
 - 旧 `.codeforge/history` 文件在无 `integrity` 字段时的确切加载行为（拒绝 / 静默通过 / 需一次性升级命令）。
 - Windows 平台符号链接/junction/长路径/UNC、进程树残留实发率——须在 Windows runner 实测（本机 GNU 目标未覆盖，见 [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md) §4）。
+- PB-07 第一阶段（[ADR-0013](adr/ADR-0013-workspace-path-type.md)）的"磁盘/线格式不变"目前是**类型与构造点层面的论证 + 既有断言仍绿**，尚未做改前/改后同一链路产物的逐字节 diff；须对 HEAD 建一次 worktree 各跑一遍证据导出，比对 `manifest-*.json` 与 `.codeforge/history/*.json`。同理，`#[cfg(not(windows))]` 的 unix 放行测试与符号链接行为本机不运行，须在 Linux/Windows runner 复验。
 - 真实外部 MCP 客户端驱动的 8 场景端到端（本机无客户端，server-side 已由 `scripts/verify_mcp_agent_acceptance.py` 验证，外部 Agent 自主性标 BLOCKED）。
 - 桌面端 pnpm 构建/`tauri build`/`check_desktop_browser.py`（本轮 GNU 排除，未在等价环境复验）。
