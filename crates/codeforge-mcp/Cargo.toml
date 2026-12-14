@@ -24,3 +24,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The export acceptance re-hashes artifacts from disk with an independent
+# implementation. Using `codeforge_workspace::hash_bytes` here would let the
+# crate that produced the hash also certify it.
+sha2.workspace = true

@@ -26,6 +26,7 @@
 
 1. **证据类别不可折叠，缺失必须显式列出。** 在 `codeforge-protocol` 新增 `EvidenceCategory`，取值取 ADR-0005 决策 1 的集合：`Heuristic`、`StaticAnalysis`、`CompilerVerified`、`TestVerified`、`DifferentialVerified`、`EquivalenceVerified`、`BenchmarkEvidence`、`Unverified`。`VerificationResult` 新增 `categories()`，对**每一个**类别给出 `status`（`passed`/`failed`/`skipped`/`unavailable`/`not_run`），不因某类通过就省略其他类。`evidence_level()` 与 `EvidenceLevel` **保留但降级为兼容字段**：导出与报告不得再以它作为唯一口径，文档与验收矩阵同步标注「非结论口径」。
    类别与验证槽的映射是**显式表**而非推断：`syntax`→`StaticAnalysis`、`build`→`CompilerVerified`、`tests`→`TestVerified`、`differential`→`DifferentialVerified`、`equivalence`→`EquivalenceVerified`、`benchmark`→`BenchmarkEvidence`、`typecheck`/`fuzz`→`StaticAnalysis`。`Heuristic` **不由任何验证槽产生**：它记 `not_run` 并附理由「启发式证据来自分析工具的 provenance 标注，不经验证槽」，不得因为某个槽通过就把 `Heuristic` 一并标为通过。
+   **条目以槽为单位而非以类别为单位**，这一点必须写明以免读者按「八类＝八个条目」实现或断言：八个槽各占一条（`syntax`/`typecheck`/`fuzz` 三条同属 `StaticAnalysis`，各自带独立 `status`，不折叠），加上不由槽产生的 `Heuristic`，以及仅在所有槽都未通过时才追加的 `Unverified`，因此 `categories()` 的长度是 **9 或 10**，而八个类别名全部出现。槽条目带 `slot` 字段，`Heuristic` 与 `Unverified` 不带。
    映射依据已核实而非假设：`syntax` 槽由 `codeforge_engines::analyze_source`（Tree-sitter 静态分析器）产生，见 `crates/codeforge-core/src/lib.rs:1311-1316`、`:1330-1336`；`VerificationCheck`（`crates/codeforge-protocol/src/lib.rs:812-828`）**没有**规则来源字段，因此无法按规则把同一槽拆成 `Heuristic` 与 `StaticAnalysis` 两类——本表据此只把它归入 `StaticAnalysis`，不用 `command` 是否存在当代理指标（那是猜测，不是来源）。映射写入代码注释与本文档，避免同一槽在不同导出里被折叠成不同类别。
 2. **关联 ID 由服务端账本承载，不由调用方自述。** `McpServer` 新增有界 `TaskLedger`（与 `previews` 同量级的 TTL + 容量上限，超限淘汰最旧并记告警）：`change_preview` 写入 `request_id → preview_id`，`change_apply` 写入 `preview_id → transaction_id`，`verification_run` 写入 `request_id → plan_hash + 结果摘要哈希`。`request_id` 由传输层**下传**进工具（扩展 `handle_tool_with_cancellation` 的上下文参数），不再只在信封里回显。
    `evidence_export` 据此产出 `correlation: { resolved: [...], missing: [...] }`：**解析不到的环节必须出现在 `missing` 并附原因**（`no_preview`/`no_transaction`/`expired`/`ledger_overflow`），不得静默省略，也不得用占位值填充。调用方显式传入的 `preview_id`/`transaction_id`/`plan_hash` 仍要**回验**（存在、属同一 root、哈希相符），不符即 `CF_EVIDENCE_CORRELATION` 拒绝，而不是接受自述。
@@ -83,8 +84,9 @@
 | 类别集合含全部八类且缺失显式列出 | `protocol::tests::verification_categories_list_every_category_with_status` | **已落地**（`30 passed`，protocol 原 27） |
 | 折叠口径与类别口径并存且互不冒充 | `protocol::tests::categories_keep_slots_separate_where_evidence_level_folds_them` | **已落地**：`build` 通过时 `evidence_level() == Compiled` 而 `tests` 槽仍记 `NotRun`，且此时不列 `Unverified` |
 | 类别在线格式稳定 | `protocol::tests::category_evidence_serialises_with_stable_wire_names` | **已落地**：`static_analysis`/`not_run` 等 snake_case 名，无 reason 时字段缺席 |
-| `evidence_level()` 不再是导出结论口径 | `mcp::tests::evidence_export_reports_categories_not_a_single_level` | **已落地**：导出载荷含 8 类全覆盖的 `categories`，且断言 `evidence_level` 键**不存在**；`integrity` 仅作兼容字段 |
+| `evidence_level()` 不再是导出结论口径 | `mcp::tests::evidence_export_reports_categories_not_a_single_level` | **已落地**：导出载荷含 `categories` 且八个类别名全覆盖（条目按槽展开，共 9 或 10 条，见决策 1），且断言 `evidence_level` 键**不存在**；`integrity` 仅作兼容字段 |
 | 请求→预览→事务→验证链可解析 | `mcp::tests::evidence_export_correlates_preview_transaction_and_verification` | **部分落地**：preview 与 transaction 由真实 `change_preview`/`change_apply` 产生并经账本回读（含 `files` 数与 apply 报告一致）；**verification 环节未跑真实验证**，该测试只断言它落在 `missing` 且理由为 `no_verification`。账本侧的 verification 记录由 `ledger::tests::a_recorded_verification_supplies_the_categories_the_export_reports` 覆盖 |
+| 真实 stdio 链路与第三方重算 | `codeforge-mcp/tests/stdio_evidence_export.rs::a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party` | **已落地**：派生真实 `codeforge-mcp` 子进程走完 preview→apply→plan→run→export，`verification.plan_hash` 由真实 `verification_run` 解析（不再落 `missing`）；落盘清单由测试用 `sha2` **独立**重算哈希、字节数与 `bundle_hash` 后与磁盘比对，不复用产出方的 `hash_bytes` |
 | 链断裂时 `missing` 显式列出原因 | `mcp::tests::evidence_export_lists_missing_correlation_with_reason`、`ledger::tests::an_unrecorded_request_reports_no_record_for_every_stage`、`ledger::tests::a_missing_request_id_is_distinguished_from_an_empty_record` | **已落地**：四环节全部列出；「有 request_id 但无记录」记 `no_record`，「无 request_id」记 `no_request_id`，两者不混同 |
 | 自述关联 ID 与账本不符即拒绝 | `mcp::tests::evidence_export_rejects_self_reported_correlation` | **已落地**：伪造 `transaction_id` 得 `CF_EVIDENCE_CORRELATION`/`Conflict` 且 `.codeforge/evidence` 不存在；**同一测试的后半段**用真实产生的 id 断言被接受，避免「一律拒绝」也能通过 |
 | 账本按请求隔离，不因同 root 而串链 | `ledger::tests::records_are_keyed_by_request_and_never_joined_by_root` | **已落地** |
@@ -95,11 +97,11 @@
 | 重复导出幂等、异内容不覆盖 | `workspace::tests::write_artifact_creates_new_files_and_is_idempotent`；导出层 `mcp::tests::evidence_export_path_writes_are_content_addressed_and_idempotent` | **已落地**：同字节 `duplicate == true` 且路径不变、重复导出只追加一个 manifest、三种 format 的三代工件并列共存且互不覆盖 |
 | 完整性/来源/签名三分且签名显式 `absent` | `mcp::tests::evidence_export_separates_integrity_provenance_and_signature` | **已落地**：首次导出 `content_integrity == "unverified"` 且 `prev_hash` 为 null；二次导出对既有 manifest 回算得 `verified`；篡改工件后三次导出得 `corrupted` + `CF_EVIDENCE_CORRUPTED` 告警 + `integrity_mismatches` 指名工件与实测哈希 |
 | 脱敏未接入时带告警 | `mcp::tests::evidence_export_warns_when_unredacted` | **已落地**：`applied == false`、`scanned_bytes == 0`、`rules` 为空，并带 `CF_EVIDENCE_UNREDACTED` |
-| 真实 stdio 子进程上导出可被第三方重算哈希 | `mcp::tests/stdio_cancellation.rs` 扩展或新增集成测试 | 待实施 |
+| 无关 `request_id` 不串链，且自述真实 id 仍被回验 | `codeforge-mcp/tests/stdio_evidence_export.rs::an_export_under_an_unrelated_request_id_is_not_treated_as_correlated` | **已落地**：真实 stdio 子进程下，用无关 id 导出得四环节全 `missing`（理由 `no_record`）而非误配到同 root 的真实链；再以该无关 id 携带真实 `preview_id`/`transaction_id` 导出得 `CF_EVIDENCE_CORRELATION` 且 `.codeforge/evidence` 不存在 |
 
 ## 未验证
 
-- 决策 1—7 现在**都有代码**，但覆盖深度不齐：决策 2 的 verification 环节在导出侧**没有跑过真实验证**（只断言它落在 `missing`），账本侧的记录与类别读取由单元测试覆盖；决策 4 的 `provenance.category` 只会是 `repository`，`trusted` 与 `synthesized` **本构建中不可能出现**，因为没有可信外部内容来源；决策 6 的脱敏管道本身尚不存在。任何「已完成」表述都不得把这三点说成已验证。
+- 决策 1—7 现在**都有代码**，但覆盖深度不齐：决策 2 的 verification 环节在**进程内**导出测试里没有跑过真实验证（只断言它落在 `missing`），真实 stdio 验收（`tests/stdio_evidence_export.rs`）已让该环节由真实 `verification_run` 解析，但进程内那条测试仍是弱证据；决策 4 的 `provenance.category` 只会是 `repository`，`trusted` 与 `synthesized` **本构建中不可能出现**，因为没有可信外部内容来源；决策 6 的脱敏管道本身尚不存在。任何「已完成」表述都不得把这三点说成已验证。
 - 关联账本的作用域是**单进程单会话**（`correlation.scope == "single_session"`）。跨会话、跨进程的链条一律记为缺失，不按 root 路径强行拼接；该限制已写进 `ledger.rs` 模块注释，但**跨会话场景未做集成测试**。
 - `missing` 中的 `expired` 与 `ledger_overflow` 只是**候选原因**：账本只能观测到「记录已不在且此前发生过淘汰」，无法确证某一条记录为何消失。容量淘汰有测试，**TTL 淘汰（30 分钟）未测**——测试无法等待半小时，只能靠代码审查。
 - 原子写的两条失败路径——回读不一致（`ArtifactCorrupted`）与 `fs::rename` 失败——**无法可移植地强制触发**，因此只有「拒绝路径不留半成品」被测试覆盖，写失败中途的清理分支仅有代码审查依据。
@@ -109,5 +111,5 @@
 - `evidence_export` 的工具注解仍是 `readOnlyHint: true`（`registry.rs`），而 `destination.kind == "path"` 会写盘。权限门禁本身正确（path 模式要求 Write），但注解与行为不一致，**未在本轮修改**，因为改动注解是线协议可见变化，需单独授权与说明。
 - 锁上移后 `codeforge-transform` 新增对 `codeforge-workspace` 的依赖边；`cargo tree` 的 DAG/无环复核结果见 `EXECUTION_STATE.md` 对应账本行。
 - `syntax` 槽的规则来源拆分**已核实为不可行**：`VerificationCheck` 无来源字段，故按决策 1 只归入 `StaticAnalysis`，`Heuristic` 记 `not_run`。仍未核实的是：`analyze_source` 内部哪些规则属启发式、哪些属确定性静态分析——若将来要拆分，需要 `VerificationCheck` 先携带规则来源，那是协议变更（受 ADR-0002/决策 D-06 约束）。
-- 真实 stdio 子进程上的导出与第三方重算哈希**未测**（验证表最后一行）。
+- 真实 stdio 子进程上的导出与第三方重算哈希**已测**（`tests/stdio_evidence_export.rs`，两条用例），但覆盖有边界：验证阶段用 `full: false` 加一条配置里的平凡命令，因此解析到的是**计划与运行记录**的关联，不代表完整验证套件；重算只针对当次选中的一份 manifest，三代 manifest 的链头选择依赖微秒时间戳，**未对时间戳同值竞争做测试**；子进程以继承的 stderr 运行，未断言服务端日志内容。
 - 未评估既有 v1.1.1 报告消费者对新增字段的兼容性（ADR-0005 未验证项仍在）。
