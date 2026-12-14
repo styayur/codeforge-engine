@@ -211,9 +211,11 @@ impl Grant {
         // This check has to fail closed, so it uses the conservative predicate:
         // `canonicalize` cannot resolve a document that does not exist yet, and a
         // strict comparison would then report an in-workspace document as outside
-        // the canonicalized root and hand that document authority.
+        // the canonicalized root and hand that document authority. The document
+        // path is resolved as far as the filesystem allows so that both sides of
+        // the comparison carry one spelling.
         if let GrantSource::TrustedFile(path) = &self.source
-            && path_might_be_within(root, &canonical_root(path))
+            && path_might_be_within(root, &canonical_document_path(path))
         {
             return false;
         }
@@ -829,6 +831,38 @@ fn normalize_fallback(path: &Path) -> PathBuf {
     out
 }
 
+/// Canonicalizes as much of `path` as the filesystem can resolve, re-attaching
+/// the components that do not exist yet.
+///
+/// `canonical_root` gives up on an absent path and keeps its raw spelling, which
+/// can differ from the canonical form of the same directory: `%TEMP%` may carry
+/// a short name while `canonicalize` reports the long one. Comparing those two
+/// spellings component-wise reports a document inside the workspace as outside
+/// it, which would hand the grant authority over the repository it sits in.
+/// Walking up to the deepest resolvable ancestor keeps both sides in one
+/// spelling; if nothing resolves, the raw lexical form is returned.
+fn canonical_document_path(path: &Path) -> PathBuf {
+    let mut ancestor = path.to_path_buf();
+    let mut trailing: Vec<PathBuf> = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            return normalize_fallback(path);
+        };
+        trailing.push(PathBuf::from(name));
+        if !ancestor.pop() {
+            return normalize_fallback(path);
+        }
+    }
+    let Ok(canonical) = std::fs::canonicalize(&ancestor) else {
+        return normalize_fallback(path);
+    };
+    let mut out = canonical;
+    for name in trailing.iter().rev() {
+        out.push(name);
+    }
+    out
+}
+
 fn trusted_config_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(explicit) = std::env::var("CODEFORGE_POLICY_FILE")
@@ -1174,12 +1208,38 @@ mod tests {
                 let decision = engine.explain(workspace.path(), level, program);
                 assert!(
                     !decision.allowed,
-                    "a document inside the workspace must not authorize {} (program={program:?})",
-                    level.label()
+                    "a document inside the workspace must not authorize {} (program={program:?}); \
+                     root={} document={}",
+                    level.label(),
+                    canonical_root(workspace.path()).display(),
+                    canonical_document_path(&path).display()
                 );
                 assert_eq!(decision.reason, DecisionReason::NotGranted);
             }
         }
+    }
+
+    /// An absent document still has to carry the canonical spelling of the
+    /// directory it names. `%TEMP%` can hold a short name while `canonicalize`
+    /// reports the long one, and those are not the same component sequence —
+    /// comparing them is what made an in-workspace document look external.
+    #[test]
+    fn document_path_resolves_to_the_canonical_spelling_of_its_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nested").join("trusted.toml");
+        assert!(
+            !missing.exists(),
+            "the fixture must exercise the absent path"
+        );
+        assert_eq!(
+            canonical_document_path(&missing),
+            canonical_root(dir.path())
+                .join("nested")
+                .join("trusted.toml")
+        );
+        let present = dir.path().join("trusted.toml");
+        std::fs::write(&present, b"[[grant]]\n").expect("write document");
+        assert_eq!(canonical_document_path(&present), canonical_root(&present));
     }
 
     #[test]

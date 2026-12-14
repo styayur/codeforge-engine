@@ -20,6 +20,7 @@ ADR-0004 把授权来源留成待决策项 D-01。G1 复核发现此前的实现
 2. **仓库提权可见但无效。** 解析仓库策略时收集被忽略的自 grant，写入 `PolicyDecision.ignored_self_grants`，供日志与证据引用；不静默丢弃。
 3. **可信授权必须绑定工作区。** `Grant.workspaces` 经 `canonicalize` 后用组件级前缀判定（`codeforge-protocol::path::path_within`）：区分大小写按平台语义、拒绝 `..`、拒绝只共享字符串前缀的兄弟目录。未绑定工作区的 grant 视为会话级，只在环境来源允许，可信文件若落在被判定 root 之内则视为无效（等同仓库内容）。**三种来源一律在构造 `Grant` 时规范化**（`Grant::new`、可信文件解析、会话环境各自调用 `canonical_root`）：`path_within` 的 `prefix_eq` 只比较同形态前缀，`\\?\` 逐字拼写与普通 `D:\` 拼写**不**视为等价，因此未规范化的工作区在 Windows 上失败即关闭。G1 实测到该约束的真实后果——会话环境 grant 曾用结构体字面量绕过 `Grant::new` 的规范化，使 `CODEFORGE_GRANT_WORKSPACES` 永远匹配不上已规范化的 root（详见「验证」末行）。
    **两个判定方向必须分开（2026-12-14 修订）。** 「工作区是否匹配」失败即关闭是正确的：`path_within` 返回 `false` 等于拒绝授权。但「可信文件是否落在被判定 root 之内」返回 `false` 的含义相反——它表示该文件不是仓库内容，于是 grant **取得**授权；同一套严格拼写规则在这里是失败即**打开**。因此该判据改用保守谓词 `path_might_be_within`：唯一差别是把 `\\?\` 逐字拼写与普通拼写视为同一位置（`canonicalize` 无法解析尚未存在或已被删除的文档时会回落到普通拼写），其余拒绝（`..`、只共享字符串前缀的兄弟目录、祖先路径、异盘符）全部保留。**grant 的工作区匹配仍用严格谓词**，本条原决策不变，授权强度未放松。
+   **保守谓词不足以覆盖回落形态（2026-12-14 第二次修订）。** 前缀归一只消除了 `\\?\` 与普通盘符的差异，不消除**普通拼写之间**的差异：`%TEMP%` 可能带 8.3 短名而 `canonicalize` 报告长名，两侧同为 `Disk` 前缀但 `Normal` 组件不同，保守谓词照样判「不在之内」⇒ 仓库内容判据静默失效。因此文档路径改由 `canonical_document_path` 解析：向上走到最深的**存在**祖先、`canonicalize` 它、再把尚未存在的末段组件重新接回；只有整条链都无法解析时才回落 `normalize_fallback`。这使比较两侧携带同一种拼写，且不改变任何拒绝语义。
 4. **Execute 拆成两问。**
    - 等级问句：`require(root, Execute, None)` —— 只回答“这个工作区是否允许执行任何外部程序”，由工具入口（MCP `verification_run`、`diagnostics_run --include-external`、CLI）使用。
    - 程序问句：`require(root, Execute, Some(program))` —— 等级 ∧ 主机允许列表 ∧ 仓库收窄，由 spawn 前的 `VerificationPipeline::run_command` 使用。
@@ -58,7 +59,8 @@ ADR-0004 把授权来源留成待决策项 D-01。G1 复核发现此前的实现
 | 在 `run_command` 内直接读环境而不接收 `Authorization` | 无法支持宿主注入与测试隔离，且判定与执行可能来自不同快照 |
 | 用官方 MCP SDK 承担授权判定 | SDK 不管权限模型；提权面仍在引擎侧 |
 | 让 `prefix_eq` 全局把逐字与普通拼写视为等价 | 会同时放松 grant 的工作区匹配：目标目录创建前下发的授权会在目录出现后自动生效，撤销本条「失败即关闭」。保守谓词只作用于仓库内容判据，不触碰授权强度 |
-| 在 `applies_to` 里先 `canonicalize` 文档的父目录再拼接文件名 | 父目录同样可能不存在（删除、未创建、junction 改向），回落时仍失败即打开；显式保守谓词让「无法判定即视为仓库内容」成为可读、可测的契约 |
+| 用 `canonicalize` 文档的父目录替代保守谓词 | 父目录同样可能不存在（删除、未创建、junction 改向），单靠规范化会在回落时失败即打开；显式保守谓词让「无法判定即视为仓库内容」成为可读、可测的契约。2026-12-14 第二次修订后，**祖先解析作为补充而非替代落地**（`canonical_document_path`），保守谓词保留 |
+| 只放宽 `path_might_be_within` 的前缀比较而不解析文档路径 | Windows 实测证伪：回归发生在 `Disk` 前缀相同的两侧，差异落在 `Normal` 组件（短名 vs 长名），前缀归一根本不在链路上 |
 
 ## 验证
 
@@ -76,6 +78,7 @@ ADR-0004 把授权来源留成待决策项 D-01。G1 复核发现此前的实现
 | 工作区内的可信文档不取得授权（含无法解析的情形） | `policy.rs::unresolvable_document_inside_the_workspace_carries_no_authority` | Write/Execute × {`None`, `git`, `cargo`} 全部 `NotGranted`；换回严格判据后该测试在 Windows 上失败（实测，见修订记录） |
 | 严格与保守谓词只差前缀拼写 | `path.rs::only_prefix_spelling_differs_between_the_two_predicates`（`#[cfg(windows)]`） | 混合拼写：保守 `true`／严格 `false`；同形态两者 `true`；兄弟目录与异盘符两者 `false`；`\\?\UNC\` 与普通 UNC 等价 |
 | 保守谓词保留其余全部拒绝 | `path.rs::conservative_containment_rejects_everything_strict_rejects` | 兄弟目录、祖先路径、`..`、异根全部 `false` |
+| 文档路径解析到其目录的规范拼写 | `policy.rs::document_path_resolves_to_the_canonical_spelling_of_its_directory` | 缺失文档 == `canonical_root(dir)` 接回末段；已落盘文档 == `canonical_root(doc)`；夹具先断言文档确实不存在 |
 
 ## 修订记录：平台不对称缺陷（2026-12-14）
 
@@ -107,9 +110,40 @@ path_within(ws, doc)  = false        <-- 文档确实在 ws 之内
 
 负载性验证：把 `applies_to` 临时改回严格 `path_within` 后，新测试在 Windows 上失败，断言消息为 "a document inside the workspace must not authorize write (program=None)"——证明严格判据下工作区内的文档确实能取得 Write 授权。改回保守谓词后全绿。
 
+## 修订记录：保守谓词之后的 Windows 回归（2026-12-14）
+
+第一次修复推上远端后，head `ef088d5` 的 CI（run `49285403135`）给出**平台反转**的结果：
+
+| job | 结论 |
+|---|---|
+| ubuntu-latest（`151638634743`） | success —— 保守谓词确实修好了 Linux 侧失败即打开 |
+| Rust 1.90 MSRV（`151638634767`） | success |
+| windows-latest（`151638634794`） | **failure** |
+
+windows-latest 步骤「Rust tests and language fixtures」失败：`policy::tests::unresolvable_document_inside_the_workspace_carries_no_authority` 于 `policy.rs:1175:17` panic，消息 `a document inside the workspace must not authorize write (program=None)`，`test result: FAILED. 25 passed; 1 failed`。
+
+诊断链路（依据观测而非推断）：
+
+1. 同一 runner 上 `path::tests::only_prefix_spelling_differs_between_the_two_predicates` **通过**，说明前缀归一本身生效，`\\?\` 与普通盘符不再是分歧点。
+2. 于是分歧只能落在 `Component::Normal` 一侧：夹具的 `workspace.path()` 来自 `tempfile`（即 `%TEMP%` 展开），而 `canonical_root(workspace.path())` 走 `canonicalize`。Windows 上这两者可以同为 `D:` 前缀但**长名/8.3 短名不同**。
+3. `normalize_fallback` 对**不存在**的路径保留原始拼写，于是文档侧带着短名、root 侧带着长名，`path_might_be_within` 判「不在之内」⇒ 仓库内容判据静默不生效 ⇒ grant 取得 Write 授权。
+4. 该失败与上一节负载性实验的断言消息**逐字相同**。两条不同成因共用一条消息，是断言不可诊断的直接证据，因此本次一并修掉。
+
+修复（仍是收紧方向，不放松授权）：
+
+| 变更 | 位置 |
+|---|---|
+| 新增 `canonical_document_path`：向上走到最深存在祖先 → `canonicalize` → 接回尚未存在的末段组件；整链不可解析才回落 `normalize_fallback` | `policy.rs:844` |
+| `applies_to` 改用 `path_might_be_within(root, &canonical_document_path(path))` | `policy.rs:206-227` |
+| 断言消息打印两侧实际拼写（`root=` / `document=`），使同类回归自证成因 | `policy.rs::unresolvable_document_inside_the_workspace_carries_no_authority` |
+| 新增测试锁定解析语义，并先断言夹具文档确实不存在 | `policy.rs::document_path_resolves_to_the_canonical_spelling_of_its_directory` |
+
+**与符号链接的关系**：祖先解析会让「工作区内、但父目录是指向外部的 junction/符号链接」的文档解析到链接目标，从而被判为外部而取得授权——这正是上一节「未验证」列出的未测组合。保守谓词在该组合下同样无能为力（拼写不是分歧点），两者都不构成解决；该缺口保留为待办，不以本次修复宣称已覆盖。
+
 ## 未验证
 
-- 未实测 Windows 上“可信文件放在工作区内被符号链接指向外部”的组合判定；仅验证了普通路径与 root 内文件两种情形。
+- 未实测 Windows 上“可信文件放在工作区内被符号链接指向外部”的组合判定；仅验证了普通路径与 root 内文件两种情形。`canonical_document_path` 的祖先解析在该组合下会解析到链接目标（判为外部 ⇒ 取得授权），保守谓词亦不覆盖，**该缺口未解决**。
+- 第二次修复（`canonical_document_path`）尚未在远端 CI 复验：head `ef088d5` 的 windows-latest 失败已定位，修复后须确认 ubuntu-latest 与 windows-latest 同时转绿。
 - 未在远端 CI（Linux/macOS/Windows runner）验证环境授权与真实 `cargo`/`rustc` 程序名差异下的允许列表。
 - 严格谓词 `path_within`/`prefix_eq` **仍不**把 `\\?\` 逐字前缀与普通 `D:\` 拼写视为等价（有意的失败即关闭，2026-12-14 修订后保持不变）。后果：grant 的工作区匹配若在授权下发时目标目录尚不存在，`canonicalize` 回落到非逐字拼写，即使目录随后出现也会被拒绝；宿主应在目录存在后下发授权。仓库内容判据已改用保守谓词，不再受该回落影响。
 - 真实 UNC/junction/符号链接改向的组合判定仍未在 Windows 上实测；`\\?\UNC\` 与普通 UNC 的等价性只有单测（手工构造的前缀对象），未在真实共享目录上验证。
