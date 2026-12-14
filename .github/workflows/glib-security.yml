@@ -14,8 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # originally v4, v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - run: sudo apt-get update && sudo apt-get install -y libglib2.0-dev
       - name: Verify vendored source identity
         run: python3 security/verify_glib_backport.py
@@ -25,7 +27,7 @@ jobs:
         run: |
           cargo tree --locked --workspace --all-features --manifest-path Cargo.toml --target x86_64-unknown-linux-gnu -i glib > security/glib-linux-tree.txt
           cargo tree --locked --workspace --all-features --manifest-path Cargo.toml --target x86_64-pc-windows-msvc -i glib > security/glib-windows-tree.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # originally v4, v4.6.2
         with:
           name: glib-target-reachability
           path: security/glib-*-tree.txt

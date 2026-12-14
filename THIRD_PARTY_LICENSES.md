@@ -15,7 +15,9 @@ The project currently links or depends on major open-source components including
   distributed under their respective upstream licenses.
 
 The offline source/diff viewer bundles the locked Monaco Editor 0.57.0 graph
-with the scoped DOMPurify 3.4.17 remediation. Monaco's original MIT license and
+with its Markdown sanitizer routed through DOMPurify 3.5.1. The pnpm patch
+redirects Monaco's embedded sanitizer import to the locked npm package.
+Monaco's original MIT license and
 complete upstream third-party notices are copied unchanged into
 `apps/desktop/public/third-party/monaco-editor-0.57.0/` and accompany the built
 frontend. The viewer initializes this local graph before mounting; the loader's
