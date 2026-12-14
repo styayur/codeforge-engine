@@ -44,6 +44,7 @@
 - [adr/ADR-0009-dependency-analysis.md](adr/ADR-0009-dependency-analysis.md) — 导入解析的语言范围、两种依赖边分层（符号名匹配不入依赖图）与覆盖率如实上报
 - [adr/ADR-0010-evidence-export-correlation.md](adr/ADR-0010-evidence-export-correlation.md) — 证据导出的服务端关联账本、类别不可折叠、受控写出原语与完整性/来源/签名三分
 - [adr/ADR-0011-mcp-delivery-route.md](adr/ADR-0011-mcp-delivery-route.md) — MCP 服务的独立归档投递、不做 CLI 子命令的理由与「从解压归档验证」的证据边界
+- [adr/ADR-0012-supply-chain-gate.md](adr/ADR-0012-supply-chain-gate.md) — `deny.toml` 为何对 cargo-deny 0.22 是无效配置、schema 重写的语义映射、wildcard 与 yanked 的修根因方式、chrono 到期自封 ignore 的取舍
 
 ## 3. 文档约定
 
