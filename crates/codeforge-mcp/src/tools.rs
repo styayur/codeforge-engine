@@ -1277,7 +1277,7 @@ impl McpServer {
                     // manifest lives, so a later recheck resolves it without needing to
                     // know the workspace layout.
                     "name": file_name,
-                    "relative_path": written.relative_path,
+                    "relative_path": portable_relative(&written.relative_path),
                     "logical_name": name,
                     "sha256": written.hash,
                     "bytes": written.bytes,
@@ -1286,7 +1286,7 @@ impl McpServer {
                 hashes.push(json!({
                     "artifact": name,
                     "sha256": written.hash,
-                    "written_as": written.relative_path,
+                    "written_as": portable_relative(&written.relative_path),
                 }));
             }
             let bundle_hash = bundle_hash(&index);
@@ -1338,7 +1338,7 @@ impl McpServer {
                     "redaction": redaction,
                     "manifest": {
                         "path": manifest_written.path,
-                        "relative_path": manifest_written.relative_path,
+                        "relative_path": portable_relative(&manifest_written.relative_path),
                         "sha256": manifest_written.hash,
                         "schema_version": 2,
                         "bundle_hash": bundle_hash,
@@ -1747,8 +1747,20 @@ fn content_addressed_name(name: &str, hash: &str) -> String {
     }
 }
 
+/// A workspace-relative path in the portable form used for emitted identifiers.
+///
+/// `Path::join` uses the host separator, so recording a `PathBuf` verbatim would
+/// put `.codeforge\evidence\...` in a Windows manifest and `.codeforge/evidence/...`
+/// in a Linux one. Since `bundle_hash` covers the artifact index, that would make
+/// the same export hash differently per platform. The rest of the codebase already
+/// normalises this way (`codeforge-transform`, `codeforge-core::context`).
+fn portable_relative(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 /// Hash over the artifact index, so two exports carrying the same bytes produce
-/// the same bundle hash regardless of when they ran.
+/// the same bundle hash regardless of when they ran, and regardless of which
+/// platform produced them.
 fn bundle_hash(index: &[Value]) -> String {
     hash_bytes(serde_json::to_string(index).unwrap_or_default().as_bytes())
 }
@@ -3498,6 +3510,72 @@ mod tests {
         assert!(
             names.iter().any(|name| name.starts_with("report-")),
             "the markdown generation must be present: {names:?}"
+        );
+    }
+
+    /// The artifact index is what `bundle_hash` covers, so a host separator leaking
+    /// into `relative_path` would make the same export hash differently per
+    /// platform. The portable form has to keep resolving on disk, too.
+    #[tokio::test]
+    async fn evidence_export_records_workspace_relative_paths_portably() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let root = dir.path().to_path_buf();
+        let server = McpServer::authorized_for(
+            &root,
+            [PermissionLevel::Read, PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        );
+        let (data, ..) = server
+            .handle_tool_with_context(
+                "evidence_export",
+                &json!({
+                    "root": root.to_str().unwrap(),
+                    "format": "json",
+                    "destination": { "kind": "path" },
+                }),
+                None,
+                Some("req-portable-paths"),
+            )
+            .await
+            .expect("export");
+
+        let artifact = &data["artifacts"][0];
+        let name = artifact["name"].as_str().expect("artifact name");
+        let relative = artifact["relative_path"].as_str().expect("relative_path");
+        assert_eq!(
+            relative,
+            format!(".codeforge/evidence/{name}"),
+            "the recorded location must be the portable join, not a host path"
+        );
+        assert!(
+            !relative.contains('\\'),
+            "no host separator may reach the manifest: {relative}"
+        );
+        assert_eq!(
+            data["hashes"][0]["written_as"]
+                .as_str()
+                .expect("written_as"),
+            relative,
+            "the legacy fingerprint must agree with the portable form"
+        );
+
+        let manifest_relative = data["manifest"]["relative_path"]
+            .as_str()
+            .expect("manifest relative_path");
+        assert!(
+            manifest_relative.starts_with(".codeforge/evidence/manifest-"),
+            "got {manifest_relative}"
+        );
+        assert!(!manifest_relative.contains('\\'));
+
+        // Forward slashes are a valid Windows path as well, so the recorded form must
+        // still open the file that is really there.
+        let on_disk = std::fs::read(root.join(relative)).expect("read at the recorded path");
+        assert_eq!(
+            on_disk.len() as u64,
+            artifact["bytes"].as_u64().expect("bytes"),
+            "the portable path must resolve to the recorded artifact"
         );
     }
 
