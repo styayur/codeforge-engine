@@ -24,6 +24,7 @@ use codeforge_verification::VerificationPlan;
 use codeforge_workspace::{WorkspaceManager, hash_bytes};
 
 use crate::envelope::{Capability, ErrorKind, EvidenceItem, ToolError, Warning};
+use crate::ledger::TaskLedger;
 use crate::policy::{Authorization, Grant, GrantSource, PermissionLevel, PolicyEngine};
 
 const MAX_PREVIEWS: usize = 64;
@@ -41,6 +42,9 @@ struct StoredPreview {
 pub struct McpServer {
     policy: PolicyEngine,
     previews: RwLock<HashMap<String, StoredPreview>>,
+    /// The server's own record of what it did per request. Evidence correlation
+    /// reads this instead of trusting ids supplied by the caller.
+    ledger: TaskLedger,
 }
 
 impl Default for McpServer {
@@ -64,6 +68,7 @@ impl McpServer {
         Self {
             policy: PolicyEngine::with_authorization(authorization),
             previews: RwLock::new(HashMap::new()),
+            ledger: TaskLedger::default(),
         }
     }
 
@@ -104,15 +109,22 @@ impl McpServer {
         name: &str,
         arguments: &Value,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
-        self.handle_tool_with_cancellation(name, arguments, None)
+        self.handle_tool_with_context(name, arguments, None, None)
             .await
     }
 
-    pub async fn handle_tool_with_cancellation(
+    /// Dispatches one tool call carrying the transport's request id.
+    ///
+    /// The request id is the correlation key: `change_preview`, `change_apply`,
+    /// `verification_plan` and `verification_run` record what they did against it,
+    /// and `evidence_export` reads the chain back out of the ledger. Without it an
+    /// export can only report every stage missing.
+    pub async fn handle_tool_with_context(
         &self,
         name: &str,
         arguments: &Value,
         cancellation: Option<codeforge_protocol::CancellationToken>,
+        request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         match name {
             "project_inspect" => self.project_inspect(arguments).await,
@@ -122,16 +134,25 @@ impl McpServer {
             "dependency_trace" => self.dependency_trace(arguments).await,
             "impact_analyze" => self.impact_analyze(arguments).await,
             "diagnostics_run" => self.diagnostics_run(arguments).await,
-            "change_preview" => self.change_preview(arguments).await,
-            "change_apply" => self.change_apply(arguments, cancellation).await,
-            "verification_plan" => self.verification_plan(arguments).await,
-            "verification_run" => self.verification_run(arguments, cancellation).await,
-            "evidence_export" => self.evidence_export(arguments).await,
+            "change_preview" => self.change_preview(arguments, request_id).await,
+            "change_apply" => self.change_apply(arguments, cancellation, request_id).await,
+            "verification_plan" => self.verification_plan(arguments, request_id).await,
+            "verification_run" => {
+                self.verification_run(arguments, cancellation, request_id)
+                    .await
+            }
+            "evidence_export" => self.evidence_export(arguments, request_id).await,
             _ => Err(ToolError::invalid_input(
                 "CF_INVALID_TOOL",
                 format!("unknown tool {name}"),
             )),
         }
+    }
+
+    /// The correlation ledger, for hosts and tests that need to inspect what the
+    /// server recorded for a request.
+    pub fn ledger(&self) -> &TaskLedger {
+        &self.ledger
     }
 
     async fn project_inspect(
@@ -809,6 +830,7 @@ impl McpServer {
     async fn change_preview(
         &self,
         arguments: &Value,
+        request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         self.policy
             .require(&root_arg(arguments)?, PermissionLevel::Prepare, None)?;
@@ -830,6 +852,9 @@ impl McpServer {
             }
         };
         let preview_id = uuid::Uuid::new_v4().to_string();
+        if let Some(request_id) = request_id {
+            self.ledger.record_preview(request_id, &root, &preview_id);
+        }
         self.store_preview(preview_id.clone(), root, preview.clone());
         let files = preview
             .files
@@ -932,6 +957,7 @@ impl McpServer {
         &self,
         arguments: &Value,
         cancellation: Option<codeforge_protocol::CancellationToken>,
+        request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
         self.policy.require(&root, PermissionLevel::Write, None)?;
@@ -976,6 +1002,15 @@ impl McpServer {
             .map(|file| json!({ "path": file.path, "before_hash": file.before_hash, "after_hash": file.after_hash }))
             .collect::<Vec<_>>();
         let data = json!({ "transaction_id": record.id, "applied": applied });
+        if let Some(request_id) = request_id {
+            self.ledger.record_apply(
+                request_id,
+                &root,
+                Some(&preview_id),
+                &record.id,
+                record.files.len(),
+            );
+        }
         Ok((
             data,
             Capability::new(
@@ -991,6 +1026,7 @@ impl McpServer {
     async fn verification_plan(
         &self,
         arguments: &Value,
+        request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         self.policy
             .require(&root_arg(arguments)?, PermissionLevel::Read, None)?;
@@ -1006,6 +1042,10 @@ impl McpServer {
                 .as_bytes(),
         );
         let data = json!({ "plan_id": plan_id, "plan_hash": hash, "checks": checks });
+        if let Some(request_id) = request_id {
+            self.ledger
+                .record_plan(request_id, &root, &hash, checks.len());
+        }
         Ok((
             data,
             Capability::new(
@@ -1025,6 +1065,7 @@ impl McpServer {
         &self,
         arguments: &Value,
         cancellation: Option<codeforge_protocol::CancellationToken>,
+        request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
         self.policy.require(&root, PermissionLevel::Execute, None)?;
@@ -1054,6 +1095,10 @@ impl McpServer {
             None => engine.verify(full).await.map_err(core_error)?,
         };
         let (results, summary) = verification_results(&result);
+        if let Some(request_id) = request_id {
+            self.ledger
+                .record_verification(request_id, &root, &plan_hash, result.clone());
+        }
         let data = json!({ "plan_hash": plan_hash, "results": results, "summary": summary });
         Ok((
             data,
@@ -1081,6 +1126,7 @@ impl McpServer {
     async fn evidence_export(
         &self,
         arguments: &Value,
+        request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
         let destination = arguments
@@ -1096,6 +1142,11 @@ impl McpServer {
         } else {
             self.policy.require(&root, PermissionLevel::Read, None)?;
         }
+        // Checked before anything is produced, so a fabricated chain fails closed
+        // here instead of being written into an artifact that later looks
+        // authoritative. An export that claims nothing is not checked.
+        self.require_correlation_is_backed(arguments, request_id)?;
+
         let format = string_arg(arguments, "format").unwrap_or_else(|_| "json".to_owned());
         let engine = self.engine(&root)?;
         let report = engine
@@ -1110,48 +1161,311 @@ impl McpServer {
         let artifacts = render_artifacts(&format, &root, &diagnostics).ok_or_else(|| {
             ToolError::invalid_input("CF_EVIDENCE_FORMAT", "unknown export format")
         })?;
-        let mut hashes = Vec::new();
-        for (name, content) in &artifacts {
-            hashes.push(json!({ "artifact": name, "sha256": hash_bytes(content.as_bytes()) }));
-        }
-        let warnings = vec![Warning {
-            code: "CF_EVIDENCE_UNVERIFIED".to_owned(),
-            message: "hashes are fingerprints, not signatures; bundle integrity is unverified"
-                .to_owned(),
-        }];
+
+        let correlation = self.ledger.correlation(request_id);
+        // The categories come from the run this request actually recorded. With no
+        // recorded run every slot is `not_run`, which is the same shape the recorded
+        // case produces, so structure alone never implies a run happened; the
+        // `correlation.verification` field is what distinguishes the two.
+        let categories = request_id
+            .and_then(|id| self.ledger.recorded_verification(id))
+            .map(|result| result.categories())
+            .unwrap_or_else(|| VerificationResult::default().categories());
+
+        let environment = json!({
+            "os": std::env::consts::OS,
+            "family": std::env::consts::FAMILY,
+            "arch": std::env::consts::ARCH,
+            "process_id": std::process::id(),
+            "protocol_version": crate::PROTOCOL_VERSION,
+            "codeforge_version": env!("CARGO_PKG_VERSION"),
+        });
+        // `trusted` is never claimed: this build has no trusted external content
+        // source, so every byte here is either derived from the analyzed workspace
+        // or synthesized by the server.
+        let provenance = json!({
+            "category": "repository",
+            "produced_by": "evidence_export",
+            "codeforge_version": env!("CARGO_PKG_VERSION"),
+            "workspace_root": root,
+            "authorization_grant_sources": self
+                .policy
+                .authorization()
+                .grants()
+                .iter()
+                .map(|grant| grant.source().label())
+                .collect::<Vec<_>>(),
+            "trusted_content_source": false,
+        });
+        // Decision 6 of ADR-0010: `applied: false` with no pipeline connected must
+        // not be indistinguishable from "scanned and found nothing", so the scanned
+        // count is reported as zero rather than omitted.
+        let redaction = json!({
+            "applied": false,
+            "rules": [],
+            "scanned_bytes": 0,
+            "note": "no redaction pipeline is connected; artifact bytes are written as produced",
+        });
+        let mut warnings = vec![
+            Warning {
+                code: "CF_EVIDENCE_UNVERIFIED".to_owned(),
+                message: "hashes are fingerprints, not signatures; the bundle is not signed"
+                    .to_owned(),
+            },
+            Warning {
+                code: "CF_EVIDENCE_UNREDACTED".to_owned(),
+                message:
+                    "no redaction pipeline is connected; exported bytes may carry workspace content"
+                        .to_owned(),
+            },
+        ];
+
         if kind == "path" {
-            let dir = root.join(".codeforge").join("evidence");
-            std::fs::create_dir_all(&dir).map_err(|e| ToolError::internal(e.to_string()))?;
-            let mut written = Vec::new();
-            for (name, content) in &artifacts {
-                let path = dir.join(name);
-                std::fs::write(&path, content).map_err(|e| ToolError::internal(e.to_string()))?;
-                written.push(path);
+            let evidence_dir = root.join(".codeforge").join("evidence");
+            let (prev_hash, mismatches, has_previous) = recheck_previous_manifest(&evidence_dir);
+            let content_integrity = match (has_previous, mismatches.is_empty()) {
+                (false, _) => "unverified",
+                (true, true) => "verified",
+                (true, false) => "corrupted",
+            };
+            if content_integrity == "corrupted" {
+                warnings.push(Warning {
+                    code: "CF_EVIDENCE_CORRUPTED".to_owned(),
+                    message: format!(
+                        "artifacts recorded by an earlier manifest no longer match: {}",
+                        serde_json::to_string(&mismatches).unwrap_or_default()
+                    ),
+                });
             }
+
+            let workspace = WorkspaceManager::open(&root).map_err(workspace_error)?;
+            let mut index = Vec::new();
+            let mut paths = Vec::new();
+            let mut hashes = Vec::new();
+            let mut duplicate = true;
+            for (position, (name, content)) in artifacts.iter().enumerate() {
+                let relative =
+                    Path::new(".codeforge")
+                        .join("evidence")
+                        .join(content_addressed_name(
+                            name,
+                            &hash_bytes(content.as_bytes()),
+                        ));
+                let written = match workspace.write_artifact(&relative, content.as_bytes()) {
+                    Ok(written) => written,
+                    // Decision 5's recovery contract: a partial failure has to say
+                    // which artifacts landed and which did not, so the caller can
+                    // retry without re-reading the directory and guessing.
+                    Err(error) => {
+                        return Err(workspace_error(error).with_details(json!({
+                            "written": index,
+                            "pending": artifacts[position..]
+                                .iter()
+                                .map(|(pending_name, _)| pending_name.as_str())
+                                .collect::<Vec<_>>(),
+                        })));
+                    }
+                };
+                duplicate &= !written.written;
+                let file_name = written
+                    .relative_path
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| written.relative_path.to_string_lossy().into_owned());
+                index.push(json!({
+                    // `name` is relative to the evidence directory, which is where the
+                    // manifest lives, so a later recheck resolves it without needing to
+                    // know the workspace layout.
+                    "name": file_name,
+                    "relative_path": written.relative_path,
+                    "logical_name": name,
+                    "sha256": written.hash,
+                    "bytes": written.bytes,
+                }));
+                paths.push(written.path);
+                hashes.push(json!({
+                    "artifact": name,
+                    "sha256": written.hash,
+                    "written_as": written.relative_path,
+                }));
+            }
+            let bundle_hash = bundle_hash(&index);
+            let generated_at = manifest_timestamp();
+            let manifest = json!({
+                "schema_version": 2,
+                "generated_at": generated_at,
+                "codeforge_version": env!("CARGO_PKG_VERSION"),
+                "repository": root,
+                "format": format,
+                "diagnostics_count": diagnostics.len(),
+                "artifacts": index,
+                "bundle_hash": bundle_hash,
+                "prev_hash": prev_hash,
+                "correlation": correlation,
+                "categories": categories,
+                "content_integrity": content_integrity,
+                "integrity_mismatches": mismatches,
+                "provenance": provenance,
+                "signature": "absent",
+                "redaction": redaction,
+                "environment": environment,
+            });
+            let manifest_bytes = serde_json::to_string_pretty(&manifest)
+                .map_err(|error| ToolError::internal(error.to_string()))?;
+            let manifest_relative = Path::new(".codeforge").join("evidence").join(format!(
+                "manifest-{}.json",
+                &hash_bytes(manifest_bytes.as_bytes())[..12]
+            ));
+            let manifest_written =
+                match workspace.write_artifact(&manifest_relative, manifest_bytes.as_bytes()) {
+                    Ok(written) => written,
+                    Err(error) => {
+                        return Err(workspace_error(error).with_details(json!({
+                            "written": index,
+                            "pending": ["manifest"],
+                        })));
+                    }
+                };
+
             return Ok((
-                json!({ "path": written, "hashes": hashes, "integrity": "unverified", "redaction": { "applied": false, "rules": [] } }),
-                Capability::new("evidence", ["完整性为 unverified"]),
+                json!({
+                    // Legacy shape, unchanged in meaning: absolute paths written and
+                    // a fingerprint per logical artifact. `integrity` below is the
+                    // old single grade and is not the conclusion.
+                    "path": paths,
+                    "hashes": hashes,
+                    "integrity": "unverified",
+                    "redaction": redaction,
+                    "manifest": {
+                        "path": manifest_written.path,
+                        "relative_path": manifest_written.relative_path,
+                        "sha256": manifest_written.hash,
+                        "schema_version": 2,
+                        "bundle_hash": bundle_hash,
+                        "prev_hash": prev_hash,
+                        "duplicate": !manifest_written.written,
+                    },
+                    "artifacts": index,
+                    "correlation": correlation,
+                    "categories": categories,
+                    "content_integrity": content_integrity,
+                    "integrity_mismatches": mismatches,
+                    "provenance": provenance,
+                    "signature": "absent",
+                    "environment": environment,
+                    "duplicate": duplicate,
+                    "generated_at": generated_at,
+                    "diagnostics_count": diagnostics.len(),
+                }),
+                Capability::new(
+                    "evidence",
+                    [
+                        "结论口径是 categories 与 content_integrity/provenance/signature 三分",
+                        "integrity 为兼容字段，只表示未签名",
+                        "工件按内容寻址命名，重复导出幂等且不覆盖既有证据",
+                        "写出经工作区受控接口，与 apply/undo 共用排他锁",
+                    ],
+                ),
                 warnings,
                 false,
-                vec![EvidenceItem::new("evidence_export")],
+                vec![EvidenceItem::hashed("evidence_export", bundle_hash)],
             ));
         }
-        let inline = artifacts.into_iter().collect::<Vec<_>>();
+
+        let hashes = artifacts
+            .iter()
+            .map(|(name, content)| {
+                json!({ "artifact": name, "sha256": hash_bytes(content.as_bytes()) })
+            })
+            .collect::<Vec<_>>();
+        let inline = artifacts
+            .into_iter()
+            .map(|(name, content)| json!({ "kind": name, "content": content }))
+            .collect::<Vec<_>>();
         Ok((
-            json!({ "bundle": json!({
-                "schema_version": 1,
-                "generated_at": std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or(0),
-                "repository": root,
-                "diagnostics_count": diagnostics.len(),
-            }), "artifacts": inline.into_iter().map(|(name, content)| json!({ "kind": name, "content": content })).collect::<Vec<_>>(), "hashes": hashes, "integrity": "unverified", "redaction": { "applied": false, "rules": [] } }),
-            Capability::new("evidence", ["完整性为 unverified"]),
+            json!({
+                "bundle": json!({
+                    "schema_version": 2,
+                    "generated_at": unix_seconds(),
+                    "repository": root,
+                    "diagnostics_count": diagnostics.len(),
+                }),
+                "artifacts": inline,
+                "hashes": hashes,
+                "integrity": "unverified",
+                "redaction": redaction,
+                "correlation": correlation,
+                "categories": categories,
+                "content_integrity": "unverified",
+                "provenance": provenance,
+                "signature": "absent",
+                "environment": environment,
+            }),
+            Capability::new(
+                "evidence",
+                [
+                    "结论口径是 categories 与 content_integrity/provenance/signature 三分",
+                    "integrity 为兼容字段，只表示未签名",
+                    "内联导出不落盘，content_integrity 恒为 unverified",
+                ],
+            ),
             warnings,
             false,
             vec![EvidenceItem::new("evidence_export")],
         ))
+    }
+
+    /// Rejects a self-reported correlation the ledger cannot back.
+    ///
+    /// The claimed ids are checked against what this server actually produced for
+    /// the same request, so a fabricated chain fails closed rather than being
+    /// recorded in an export that later looks authoritative.
+    fn require_correlation_is_backed(
+        &self,
+        arguments: &Value,
+        request_id: Option<&str>,
+    ) -> Result<(), ToolError> {
+        let Some(claimed) = arguments
+            .get("correlation")
+            .filter(|value| !value.is_null())
+        else {
+            return Ok(());
+        };
+        let claimed = claimed.as_object().ok_or_else(|| {
+            ToolError::invalid_input("CF_EVIDENCE_CORRELATION", "correlation must be an object")
+        })?;
+        let Some(id) = request_id else {
+            return Err(ToolError::new(
+                "CF_EVIDENCE_CORRELATION",
+                ErrorKind::Conflict,
+                "a correlation was claimed but the transport supplied no request id to check it against",
+            ));
+        };
+        let unbacked = |what: String| {
+            ToolError::new(
+                "CF_EVIDENCE_CORRELATION",
+                ErrorKind::Conflict,
+                format!(
+                    "{what} was claimed but this server recorded no such work for request {id}"
+                ),
+            )
+        };
+        if let Some(transaction_id) = claimed.get("transaction_id").and_then(Value::as_str)
+            && !self.ledger.has_transaction(id, transaction_id)
+        {
+            return Err(unbacked(format!("transaction {transaction_id}")));
+        }
+        if let Some(preview_id) = claimed.get("preview_id").and_then(Value::as_str)
+            && !self.ledger.has_preview(id, preview_id)
+        {
+            return Err(unbacked(format!("preview {preview_id}")));
+        }
+        if let Some(plan_hash) = claimed.get("plan_hash").and_then(Value::as_str)
+            && !self.ledger.has_verification_plan(id, plan_hash)
+        {
+            return Err(unbacked(format!("verification plan {plan_hash}")));
+        }
+        Ok(())
     }
 
     fn store_preview(&self, id: String, root: PathBuf, preview: PreparedChange) {
@@ -1419,6 +1733,117 @@ fn preview_edits(root: &Path, source: &Value) -> Result<PreparedChange, ToolErro
         .map_err(transform_error)
 }
 
+/// Names an artifact after the content it carries.
+///
+/// Content addressing is what makes a repeat export idempotent without ever
+/// overwriting earlier evidence: identical bytes produce an identical name so the
+/// write is a no-op, and different bytes land beside the old file instead of
+/// replacing audit evidence.
+fn content_addressed_name(name: &str, hash: &str) -> String {
+    let prefix: String = hash.chars().take(12).collect();
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => format!("{stem}-{prefix}.{extension}"),
+        _ => format!("{name}-{prefix}"),
+    }
+}
+
+/// Hash over the artifact index, so two exports carrying the same bytes produce
+/// the same bundle hash regardless of when they ran.
+fn bundle_hash(index: &[Value]) -> String {
+    hash_bytes(serde_json::to_string(index).unwrap_or_default().as_bytes())
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Microsecond stamp for the manifest chain head.
+///
+/// Seconds are not enough: two exports inside the same second would tie, and the
+/// tie-break would then choose the chain head by file name rather than by time, so
+/// an export could chain onto a manifest that is not the latest one.
+fn manifest_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+/// Finds the manifest an export chains onto and rechecks the artifacts it recorded.
+///
+/// Returns `(previous bundle hash, mismatches, whether a manifest exists at all)`.
+/// No manifest means the first export: there is nothing to compare against, so
+/// integrity can only be `unverified`. Computing a fresh hash is not the same claim
+/// as matching one that was written earlier.
+fn recheck_previous_manifest(evidence_dir: &Path) -> (Option<String>, Vec<Value>, bool) {
+    let Ok(entries) = std::fs::read_dir(evidence_dir) else {
+        return (None, Vec::new(), false);
+    };
+    let mut candidates: Vec<(u64, String, Value)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("manifest-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&content) else {
+            continue;
+        };
+        let at = value
+            .get("generated_at")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        candidates.push((at, name, value));
+    }
+    // Newest first, file name as the tie-break so the choice does not depend on
+    // directory order.
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
+    let Some((_, _, manifest)) = candidates.into_iter().next() else {
+        return (None, Vec::new(), false);
+    };
+    let prev_hash = manifest
+        .get("bundle_hash")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let recorded = manifest
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut mismatches = Vec::new();
+    for artifact in &recorded {
+        let Some(name) = artifact.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(expected) = artifact.get("sha256").and_then(Value::as_str) else {
+            continue;
+        };
+        match std::fs::read(evidence_dir.join(name)) {
+            Ok(bytes) => {
+                let found = hash_bytes(&bytes);
+                if found != expected {
+                    mismatches.push(json!({
+                        "artifact": name,
+                        "expected": expected,
+                        "found": found,
+                    }));
+                }
+            }
+            Err(error) => mismatches.push(json!({
+                "artifact": name,
+                "expected": expected,
+                "error": error.to_string(),
+            })),
+        }
+    }
+    (prev_hash, mismatches, true)
+}
+
 fn render_artifacts(
     format: &str,
     root: &Path,
@@ -1428,6 +1853,10 @@ fn render_artifacts(
         "json" => Some(vec![(
             "evidence.json".to_owned(),
             serde_json::to_string_pretty(&json!({
+                // This artifact carries its own version, and the manifest carries a
+                // different one. Without the discriminator a reader that opened both
+                // would see two `schema_version` keys and assume they disagree.
+                "document": "diagnostics",
                 "schema_version": 1,
                 "repository": root,
                 "diagnostics": diagnostics,
@@ -1578,6 +2007,36 @@ fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
                 path.display()
             ),
             retryable: false,
+            details: None,
+        },
+        codeforge_workspace::WorkspaceError::WorkspaceBusy(path) => ToolError {
+            code: "CF_WORKSPACE_BUSY".to_owned(),
+            kind: ErrorKind::Conflict,
+            message: format!(
+                "workspace is busy, another operation holds the lock: {}",
+                path.display()
+            ),
+            retryable: true,
+            details: None,
+        },
+        codeforge_workspace::WorkspaceError::NotRegularFile(path) => ToolError {
+            code: "CF_NOT_REGULAR_FILE".to_owned(),
+            kind: ErrorKind::Denied,
+            message: format!(
+                "write target exists but is not a regular file: {}",
+                path.display()
+            ),
+            retryable: false,
+            details: None,
+        },
+        codeforge_workspace::WorkspaceError::ArtifactCorrupted(path) => ToolError {
+            code: "CF_ARTIFACT_CORRUPTED".to_owned(),
+            kind: ErrorKind::Internal,
+            message: format!(
+                "write did not round-trip, the temporary file was discarded: {}",
+                path.display()
+            ),
+            retryable: true,
             details: None,
         },
         other => ToolError::internal(other.to_string()),
@@ -2169,7 +2628,7 @@ mod tests {
             "preview_id": preview_id
         });
         let error = server
-            .handle_tool_with_cancellation("change_apply", &apply_args, Some(token))
+            .handle_tool_with_context("change_apply", &apply_args, Some(token), None)
             .await
             .expect_err("apply must refuse to write with a fired token");
         assert_eq!(error.kind, ErrorKind::Cancelled);
@@ -2460,10 +2919,14 @@ mod tests {
             .handle_tool("evidence_export", &arguments)
             .await
             .expect("export");
-        assert_eq!(data["bundle"]["schema_version"], 1);
+        assert_eq!(
+            data["bundle"]["schema_version"], 2,
+            "the bundle carries the conclusive categories and the three-way split, so \
+             it is not the schema_version 1 shape"
+        );
         assert_eq!(
             data["integrity"], "unverified",
-            "hashes are fingerprints, not signatures"
+            "the legacy single grade stays, and only ever says the bundle is unsigned"
         );
         let artifacts = data["artifacts"].as_array().expect("artifacts");
         assert!(
@@ -2500,6 +2963,575 @@ mod tests {
             .expect_err("unknown export format");
         assert_eq!(error.code, "CF_EVIDENCE_FORMAT");
         assert_eq!(error.kind, ErrorKind::InvalidInput);
+    }
+
+    /// ADR-0010 decision 1: the export reports every category with its own status
+    /// and never re-promotes a folded level into the conclusion.
+    #[tokio::test]
+    async fn evidence_export_reports_categories_not_a_single_level() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let server = McpServer::new();
+        let (data, _cap, _warnings, _truncated, _ev) = server
+            .handle_tool(
+                "evidence_export",
+                &json!({ "root": dir.path().to_str().unwrap(), "format": "json" }),
+            )
+            .await
+            .expect("export");
+        let categories = data["categories"].as_array().expect("categories");
+        let names: Vec<&str> = categories
+            .iter()
+            .map(|entry| entry["category"].as_str().expect("category name"))
+            .collect();
+        for expected in [
+            "heuristic",
+            "static_analysis",
+            "compiler_verified",
+            "test_verified",
+            "differential_verified",
+            "equivalence_verified",
+            "benchmark_evidence",
+            "unverified",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "every category must be listed; {expected} is missing from {names:?}"
+            );
+        }
+        assert!(
+            categories.iter().all(|entry| entry["status"] == "not_run"),
+            "no verification ran, so no category may claim a pass"
+        );
+        assert!(
+            data.get("evidence_level").is_none(),
+            "a folded evidence level must not reappear as the export conclusion"
+        );
+        assert_eq!(
+            data["integrity"], "unverified",
+            "the legacy grade stays and only ever says the bundle is unsigned"
+        );
+    }
+
+    /// ADR-0010 decision 2: the chain is read back out of the server's own ledger,
+    /// naming the transaction this request really produced.
+    #[tokio::test]
+    async fn evidence_export_correlates_preview_transaction_and_verification() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.py"), "x = 1\n").expect("write");
+        let root = dir.path().to_str().unwrap().to_owned();
+        let server = McpServer::authorized_for(
+            dir.path(),
+            [
+                PermissionLevel::Read,
+                PermissionLevel::Prepare,
+                PermissionLevel::Write,
+            ],
+            std::iter::empty::<&str>(),
+        );
+        let request_id = "req-correlation";
+        let (preview_data, ..) = server
+            .handle_tool_with_context(
+                "change_preview",
+                &json!({
+                    "root": root,
+                    "source": {
+                        "kind": "edits",
+                        "edits": [{ "path": "a.py", "replacement": "x = 11\n" }]
+                    }
+                }),
+                None,
+                Some(request_id),
+            )
+            .await
+            .expect("preview");
+        let preview_id = preview_data["preview_id"]
+            .as_str()
+            .expect("preview_id")
+            .to_owned();
+        let (applied, ..) = server
+            .handle_tool_with_context(
+                "change_apply",
+                &json!({ "root": root, "preview_id": preview_id }),
+                None,
+                Some(request_id),
+            )
+            .await
+            .expect("apply");
+        let transaction_id = applied["transaction_id"]
+            .as_str()
+            .expect("transaction_id")
+            .to_owned();
+        let applied_files = applied["applied"].as_array().expect("applied").len();
+
+        let (data, ..) = server
+            .handle_tool_with_context(
+                "evidence_export",
+                &json!({ "root": root, "format": "json" }),
+                None,
+                Some(request_id),
+            )
+            .await
+            .expect("export");
+
+        let correlation = &data["correlation"];
+        assert_eq!(correlation["request_id"], request_id);
+        let resolved: Vec<String> = correlation["resolved"]
+            .as_array()
+            .expect("resolved")
+            .iter()
+            .map(|stage| stage.as_str().expect("stage").to_owned())
+            .collect();
+        for stage in ["workspace", "preview", "transaction"] {
+            assert!(
+                resolved.iter().any(|entry| entry == stage),
+                "{stage} must be resolved, got {resolved:?}"
+            );
+        }
+        let missing: Vec<(String, String)> = correlation["missing"]
+            .as_array()
+            .expect("missing")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["stage"].as_str().expect("stage").to_owned(),
+                    entry["reason"].as_str().expect("reason").to_owned(),
+                )
+            })
+            .collect();
+        assert!(
+            missing.contains(&("verification".to_owned(), "no_verification".to_owned())),
+            "no verification ran for this request, so it must be listed as missing: {missing:?}"
+        );
+        assert_eq!(correlation["previews"][0], preview_id);
+        assert_eq!(
+            correlation["transactions"][0]["transaction_id"], transaction_id,
+            "the export must name the transaction this request actually produced"
+        );
+        assert_eq!(correlation["transactions"][0]["preview_id"], preview_id);
+        assert_eq!(
+            correlation["transactions"][0]["files"], applied_files,
+            "the ledger must record as many files as the apply reported"
+        );
+        assert!(correlation["verification"].is_null());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).expect("read a"),
+            "x = 11\n",
+            "the correlated export describes the state the apply produced"
+        );
+    }
+
+    /// ADR-0010 decision 2: an unbroken chain is never implied. Every stage with no
+    /// record is listed with a reason, and "no request id" is not "an empty record".
+    #[tokio::test]
+    async fn evidence_export_lists_missing_correlation_with_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let server = McpServer::new();
+        let arguments = json!({ "root": dir.path().to_str().unwrap(), "format": "json" });
+
+        let (with_id, ..) = server
+            .handle_tool_with_context("evidence_export", &arguments, None, Some("req-idle"))
+            .await
+            .expect("export");
+        let pairs: Vec<(String, String)> = with_id["correlation"]["missing"]
+            .as_array()
+            .expect("missing")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["stage"].as_str().expect("stage").to_owned(),
+                    entry["reason"].as_str().expect("reason").to_owned(),
+                )
+            })
+            .collect();
+        for (stage, reason) in [
+            ("workspace", "no_record"),
+            ("preview", "no_record"),
+            ("transaction", "no_record"),
+            ("verification", "no_record"),
+        ] {
+            assert!(
+                pairs.contains(&(stage.to_owned(), reason.to_owned())),
+                "{stage} must be reported missing with {reason}, got {pairs:?}"
+            );
+        }
+        assert!(
+            with_id["correlation"]["resolved"]
+                .as_array()
+                .expect("resolved")
+                .is_empty(),
+            "an idle request resolves nothing"
+        );
+
+        let (without_id, ..) = server
+            .handle_tool("evidence_export", &arguments)
+            .await
+            .expect("export");
+        assert!(without_id["correlation"]["request_id"].is_null());
+        assert!(
+            without_id["correlation"]["missing"]
+                .as_array()
+                .expect("missing")
+                .iter()
+                .all(|entry| entry["reason"] == "no_request_id"),
+            "without a request id every stage is unattributable"
+        );
+    }
+
+    /// ADR-0010 decision 2: a claimed chain the ledger cannot back is refused, and
+    /// the same claim is accepted once the server really produced it. Rejecting
+    /// every claim would also pass, so the accepted half is what makes this test
+    /// mean something.
+    #[tokio::test]
+    async fn evidence_export_rejects_self_reported_correlation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.py"), "x = 1\n").expect("write");
+        let root = dir.path().to_path_buf();
+        let server = McpServer::authorized_for(
+            &root,
+            [
+                PermissionLevel::Read,
+                PermissionLevel::Prepare,
+                PermissionLevel::Write,
+            ],
+            std::iter::empty::<&str>(),
+        );
+        let error = server
+            .handle_tool_with_context(
+                "evidence_export",
+                &json!({
+                    "root": root.to_str().unwrap(),
+                    "format": "json",
+                    "destination": { "kind": "path" },
+                    "correlation": { "transaction_id": "fabricated-transaction" },
+                }),
+                None,
+                Some("req-fabricated"),
+            )
+            .await
+            .expect_err("a transaction the ledger never produced");
+        assert_eq!(error.code, "CF_EVIDENCE_CORRELATION");
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(
+            !root.join(".codeforge").join("evidence").exists(),
+            "a rejected correlation must leave no evidence behind"
+        );
+
+        let request_id = "req-backed";
+        let (preview_data, ..) = server
+            .handle_tool_with_context(
+                "change_preview",
+                &json!({
+                    "root": root.to_str().unwrap(),
+                    "source": {
+                        "kind": "edits",
+                        "edits": [{ "path": "a.py", "replacement": "x = 11\n" }]
+                    }
+                }),
+                None,
+                Some(request_id),
+            )
+            .await
+            .expect("preview");
+        let preview_id = preview_data["preview_id"]
+            .as_str()
+            .expect("preview_id")
+            .to_owned();
+        let (applied, ..) = server
+            .handle_tool_with_context(
+                "change_apply",
+                &json!({ "root": root.to_str().unwrap(), "preview_id": preview_id }),
+                None,
+                Some(request_id),
+            )
+            .await
+            .expect("apply");
+        let transaction_id = applied["transaction_id"]
+            .as_str()
+            .expect("transaction_id")
+            .to_owned();
+
+        let (data, ..) = server
+            .handle_tool_with_context(
+                "evidence_export",
+                &json!({
+                    "root": root.to_str().unwrap(),
+                    "format": "json",
+                    "destination": { "kind": "path" },
+                    "correlation": {
+                        "preview_id": preview_id,
+                        "transaction_id": transaction_id,
+                    }
+                }),
+                None,
+                Some(request_id),
+            )
+            .await
+            .expect("a claim the ledger can back must be accepted");
+        assert_eq!(data["correlation"]["resolved"][0], "workspace");
+        assert_eq!(
+            data["correlation"]["transactions"][0]["transaction_id"], transaction_id,
+            "the backed claim must also appear as the server's own record"
+        );
+    }
+
+    /// ADR-0010 decisions 4 and 5: integrity, provenance and signature are separate
+    /// claims, the first export can only be `unverified`, a later export compares
+    /// against the manifest it chained onto, and tampering is reported rather than
+    /// silently re-stamped.
+    #[tokio::test]
+    async fn evidence_export_separates_integrity_provenance_and_signature() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let root = dir.path().to_path_buf();
+        let server = McpServer::authorized_for(
+            &root,
+            [PermissionLevel::Read, PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        );
+        let arguments = json!({
+            "root": root.to_str().unwrap(),
+            "format": "json",
+            "destination": { "kind": "path" },
+        });
+        let (first, ..) = server
+            .handle_tool_with_context("evidence_export", &arguments, None, Some("req-integrity-1"))
+            .await
+            .expect("first export");
+        assert_eq!(
+            first["content_integrity"], "unverified",
+            "the first export has no manifest to compare against"
+        );
+        assert_eq!(
+            first["signature"], "absent",
+            "unsigned must be stated, not omitted"
+        );
+        assert_eq!(first["provenance"]["category"], "repository");
+        assert_eq!(first["provenance"]["trusted_content_source"], false);
+        assert!(first["manifest"]["prev_hash"].is_null());
+        assert_eq!(first["duplicate"], false);
+
+        let (second, ..) = server
+            .handle_tool_with_context("evidence_export", &arguments, None, Some("req-integrity-2"))
+            .await
+            .expect("second export");
+        assert_eq!(
+            second["content_integrity"], "verified",
+            "the artifacts the previous manifest recorded are still on disk unchanged"
+        );
+        assert_eq!(
+            second["duplicate"], true,
+            "identical bytes must not be rewritten"
+        );
+        assert_eq!(
+            second["manifest"]["prev_hash"], first["manifest"]["bundle_hash"],
+            "the manifest must chain onto the export before it"
+        );
+        assert_eq!(second["signature"], "absent");
+        assert!(
+            second["integrity_mismatches"]
+                .as_array()
+                .expect("mismatches")
+                .is_empty()
+        );
+
+        let evidence_dir = root.join(".codeforge").join("evidence");
+        let tampered = second["artifacts"][0]["name"]
+            .as_str()
+            .expect("artifact name");
+        let tampered_name = Path::new(tampered)
+            .file_name()
+            .expect("file name")
+            .to_owned();
+        std::fs::write(evidence_dir.join(&tampered_name), b"tampered").expect("tamper");
+
+        let (third, _cap, warnings, ..) = server
+            .handle_tool_with_context("evidence_export", &arguments, None, Some("req-integrity-3"))
+            .await
+            .expect("third export");
+        assert_eq!(
+            third["content_integrity"], "corrupted",
+            "a manifest whose recorded artifact no longer matches is corruption"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.code == "CF_EVIDENCE_CORRUPTED"),
+            "corruption must be warned about, not only recorded"
+        );
+        let mismatches = third["integrity_mismatches"]
+            .as_array()
+            .expect("mismatches");
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(
+            mismatches[0]["artifact"],
+            tampered_name.to_string_lossy().as_ref(),
+            "the mismatch must name the artifact, so the tampered copy stays traceable \
+             even though the export repairs it"
+        );
+        assert_eq!(mismatches[0]["found"].as_str().expect("found").len(), 64);
+        assert_eq!(
+            hash_bytes(&std::fs::read(evidence_dir.join(&tampered_name)).expect("read back")),
+            third["artifacts"][0]["sha256"].as_str().expect("sha256"),
+            "the export rewrites the artifact from the content it was given"
+        );
+        assert_eq!(third["signature"], "absent");
+    }
+
+    /// ADR-0010 decision 5: content-addressed names make a repeat export idempotent,
+    /// keep different generations side by side, and leave the manifest append-only.
+    #[tokio::test]
+    async fn evidence_export_path_writes_are_content_addressed_and_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let root = dir.path().to_path_buf();
+        let server = McpServer::authorized_for(
+            &root,
+            [PermissionLevel::Read, PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        );
+        let evidence_dir = root.join(".codeforge").join("evidence");
+        let arguments_for = |format: &str| {
+            json!({
+                "root": root.to_str().unwrap(),
+                "format": format,
+                "destination": { "kind": "path" },
+            })
+        };
+
+        let (first, ..) = server
+            .handle_tool_with_context(
+                "evidence_export",
+                &arguments_for("json"),
+                None,
+                Some("req-names-1"),
+            )
+            .await
+            .expect("export");
+        assert_eq!(first["duplicate"], false);
+        let first_path = first["path"][0].as_str().expect("path").to_owned();
+        let first_name = Path::new(&first_path)
+            .file_name()
+            .expect("file name")
+            .to_string_lossy()
+            .into_owned();
+        assert_ne!(
+            first_name, "evidence.json",
+            "artifacts are named after their content, not after a fixed name"
+        );
+        assert!(first_name.starts_with("evidence-") && first_name.ends_with(".json"));
+
+        let before = std::fs::read_dir(&evidence_dir).expect("read_dir").count();
+        let (second, ..) = server
+            .handle_tool_with_context(
+                "evidence_export",
+                &arguments_for("json"),
+                None,
+                Some("req-names-2"),
+            )
+            .await
+            .expect("repeat export");
+        assert_eq!(
+            second["duplicate"], true,
+            "identical bytes must not be rewritten"
+        );
+        assert_eq!(
+            second["path"][0].as_str().expect("path"),
+            first_path,
+            "the same content must resolve to the same artifact"
+        );
+        assert_eq!(
+            std::fs::read_dir(&evidence_dir).expect("read_dir").count(),
+            before + 1,
+            "only the append-only manifest may be added by a repeat export"
+        );
+
+        for (format, request_id, stem) in [
+            ("sarif", "req-names-3", "diagnostics"),
+            ("markdown", "req-names-4", "report"),
+        ] {
+            let (data, ..) = server
+                .handle_tool_with_context(
+                    "evidence_export",
+                    &arguments_for(format),
+                    None,
+                    Some(request_id),
+                )
+                .await
+                .expect("export");
+            assert_eq!(
+                data["duplicate"], false,
+                "a format not exported before creates new artifacts"
+            );
+            let written = data["path"][0].as_str().expect("path");
+            let name = Path::new(written)
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                name.starts_with(&format!("{stem}-")),
+                "{format} must produce {stem}-<content hash>, got {name}"
+            );
+        }
+
+        let names: Vec<String> = std::fs::read_dir(&evidence_dir)
+            .expect("read_dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with("manifest-"))
+            .collect();
+        assert_eq!(
+            names.len(),
+            3,
+            "three generations must sit side by side, none overwriting another: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with("evidence-")),
+            "the json generation must survive later exports: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with("diagnostics-")),
+            "the sarif generation must be present: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with("report-")),
+            "the markdown generation must be present: {names:?}"
+        );
+    }
+
+    /// ADR-0010 decision 6: with no redaction pipeline connected the export says so,
+    /// and "scanned nothing" stays distinguishable from "scanned and found nothing".
+    #[tokio::test]
+    async fn evidence_export_warns_when_unredacted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
+        let server = McpServer::new();
+        let (data, _cap, warnings, _truncated, _ev) = server
+            .handle_tool(
+                "evidence_export",
+                &json!({ "root": dir.path().to_str().unwrap(), "format": "json" }),
+            )
+            .await
+            .expect("export");
+        assert_eq!(data["redaction"]["applied"], false);
+        assert_eq!(
+            data["redaction"]["scanned_bytes"], 0,
+            "zero scanned bytes must be stated, not omitted"
+        );
+        assert!(
+            data["redaction"]["rules"]
+                .as_array()
+                .expect("rules")
+                .is_empty()
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.code == "CF_EVIDENCE_UNREDACTED"),
+            "an unredacted export must carry the warning"
+        );
     }
 
     #[tokio::test]

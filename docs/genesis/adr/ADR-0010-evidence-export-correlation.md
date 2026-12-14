@@ -41,9 +41,9 @@
    - `provenance: trusted | repository | synthesized` —— 记来源类别与产生该内容的授权来源（`GrantSource`）、工具链快照、工作区根哈希；
    - `signature: absent` —— 显式声明未签名（ADR-0005 决策 4 把签名列为可选增强），**不得**留空或省略该字段，以免被读成「已签名」。
    清单含 `schema_version`、`codeforge_version`、束级哈希与 `prev_hash`（追加式证据目录的链头），写入只追加、不物理删除（决策 3 的撤销以新记录表达）。
-5. **重复导出、并发写与失败恢复有确定语义。** 工件名含内容哈希前缀，重复导出同内容即**幂等**（回读哈希相符则不重写，记 `duplicate: true`）；不同内容不覆盖既有工件而是并列追加，由清单区分。并发写由排他锁与 temp `create_new` 双重兜底，冲突表现为显式 `WorkspaceBusy` 而非静默交错。失败恢复：写出失败即清理本次 temp 并在返回里列出**已落盘**的工件与未落盘的清单，调用方可据此重试而不必猜测。
-6. **脱敏是诚实字段，不是占位。** `redaction` 必须反映**实际执行**的管道：无规则命中时记 `{"applied": true, "rules": [], "scanned": <字节数>}` 表示「扫过且无命中」，与「未扫」可区分；命中时记规则 ID 与命中计数，**原值不落盘**（ADR-0005 决策 7）。在脱敏管道真正接入前，导出一律记 `applied: false` 并附告警 `CF_EVIDENCE_UNREDACTED`，不得再输出恒假的 `{"applied": false, "rules": []}` 而不带告警。
-7. **旧字段保留但不得充当结论。** `schema_version: 1` 的既有 inline/path 形状保留（读旧写新），新增字段一律可选或置于新键下；`diagnostics_count`、`path`、`hashes` 保持原义。任何消费者若只读旧字段，得到的仍是「未经验证的诊断指纹」，不会被误读为完整证据束。
+5. **重复导出、并发写与失败恢复有确定语义。** 工件名含内容哈希前缀，重复导出同内容即**幂等**（回读哈希相符则不重写，记 `duplicate: true`）；不同内容不覆盖既有工件而是并列追加，由清单区分。`duplicate` 只描述**工件**，不描述 manifest：manifest 是「本次导出」的记录，按决策 4 只追加，因此重复导出必然新增一个 manifest，目录只增不减。并发写由排他锁与 temp `create_new` 双重兜底，冲突表现为显式 `WorkspaceBusy` 而非静默交错。失败恢复的语义是「**报告并修复**」：写出失败即清理本次 temp，并在返回里列出**已落盘**的工件与未落盘的清单，调用方可据此重试而不必猜测；下一次导出会重新校验上一份 manifest 记录的哈希，篡改以 `content_integrity: corrupted` 与逐条 `integrity_mismatches` 显式上报，篡改副本的 SHA-256 被保留供事后比对。
+6. **脱敏是诚实字段，不是占位。** `redaction` 必须反映**实际执行**的管道：无规则命中时记 `{"applied": true, "rules": [], "scanned_bytes": <字节数>}` 表示「扫过且无命中」，与「未扫」可区分；命中时记规则 ID 与命中计数，**原值不落盘**（ADR-0005 决策 7）。在脱敏管道真正接入前，导出一律记 `applied: false`、`rules: []`、`scanned_bytes: 0` 并附告警 `CF_EVIDENCE_UNREDACTED`，不得再输出恒假的 `{"applied": false, "rules": []}` 而不带告警。键名统一为 `scanned_bytes`，避免文档与载荷各写一个名字。
+7. **旧字段保留但不得充当结论；载荷版本升为 2。** 既有 inline/path 形状保留（读旧写新），新增字段一律可选或置于新键下；`diagnostics_count`、`path`、`hashes`、`integrity` 保持原义——其中 `integrity` 只表示「束未签名」，永远不再充当等级结论。**`schema_version` 由 1 升为 2**：载荷形状发生了实质变化（新增 `correlation`/`categories`/`content_integrity`/`provenance`/`signature`/`redaction`/`environment` 与清单链），版本号是唯一可被消费者发现的形状信号，静默扩展 v1 会让「读旧字段」的消费者误以为自己读到了完整证据。`evidence_level` **不进入导出载荷**——它在旧导出里也不存在，把它加进来才会造成「单等级结论」的回潮。**同名键不得指两件事**：`evidence.json` 工件内部本就有自己的 `schema_version: 1`（诊断文档形状），与束级 `schema_version: 2` 同名不同义，故该工件加 `document: "diagnostics"` 作判别键，避免读者同时打开两者时以为版本自相矛盾。
 
 ## 理由
 
@@ -83,23 +83,31 @@
 | 类别集合含全部八类且缺失显式列出 | `protocol::tests::verification_categories_list_every_category_with_status` | **已落地**（`30 passed`，protocol 原 27） |
 | 折叠口径与类别口径并存且互不冒充 | `protocol::tests::categories_keep_slots_separate_where_evidence_level_folds_them` | **已落地**：`build` 通过时 `evidence_level() == Compiled` 而 `tests` 槽仍记 `NotRun`，且此时不列 `Unverified` |
 | 类别在线格式稳定 | `protocol::tests::category_evidence_serialises_with_stable_wire_names` | **已落地**：`static_analysis`/`not_run` 等 snake_case 名，无 reason 时字段缺席 |
-| `evidence_level()` 不再是导出结论口径 | `mcp::tests::evidence_export_reports_categories_not_a_single_level` | 待实施 |
-| 请求→预览→事务→验证链可解析 | `mcp::tests::evidence_export_correlates_preview_transaction_and_verification` | 待实施 |
-| 链断裂时 `missing` 显式列出原因 | `mcp::tests::evidence_export_lists_missing_correlation_with_reason` | 待实施 |
-| 自述关联 ID 与账本不符即拒绝 | `mcp::tests::evidence_export_rejects_self_reported_correlation` | 待实施 |
-| 受控写出拒绝越界/保留设备名/链接改向 | `workspace::tests::write_artifact_rejects_escape_reserved_and_redirected_targets` | 待实施 |
-| 原子写失败不留半截文件 | `workspace::tests::write_artifact_failure_leaves_no_partial_file` | 待实施 |
-| 排他锁与 apply 互斥 | `workspace::tests::write_artifact_is_exclusive_with_apply` | 待实施 |
-| 重复导出幂等、异内容不覆盖 | `mcp::tests::evidence_export_is_idempotent_for_identical_content` | 待实施 |
-| 完整性/来源/签名三分且签名显式 `absent` | `mcp::tests::evidence_export_separates_integrity_provenance_and_signature` | 待实施 |
-| 脱敏未接入时带告警 | `mcp::tests::evidence_export_warns_when_unredacted` | 待实施 |
+| `evidence_level()` 不再是导出结论口径 | `mcp::tests::evidence_export_reports_categories_not_a_single_level` | **已落地**：导出载荷含 8 类全覆盖的 `categories`，且断言 `evidence_level` 键**不存在**；`integrity` 仅作兼容字段 |
+| 请求→预览→事务→验证链可解析 | `mcp::tests::evidence_export_correlates_preview_transaction_and_verification` | **部分落地**：preview 与 transaction 由真实 `change_preview`/`change_apply` 产生并经账本回读（含 `files` 数与 apply 报告一致）；**verification 环节未跑真实验证**，该测试只断言它落在 `missing` 且理由为 `no_verification`。账本侧的 verification 记录由 `ledger::tests::a_recorded_verification_supplies_the_categories_the_export_reports` 覆盖 |
+| 链断裂时 `missing` 显式列出原因 | `mcp::tests::evidence_export_lists_missing_correlation_with_reason`、`ledger::tests::an_unrecorded_request_reports_no_record_for_every_stage`、`ledger::tests::a_missing_request_id_is_distinguished_from_an_empty_record` | **已落地**：四环节全部列出；「有 request_id 但无记录」记 `no_record`，「无 request_id」记 `no_request_id`，两者不混同 |
+| 自述关联 ID 与账本不符即拒绝 | `mcp::tests::evidence_export_rejects_self_reported_correlation` | **已落地**：伪造 `transaction_id` 得 `CF_EVIDENCE_CORRELATION`/`Conflict` 且 `.codeforge/evidence` 不存在；**同一测试的后半段**用真实产生的 id 断言被接受，避免「一律拒绝」也能通过 |
+| 账本按请求隔离，不因同 root 而串链 | `ledger::tests::records_are_keyed_by_request_and_never_joined_by_root` | **已落地** |
+| 账本淘汰被报为候选原因而非确证原因 | `ledger::tests::capacity_eviction_is_reported_as_a_candidate_not_a_confirmed_cause` | **已落地**：容量淘汰记 `ledger_overflow`，且断言**不**声称 `expired` |
+| 受控写出拒绝越界/保留设备名/链接改向 | `workspace::tests::write_artifact_rejects_lexical_escapes_and_leaves_nothing_behind`、`write_artifact_rejects_an_absolute_target`、`write_artifact_rejects_reserved_device_name`（`#[cfg(windows)]`）、`write_artifact_rejects_a_linked_directory_pointing_outside`（Windows 用 `mklink /J` junction、unix 用 `symlink`，建链失败即 panic 不空过） | **已落地**（workspace 14 passed） |
+| 原子写失败不留半截文件 | 拒绝路径（锁占用、越界、目录目标）断言不落任何工件与 temp：`write_artifact_is_exclusive_with_other_workspace_writes`、`write_artifact_rejects_lexical_escapes_and_leaves_nothing_behind` | **部分落地**：回读不一致（`ArtifactCorrupted`）与 `fs::rename` 失败两条路径**无法可移植地强制触发**，未测；代码里确有清理与报错分支 |
+| 排他锁与 apply 互斥 | `workspace::tests::write_artifact_is_exclusive_with_other_workspace_writes`（持锁写出得 `WorkspaceBusy`）；`transform::tests::apply_refuses_a_workspace_already_locked` 现用**同一个**已上移的锁，故 apply 侧互斥由该测试覆盖 | **已落地** |
+| 重复导出幂等、异内容不覆盖 | `workspace::tests::write_artifact_creates_new_files_and_is_idempotent`；导出层 `mcp::tests::evidence_export_path_writes_are_content_addressed_and_idempotent` | **已落地**：同字节 `duplicate == true` 且路径不变、重复导出只追加一个 manifest、三种 format 的三代工件并列共存且互不覆盖 |
+| 完整性/来源/签名三分且签名显式 `absent` | `mcp::tests::evidence_export_separates_integrity_provenance_and_signature` | **已落地**：首次导出 `content_integrity == "unverified"` 且 `prev_hash` 为 null；二次导出对既有 manifest 回算得 `verified`；篡改工件后三次导出得 `corrupted` + `CF_EVIDENCE_CORRUPTED` 告警 + `integrity_mismatches` 指名工件与实测哈希 |
+| 脱敏未接入时带告警 | `mcp::tests::evidence_export_warns_when_unredacted` | **已落地**：`applied == false`、`scanned_bytes == 0`、`rules` 为空，并带 `CF_EVIDENCE_UNREDACTED` |
 | 真实 stdio 子进程上导出可被第三方重算哈希 | `mcp::tests/stdio_cancellation.rs` 扩展或新增集成测试 | 待实施 |
 
 ## 未验证
 
-- 验证表中除已标注「已落地」的三行外，其余判据**尚未实施**；本 ADR 只固定设计，任何「已完成」表述都不得引用未落地的行。已落地的三行只覆盖决策 1（类别），决策 2–7（关联账本、受控写出、三分、脱敏、兼容）**一行都还没有实现**。
+- 决策 1—7 现在**都有代码**，但覆盖深度不齐：决策 2 的 verification 环节在导出侧**没有跑过真实验证**（只断言它落在 `missing`），账本侧的记录与类别读取由单元测试覆盖；决策 4 的 `provenance.category` 只会是 `repository`，`trusted` 与 `synthesized` **本构建中不可能出现**，因为没有可信外部内容来源；决策 6 的脱敏管道本身尚不存在。任何「已完成」表述都不得把这三点说成已验证。
+- 关联账本的作用域是**单进程单会话**（`correlation.scope == "single_session"`）。跨会话、跨进程的链条一律记为缺失，不按 root 路径强行拼接；该限制已写进 `ledger.rs` 模块注释，但**跨会话场景未做集成测试**。
+- `missing` 中的 `expired` 与 `ledger_overflow` 只是**候选原因**：账本只能观测到「记录已不在且此前发生过淘汰」，无法确证某一条记录为何消失。容量淘汰有测试，**TTL 淘汰（30 分钟）未测**——测试无法等待半小时，只能靠代码审查。
+- 原子写的两条失败路径——回读不一致（`ArtifactCorrupted`）与 `fs::rename` 失败——**无法可移植地强制触发**，因此只有「拒绝路径不留半成品」被测试覆盖，写失败中途的清理分支仅有代码审查依据。
+- 受控写出存在一处**未闭合的 TOCTOU**：`enforce_ancestor_boundaries` 用 `symlink_metadata` 检查既有祖先后，`create_dir_all` 与 temp 文件的 `create_new` 之间，目录组件仍可被替换为链接。Rust std 不暴露 `openat` 类 dirfd 接口，可移植闭合需要平台 API；当前只做到「既有链接拒绝 + 末段 `create_new` 防抢占」，**该窗口未测也未闭合**。
+- 内容寻址命名使证据目录**只增不减**：每次导出追加一个 manifest，内容变化追加一个工件。长会话下目录增长无上限，**未设配额也未测**。
+- 篡改检测的语义是「**报告并修复**」：`recheck_previous_manifest` 在写出前回算，随后 `write_artifact` 用正确字节替换被篡改的同名文件。被篡改的原始字节**不落盘保留**，只有其 SHA-256 记入 `integrity_mismatches.found`。若要求保留篡改副本，需要改为拒绝写出，那是不同的语义决策，本文档未做。
+- `evidence_export` 的工具注解仍是 `readOnlyHint: true`（`registry.rs`），而 `destination.kind == "path"` 会写盘。权限门禁本身正确（path 模式要求 Write），但注解与行为不一致，**未在本轮修改**，因为改动注解是线协议可见变化，需单独授权与说明。
+- 锁上移后 `codeforge-transform` 新增对 `codeforge-workspace` 的依赖边；`cargo tree` 的 DAG/无环复核结果见 `EXECUTION_STATE.md` 对应账本行。
 - `syntax` 槽的规则来源拆分**已核实为不可行**：`VerificationCheck` 无来源字段，故按决策 1 只归入 `StaticAnalysis`，`Heuristic` 记 `not_run`。仍未核实的是：`analyze_source` 内部哪些规则属启发式、哪些属确定性静态分析——若将来要拆分，需要 `VerificationCheck` 先携带规则来源，那是协议变更（受 ADR-0002/决策 D-06 约束）。
-- 哈希链 `prev_hash` 在**只追加**目录上的并发语义未实测（锁上移后应被互斥覆盖，但跨进程的锁失效情形未验证）。
-- 脱敏管道本身尚未存在，决策 6 只固定「诚实字段」契约。
-- 账本淘汰（TTL/容量上限）对长会话中「先预览后导出」的真实可用性未实测。
+- 真实 stdio 子进程上的导出与第三方重算哈希**未测**（验证表最后一行）。
 - 未评估既有 v1.1.1 报告消费者对新增字段的兼容性（ADR-0005 未验证项仍在）。

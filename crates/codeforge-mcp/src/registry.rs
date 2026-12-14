@@ -229,13 +229,23 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "evidence_export",
-            description: "Export an evidence bundle inline or to a workspace path. Hashes are fingerprints, not signatures; exported bundles are labeled unverified until a hash chain is implemented.",
+            description: "Export an evidence bundle inline or to a workspace path. The conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
             annotations: read_only.clone(),
             input_schema: schema(
                 json!({
                     "root": root_property(),
                     "format": { "type": "string", "enum": ["json", "sarif", "markdown"] },
                     "destination": {},
+                    "correlation": {
+                        "type": "object",
+                        "description": "Optional self-reported ids (preview_id, transaction_id, plan_hash). Checked against the server-side ledger for this request; anything the ledger cannot back is rejected with CF_EVIDENCE_CORRELATION.",
+                        "properties": {
+                            "preview_id": { "type": "string" },
+                            "transaction_id": { "type": "string" },
+                            "plan_hash": { "type": "string" },
+                        },
+                        "additionalProperties": false,
+                    },
                 }),
                 &["root"],
             ),

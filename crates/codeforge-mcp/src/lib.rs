@@ -3,6 +3,7 @@
 
 mod envelope;
 pub mod jsonrpc;
+mod ledger;
 mod policy;
 mod registry;
 pub mod tools;
@@ -220,7 +221,7 @@ impl Server {
         let started = std::time::Instant::now();
         let outcome = self
             .tools
-            .handle_tool_with_cancellation(name, &arguments, Some(token.clone()))
+            .handle_tool_with_context(name, &arguments, Some(token.clone()), Some(&request_id))
             .await;
         let duration_ms = started.elapsed().as_millis() as u64;
         self.unregister(&id);
