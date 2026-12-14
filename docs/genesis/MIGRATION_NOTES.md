@@ -76,13 +76,15 @@
 7. tag `v2.0.0-rc.5` 与 `--tag` 传入值一致。
 8. 发布前用**显式的必需资产清单**核对产出（[ADR-0011](adr/ADR-0011-mcp-delivery-route.md)：CLI 归档 ×2 平台、MCP 归档 ×2 平台、桌面安装器 ×3、`checksums.txt`），缺项即不得发布。
 
+除以上 8 项元数据一致性外，切候选前还须**对分支头本身**手动触发一次 `Security`（`workflow_dispatch`，[ADR-0012](adr/ADR-0012-supply-chain-gate.md) 决策 8）并在台账/发行说明引用该 run id：`pull_request` 审的是 merge ref，主干修补会掩盖分支自身的 lockfile 回归，二者不可互替（R-21 的实证即在此）。基线样例——run `49318847230` @ `ec3042a` 四 job 全绿。
+
 `rc.5` 的发行说明**必须**包含以下条目（缺任一项即视为发行说明不合格）：
 
 - **MCP 服务的启动路径**：归档内可执行文件名、stdio 传输、握手顺序，以及本服务是 **legacy-only @ `2024-11-05`** 的事实与三类客户端（legacy / dual-era / 只讲 modern）的可连性——照抄 [AGENT_INTERFACE.md](AGENT_INTERFACE.md) §6.1，不得简化成「支持 MCP」。
 - **MCP 客户端配置示例**：`mcpServers` 片段，并说明 `CODEFORGE_ALLOW_*` 是宿主会话级授权、仓库内容不能自提权（[ADR-0006](adr/ADR-0006-trusted-authorization-sources.md)）。
 - **自 rc.4 起的累计修复**：PB-06 Windows 保留设备名拒绝、授权来源门禁、在飞取消、依赖分析、证据关联导出、发行链 MCP 归档——rc.4 的资产里**没有** MCP 二进制，这一点必须在说明里写明，否则用户会去找一个不存在的文件。
 - **合入主干带来的安全修复**（`69147ea` 吸收 `origin/main@9c04c55`，见 [RISKS.md](RISKS.md) R-21）：`serde_json 1.0.154 → 1.0.157`（RUSTSEC-2026-0649/0650/0659 三条已修补告警）、四个工作流的 action 全部 SHA 固定、`dompurify 3.4.17 → 3.5.1`、Monaco editor 过滤器补丁。**必须写明已发布的 rc.4 资产仍含这三条告警**（`git show v2.0.0-rc.4:Cargo.lock` 实测为 `1.0.154`），否则读者会把「rc.4 CI 绿」误读成「rc.4 无已知可修告警」。
-- **供应链门禁**（[ADR-0012](adr/ADR-0012-supply-chain-gate.md)）：`cargo deny check` 首次真正在 CI 里执行；成员 crate 声明 `publish = false`（若要发布需先移除）；`serde`/`pin-project-lite` 升到未 yank 版本。
+- **供应链门禁**（[ADR-0012](adr/ADR-0012-supply-chain-gate.md)）：`cargo deny check` 首次真正在 CI 里执行，且 `security.yml` 新增 `workflow_dispatch` 使门禁能审分支头本身（不再只有 merge ref）；成员 crate 声明 `publish = false`（若要发布需先移除）；`serde`/`pin-project-lite` 升到未 yank 版本；chrono 的 `unmaintained` 走**到期自封** ignore（`2027-06-30`），迁移未决项为 D-16/R-22。
 - **未验证项如实列出**：Linux/tar 投递路线、代码签名、真实外部 Agent 验收（BLOCKED 及其确切前置条件）。
 
 > 触发链：`release.yml` 对 `push: tags: ["v*"]` 立即在 windows/linux 上全量构建并 `softprops/action-gh-release` 发布资产（`prerelease` = tag 含 `-`，`overwrite_files: true`）。因此 **push 该 tag 即等于对外发布一个 GitHub 预发布版本**，属不可逆/公开动作，须单独确认后再执行；本文件与上述 1–8 的落地可在分支上先行准备并复验（`python scripts/check_release_metadata.py --tag v2.0.0-rc.5`）。

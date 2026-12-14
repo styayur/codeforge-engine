@@ -1,6 +1,6 @@
 # ADR-0012：供应链门禁（cargo deny）的接入与判据
 
-- 状态：**已接受（G1 施工中）**。配置与仓库侧整改已本地实测通过，并已随 `7630dbd` 在 ubuntu-latest 的 `Security` 运行（run `49313824001`，job `151738268170`）中绿色执行一次——该 run 是 `pull_request` 事件，审的是 **merge ref** 而非分支头
+- 状态：**已接受（G1 施工中）**。配置与仓库侧整改已本地实测通过，并已随 `7630dbd` 在 ubuntu-latest 的 `Security` 运行（run `49313824001`，job `151738268170`）中绿色执行一次——该 run 是 `pull_request` 事件，审的是 **merge ref** 而非分支头。该缺口按决策 8 闭合：`security.yml` 加 `workflow_dispatch`（`ec3042a`），对分支头手动触发的 run `49318847230`（`ec3042a`）**四 job 全绿**，首次拿到分支头自身的 deny 与 audit 证据
 - 日期：2026-12-14
 - 审计基线：分支 `genesis/g1-implementation` @ `69147ea`（合入 `origin/main` 之后）
 - 关联：[RISKS.md](../RISKS.md) R-12 / R-21 / R-22、决策 D-16、[ACCEPTANCE_MATRIX.md](../ACCEPTANCE_MATRIX.md) §4、[security/glib-backport.md](../../../security/glib-backport.md)
@@ -20,6 +20,7 @@
 | `unmaintained` 命中 chrono 且**无法用升级清除** | `RUSTSEC-2026-0543`：`informational = "unmaintained"`、`[versions] patched = []`、正文「all versions are affected」；推荐替代品 jiff / time |
 | 许可拒绝来自一条 SPDX 表达式 | `target-lexicon 0.12.16` 的 `license = "Apache-2.0 WITH LLVM-exception"`，路径 `cfg-expr ← system-deps ← (build) atk-sys/cairo-sys-rs …`（桌面 GTK 链） |
 | 成员 crate 事实上不发布 | `crates.io` 对 `codeforge-core`/`codeforge-cli`/`codeforge-engine` 返回 **404**；`grep -rn "cargo publish" .github scripts docs` 为空 |
+| 接入后门禁仍**审不到 G1 的分支头** | 改触发前 `security.yml` 的 `on:` 只有 `push: branches: [main]`、`pull_request`、`schedule`，无 `workflow_dispatch` ⇒ 特性分支既不被 push 命中，PR run 又审 merge ref。R-21 已给出这一缺口的实证：分支本机 `cargo audit` **exit 1（3 条 serde_json 漏洞）**的同一天，`cargo-audit` job **success** |
 
 `cargo audit` 在合入主干后已 exit 0（serde_json `1.0.157`，见 R-21），但它对 yanked 只给 warning、不看许可/来源/重复/通配版本，故不能替代 deny。
 
@@ -45,6 +46,12 @@
 6. **许可 allow 列表增加 `Apache-2.0 WITH LLVM-exception`。** 它是 SPDX 表达式而非第三种许可：义务仍是 Apache-2.0，异常只是允许把该代码与非 Apache 代码一起编译。命中链是桌面构建的 `system-deps` 侧，不是引擎核心。
 
 7. **本轮只恢复既有意图，不顺手加新政策。** `[bans.build]`（构建脚本/内嵌可执行文件扫描）、`std-replacements`、`multiple-versions = "deny"` 均未启用；`[bans.workspace-dependencies]` 与 `[advisories] unsound` 保持默认（默认即 `deny`/`workspace`，实测无违规）。这些是可选的下一步收紧，与「把已有门禁接上」是两件事，混在一起会让门禁接入本身失去可评审性。
+
+8. **门禁必须能审「分支头本身」，取 `workflow_dispatch` 而非改推送触发。** 接上之后立刻暴露一个新缺口：`security.yml` 的 push 触发只匹配 `main`，`pull_request` 审的是 **merge ref**（`9c04c55` 的 serde_json 修补会盖掉分支的回归），schedule 是异步的——于是「CI 绿」在 G1 期间**逻辑上不可能**证明分支自身干净（R-21 的实证）。处置是加 `workflow_dispatch:`（`ec3042a`），理由与边界：
+   - 它把「审哪棵树」变成操作者的显式动作，产出的 run 直接绑在分支头 SHA 上，可复核、可引用；不需要为了拿到证据去伪造一个 PR 事件或推空提交。
+   - **不改成 `push: branches: ['**']`**：那会让每个特性分支的每次推送都占用四个 job（含 `cargo install cargo-deny` 的编译，实测 1m43s），而 G1 只有一个受审分支；且它会改变主干之外所有分支的默认行为，属独立的 CI 容量决策。
+   - **不删 `pull_request`**：merge ref 检查回答的是「合并后是否干净」，与分支头检查是两个问题，不可互相替代。
+   - 手动触发不解除 R-21 的流程性根因——它仍然**依赖有人按下按钮**。把「切候选前对分支头跑一次 Security 并引用 run id」写进 `MIGRATION_NOTES.md` §5 的发布前清单，才是可执行的红线。
 
 ## 后果
 
@@ -80,11 +87,12 @@
 | `publish = false` 与事实一致 | crates.io `codeforge-*` 全 404；仓库无 `cargo publish` 引用 | **已落地** |
 | 继承字段真的落到工具看到的元数据 | `cargo metadata --no-deps` 对 **14 个成员**均输出 `"publish": []`（即不可发布），这正是 cargo-deny 判定「private crate」的输入 | **已落地（本机 windows-gnu）** |
 | 三门复验 | `cargo fmt --all -- --check`、`clippy --workspace --exclude codeforge-desktop --all-targets --offline -- -D warnings`、`cargo test --workspace --exclude codeforge-desktop --offline` | **已落地（本机 windows-gnu）**：fmt exit 0；clippy exit 0（**0 warning**）；test **35 个阶段 227 passed / 0 failed / 3 ignored**，与合入 `origin/main` 后的基线逐位相同——本批只动 `Cargo.lock` 位版本与元数据，测试计数不变正是「行为未变」的观测。细节见 [EXECUTION_STATE.md](../EXECUTION_STATE.md) §2 台账「deny gate」行 |
-| CI 真实执行 | `security.yml` `cargo-deny` job | **已验证一次**：run `49313824001` / job `151738268170`（`7630dbd`，2026-12-14T14:50:13Z 起，ubuntu-latest）——`cargo install cargo-deny --version 0.22.3 --locked` 编译 1m43s，`cargo deny check` 于 14:52:13–14:52:16 结束并输出 `advisories ok, bans ok, licenses ok, sources ok`；日志里 **0 条 `error[`**、**39 条 `warning[duplicate]` + 2 条 `warning[license-not-encountered]`，与本机 Windows 结果逐类同数**；`publish.workspace = true` 在 stable/Linux 工具链下被正常解析（无 unused-manifest-key 警告）。**边界**：该 run 为 `pull_request` 事件 ⇒ 审的是 merge ref；分支头 push 与 schedule 两条触发路径尚无各自证据 |
+| CI 真实执行（merge ref） | `security.yml` `cargo-deny` job | **已验证一次**：run `49313824001` / job `151738268170`（`7630dbd`，2026-12-14T14:50:13Z 起，ubuntu-latest）——`cargo install cargo-deny --version 0.22.3 --locked` 编译 1m43s，`cargo deny check` 于 14:52:13–14:52:16 结束并输出 `advisories ok, bans ok, licenses ok, sources ok`；日志里 **0 条 `error[`**、**39 条 `warning[duplicate]` + 2 条 `warning[license-not-encountered]`，与本机 Windows 结果逐类同数**；`publish.workspace = true` 在 stable/Linux 工具链下被正常解析（无 unused-manifest-key 警告）。**边界**：该 run 为 `pull_request` 事件 ⇒ 审的是 merge ref |
+| CI 真实执行（分支头，决策 8） | `workflow_dispatch` run `49318847230` | **已验证**：`ec3042a`（= 当时的 `genesis/g1-implementation` 头），2026-12-14T15:13:33Z 起，四 job 全 **success**——`cargo-deny`（job `151756195927`，15:13:37→15:15:21）日志 **0 条 `error[`**、**39 `duplicate` + 2 `license-not-encountered`，与本机及 merge-ref run 逐类同数**；`cargo-audit`（job `151756195059`，→15:16:31）末行 `warning: 2 allowed warnings found`（仅 `chrono`、`proc-macro-error`，**无 serde_json**）；`frontend-audit`、`secret-scan` 亦 success。这同时是 R-21 的分支头直接证据：门禁审的树里 `serde_json` 已是 `1.0.157` |
 
 ## 未验证
 
-- **runner 证据只覆盖 merge ref**：`Security` 在 push / PR / schedule 三种事件下都会跑，本轮观测到的一次成功来自 `pull_request`（merge ref）。分支头 push 与定时扫描两条路径**没有各自记录**；且 R-21 的流程缺口正在此处——只审 merge ref 时，分支自身的回归可以被主干修复掩盖。advisory DB 的**新鲜度**不可从日志判定（`cargo-deny` 取不到库会直接 error，故绿色意味着库可用，但不等于拉到最新提交）；本机 `cargo-deny` 首轮克隆为 7.2 MB 浅库（`$CARGO_HOME/advisory-dbs/advisory-db-<hash>`），runner 侧未打印克隆进度。按 AGENTS.md，Linux runner 结果不能由本机代替，反之亦然。
+- **分支头证据来自手动触发，不是自动化**：run `49318847230`（`workflow_dispatch`）已证明门禁能在 `ec3042a` 本身上跑绿，但 push（仅 `main`）与 schedule 两条路径**仍无各自的观测记录**，且手动触发依赖有人按下按钮——R-21 的流程性根因只被削弱、未被消除。advisory DB 的**新鲜度**不可从日志判定（`cargo-deny` 取不到库会直接 error，故绿色意味着库可用，但不等于拉到最新提交）；本机 `cargo-deny` 首轮克隆为 7.2 MB 浅库（`$CARGO_HOME/advisory-dbs/advisory-db-<hash>`），runner 侧未打印克隆进度。按 AGENTS.md，Linux runner 结果不能由本机代替，反之亦然。
 - 39 条 `duplicate` 未逐条分析可否收敛（`multiple-versions` 仍是原文件的 `warn` 取舍）。
 - deny 的检查图含全部平台边（本机 Windows 图中已出现 `gtk`/`webkit2gtk` 等 Linux-only 链），但**未在 Linux runner 复核**图差异；`[graph] targets = []` 未设，等价于全目标。
 - chrono 迁移的成本与目标库未评估（D-16 未决）。
