@@ -143,7 +143,7 @@ windows-latest 步骤「Rust tests and language fixtures」失败：`policy::tes
 ## 未验证
 
 - 未实测 Windows 上“可信文件放在工作区内被符号链接指向外部”的组合判定；仅验证了普通路径与 root 内文件两种情形。`canonical_document_path` 的祖先解析在该组合下会解析到链接目标（判为外部 ⇒ 取得授权），保守谓词亦不覆盖，**该缺口未解决**。
-- 第二次修复（`canonical_document_path`）尚未在远端 CI 复验：head `ef088d5` 的 windows-latest 失败已定位，修复后须确认 ubuntu-latest 与 windows-latest 同时转绿。
+- 第二次修复（`canonical_document_path`）**已在远端复验通过**：head `40702a4` 的 run `49288677312` 终态 `success`，`ubuntu-latest`、`windows-latest`、`Rust 1.90 MSRV` 三 job 全绿。平台不对称缺陷（两次修复合起来）至此在两个发布平台上都有真实 runner 证据。
 - 未在远端 CI（Linux/macOS/Windows runner）验证环境授权与真实 `cargo`/`rustc` 程序名差异下的允许列表。
 - 严格谓词 `path_within`/`prefix_eq` **仍不**把 `\\?\` 逐字前缀与普通 `D:\` 拼写视为等价（有意的失败即关闭，2026-12-14 修订后保持不变）。后果：grant 的工作区匹配若在授权下发时目标目录尚不存在，`canonicalize` 回落到非逐字拼写，即使目录随后出现也会被拒绝；宿主应在目录存在后下发授权。仓库内容判据已改用保守谓词，不再受该回落影响。
 - 真实 UNC/junction/符号链接改向的组合判定仍未在 Windows 上实测；`\\?\UNC\` 与普通 UNC 的等价性只有单测（手工构造的前缀对象），未在真实共享目录上验证。
