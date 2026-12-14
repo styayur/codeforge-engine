@@ -5,7 +5,7 @@
 - 审计基线：分支 `genesis/g1-implementation` @ `ea8dd55`
 - 关联：[ADR-0002](ADR-0002-core-architecture.md) 核心架构、[ADR-0003](ADR-0003-agent-interface.md) Agent 接口、[AGENT_INTERFACE.md](../AGENT_INTERFACE.md) §4.4/§4.5/§4.6、[ROADMAP.md](../ROADMAP.md) G1 验收第 5 条、[ACCEPTANCE_MATRIX.md](../ACCEPTANCE_MATRIX.md) §2
 
-> ADR-0008 **预留给协议版本协商**（§7 待办 F 项），尚未撰写；本 ADR 跳过该编号以免与 ADR-0007 §8 的前向引用冲突。
+> 编号说明：本 ADR 当初跳过 0008，是因为该编号预留给协议版本协商（§7 待办 F 项）且尚未撰写，以免与 ADR-0007 §8 的前向引用冲突。0008 现由 [ADR-0008](ADR-0008-mcp-protocol-version-support.md) 占用。
 
 ## 背景
 

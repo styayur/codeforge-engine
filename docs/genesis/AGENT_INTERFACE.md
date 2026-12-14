@@ -281,6 +281,101 @@ MCP 约束（已验证，见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md)）：
 - 权限审批可通过 `resultType: "input_required"`（MRTR）实现人工确认；重试必须使用**新的请求 id**。
 - 客户端**必须**把 `annotations` 视为不可信；权限判定只在服务端 `policy` 执行。
 
+### 6.1 启动路径与客户端配置
+
+协议身份：**本服务是 legacy-only 服务端，修订 `2024-11-05`**（`crates/codeforge-mcp/src/lib.rs:24`）。它实现 `initialize` 握手，不实现 `server/discover`，不按请求校验 `_meta` 里的协议版本。据此三类客户端的可连性不同（兼容矩阵与推导依据见 [ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md)）：
+
+| 客户端时代 | 结果 | 机制 |
+|---|---|---|
+| legacy（`2025-11-25` 及更早） | 可连 | 直接 `initialize` |
+| dual-era | 可连 | 先发 `server/discover` → 收到 `-32601`（未知方法）→ 回落 `initialize` |
+| 只讲 `2026-07-28` 且不回落 | **连不上** | 已记录的代价（ADR-0008 决策 3），不是缺陷 |
+
+二进制来源，两条途径证据边界不同，不得互相替代：
+
+| 途径 | 位置 | 能证明什么 |
+|---|---|---|
+| 开发构建 | `cargo build --release --locked -p codeforge-mcp` → `target/release/codeforge-mcp[.exe]` | 可构建、可启动、协议行为；**不是发行物证据** |
+| 发行归档 | `codeforge-mcp-<tag>-<target>.zip`（Windows）/ `.tar.gz`（Linux），内含 `codeforge-mcp[.exe]` + `LICENSE` + `README.md` + `RELEASE_NOTES.md` | 发行物证据；验收**必须从解压后的归档**执行（[ADR-0011](adr/ADR-0011-mcp-delivery-route.md)） |
+
+> `v2.0.0-rc.4` 的 6 个资产里**没有** MCP 二进制（2026-12-14 复核：`checksums.txt`、CLI zip、CLI tar.gz、AppImage、deb、`x64-setup.exe`）。MCP 归档从下一个候选起才存在，所以下面的配置示例目前只能指向开发构建。
+
+握手与调用顺序（stdio；消息以换行分隔且不得内嵌换行；`stdout` 只允许 MCP 消息，日志走 `stderr`）：
+
+```jsonc
+// 1) 客户端启动子进程并接管其 stdin/stdout，然后发起握手
+→ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+     "protocolVersion":"2024-11-05",
+     "clientInfo":{"name":"<host>","version":"<version>"}}}
+← {"jsonrpc":"2.0","id":1,"result":{
+     "protocolVersion":"2024-11-05",
+     "capabilities":{"tools":{"listChanged":true}},
+     "serverInfo":{"name":"codeforge-mcp","title":"CodeForge MCP","version":"<crate 版本>"},
+     "_meta":{"client_info":{...}}}}
+
+// 2) 通知，服务端不应答
+→ {"jsonrpc":"2.0","method":"notifications/initialized"}
+
+// 3) 列工具
+→ {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+← {"jsonrpc":"2.0","id":2,"result":{
+     "resultType":"complete","ttlMs":60000,"cacheScope":"session","tools":[...]}}
+
+// 4) 调工具；root 是工作区根，每次调用都在服务端重新解析并校验边界
+→ {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+     "name":"project_inspect","arguments":{"root":"E:/path/to/repo"}}}
+
+// 5) 在飞取消：服务端只按 requestId 关联取消令牌（lib.rs:83-92），reason 字段被忽略
+→ {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"reason":"user aborted"}}
+```
+
+四处不得误读的细节：
+
+1. `resultType` / `ttlMs` / `cacheScope` 是 modern 时代的**字段形状**，它们的存在**不**证明本服务支持 modern 时代（ADR-0008 决策 5）。
+2. `initialize` 应答里的 `_meta.client_info` 是 snake_case 的回显，**不是**规范的 `io.modelcontextprotocol/*` 命名空间字段。
+3. 握手顺序是**文档路径，不是强制前置**：服务端在 `initialize` 之前也会应答 `tools/list`/`tools/call`（`lib.rs:53-77` 无握手门禁）。这一宽容性未被测试钉住，见 ADR-0008「未验证」。
+4. `tools/call` 可带 `_meta.request_id` 作为**服务端内部**的关联 ID（缺失时自动生成 UUIDv4，`lib.rs:217-222`）；它是 snake_case 的自有字段，**不是**规范的 `_meta` 命名空间，客户端不应依赖其取值。
+
+宿主配置示例。`env` 是**宿主会话级**授权入口：仓库内容不能自提权，仓库 `.codeforge/policy.toml` 只能收紧（[ADR-0006](adr/ADR-0006-trusted-authorization-sources.md)）。
+
+只读默认（不设 `env`，写/执行/发布一律拒绝）：
+
+```json
+{
+  "mcpServers": {
+    "codeforge": {
+      "command": "E:/GitHub/codeforge-engine/target/release/codeforge-mcp.exe",
+      "args": []
+    }
+  }
+}
+```
+
+需要写入与执行时，**必须同时**给出工作区绑定与程序允许列表：
+
+```json
+{
+  "mcpServers": {
+    "codeforge": {
+      "command": "E:/GitHub/codeforge-engine/target/release/codeforge-mcp.exe",
+      "args": [],
+      "env": {
+        "CODEFORGE_ALLOW_WRITE": "1",
+        "CODEFORGE_ALLOW_EXECUTE": "1",
+        "CODEFORGE_ALLOW_PROGRAMS": "cargo,python",
+        "CODEFORGE_GRANT_WORKSPACES": "E:/GitHub/codeforge-engine"
+      }
+    }
+  }
+}
+```
+
+两条容易踩空的地方（`codeforge-protocol/src/policy.rs`）：
+
+- `CODEFORGE_ALLOW_EXECUTE=1` 而**不**给 `CODEFORGE_ALLOW_PROGRAMS` 时，程序允许列表默认为「任意程序」（`policy.rs:921-926` 的向后兼容默认）。这不是建议的配置形状。
+- `CODEFORGE_GRANT_WORKSPACES` 为空时，grant 绑定到「本宿主会话打开的任意工作区」（`policy.rs:157-159`）。要让授权只作用于一个仓库，必须显式列出该路径。
+- 只有 `1`/`true`/`yes`（大小写不敏感、去空白）算真，其余一律为假（`policy.rs:942-949`），故 `"0"`、`"false"` 与不设三者等价。
+
 ## 7. 现状差距（必须在 G1 修复才能暴露对应工具）
 
 | 工具 | 阻塞项 | 证据 |

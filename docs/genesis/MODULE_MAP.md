@@ -118,7 +118,7 @@
 | `codeforge-workspace` | `workspace` + `git`（只读） | 保留现有 crate 名 |
 | `codeforge-intelligence` | `parser` + `semantic` + `graph` + `project` | 初期单 crate 多模块；G2 引入 LSP 后可拆出 `semantic` |
 | `codeforge-agent` | `agent`（Core API） | 新建 |
-| `codeforge-mcp` | `mcp` | 新建；唯一依赖 `rmcp` |
+| `codeforge-mcp` | `mcp` | 已建（`a3485b5`）；**手写 stdio JSON-RPC 适配器，无 `rmcp` 依赖**——D-02 决定 G1 先自实现最小适配器，`crates/codeforge-mcp/Cargo.toml` 与 `Cargo.lock` 中均无 `rmcp`。原表述「唯一依赖 `rmcp`」失实，已更正；`rmcp` 引入时机仍待决（D-01）。协议修订为 legacy-only @ `2024-11-05`，见 [ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md) |
 | `codeforge-cli` | `cli` | 保留 crate 名与 v1.1.1 行为 |
 | `codeforge-execution` | `execution` + `transform` | 事务与进程执行同属执行层 |
 | `codeforge-verification` | `verification` + `policy` | 保留 crate 名；policy 可独立 crate |

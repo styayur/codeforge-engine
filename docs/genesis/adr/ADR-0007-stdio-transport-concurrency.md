@@ -28,7 +28,7 @@
    - 非法 JSON → `-32700`；缺 `method` 或非对象 → `-32600`。
 6. **取消与注册之间不竞态。** `Server::register(id)` 先把新令牌插入在飞表，**再**消费 tombstone；`cancel_notification` 若查不到条目则把 id 记入 tombstone（上限 128，FIFO 淘汰）。两种到达顺序都只会得到「该请求被取消」这一个结果。`requestId: null` 的取消通知不再命中任何请求。
 7. **断线与收尾。** 写任务失败（客户端关闭管道）时其 `watch::Sender` 随任务返回而丢弃，读取循环立即停止 intake； stdin 结束同样停止 intake。两种情况都保留写任务直到在飞请求自然结束，随后给 `SHUTDOWN_GRACE = 10s` 等待，超时的任务随 `JoinSet` 丢弃而被取消，子进程由 `kill_on_drop` 兜底。取消优先于强杀：正常取消路径会走 `run_command` 的进程树终止。
-8. **协议版本协商不变。** 握手仍应答 `PROTOCOL_VERSION = "2024-11-05"`。本 ADR 不改动版本常量；`initialize` 中客户端声明的版本与支持策略之差由 ADR-0008 处理（见 F 项）。
+8. **协议版本协商不变。** 握手仍应答 `PROTOCOL_VERSION = "2024-11-05"`。本 ADR 不改动版本常量；`initialize` 中客户端声明的版本与支持策略之差已由 [ADR-0008](ADR-0008-mcp-protocol-version-support.md) 处理：定为 **legacy-only @ `2024-11-05`**，对客户端声明的各版本一律应答同一修订且**不新增错误码**——回 `-32022` 会被探测客户端判为 modern 服务端，反而破坏回落路径。**另记一处本 ADR 当时未察觉的口径冲突**：决策 2 选的 `-32000 Server busy` 落在 `AGENT_INTERFACE.md:81` 自述的「应用错误码应分配在 `-32768`–`-32000` 之外」边界上，也落在 modern 规格禁止新分配的 legacy 区间（`-32000`–`-32019`）内。本轮是 legacy 服务端，故不构成违规；转 dual-era 时须与本决策一并收敛（见 ADR-0008 决策 6）。
 
 ## 理由
 

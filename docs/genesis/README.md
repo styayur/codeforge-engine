@@ -40,14 +40,14 @@
 - [adr/ADR-0005-evidence-model.md](adr/ADR-0005-evidence-model.md) — 证据类别不可折叠、完整性、可追溯
 - [adr/ADR-0006-trusted-authorization-sources.md](adr/ADR-0006-trusted-authorization-sources.md) — 可信授权来源、仓库策略仅作限制、Execute 两问分层
 - [adr/ADR-0007-stdio-transport-concurrency.md](adr/ADR-0007-stdio-transport-concurrency.md) — stdio 传输的并发调度、在飞取消与帧完整性
-- ADR-0008 — **预留**：协议版本协商与支持策略（§7 待办 F 项），尚未撰写
+- [adr/ADR-0008-mcp-protocol-version-support.md](adr/ADR-0008-mcp-protocol-version-support.md) — MCP 协议版本支持策略：本服务是 legacy-only @ `2024-11-05`、为何不实现 `server/discover`、时代判定如何被测试钉住
 - [adr/ADR-0009-dependency-analysis.md](adr/ADR-0009-dependency-analysis.md) — 导入解析的语言范围、两种依赖边分层（符号名匹配不入依赖图）与覆盖率如实上报
 - [adr/ADR-0010-evidence-export-correlation.md](adr/ADR-0010-evidence-export-correlation.md) — 证据导出的服务端关联账本、类别不可折叠、受控写出原语与完整性/来源/签名三分
 - [adr/ADR-0011-mcp-delivery-route.md](adr/ADR-0011-mcp-delivery-route.md) — MCP 服务的独立归档投递、不做 CLI 子命令的理由与「从解压归档验证」的证据边界
 
 ## 3. 文档约定
 
-- **“现状缺口（已验证）”**：均附 `crate/path:line`，可回溯到源码。
+- **“现状缺口（已验证）”**：G0 审计基线（远端 `main` @ `9c04c55`）的快照，均附**当时**的 `crate/path:line`；标题里的「现状」指基线时点，**不指当前代码**。凡已复核的章节须自行标明复核日期、依据与状态列——目前只有 [SECURITY_MODEL.md](SECURITY_MODEL.md) §3.2 做了逐条复核（2026-12-14）并改题为「G0 基线缺口与复核状态」。其余各节的缺口**未复核**，不得被读成现状。
 - **“未验证事项”**：每份文档单列；不得在验收中记为通过。
 - **“待决策”**：集中在 [RISKS.md](RISKS.md) §2；未决策前文档保持待决策状态。
 - 规则编号命名空间：安全 `PB/CE/CN/TX/CM/EV/SR/PI`；验证 `VC/VP/VX/VG/VR`；证据 `ER/EP/EVT`。

@@ -1,6 +1,6 @@
 # 安全模型（SECURITY_MODEL）
 
-> 状态：G0 设计提案。**所有“现状缺口”均为已验证的源码事实**，修复属 G1 范围，本轮不改代码。
+> 状态：G0 设计提案 + G1 施工复核。**本文的「现状缺口」除 §3.2 已逐条复核外，其余均为 G0 审计基线（`9c04c55`）快照，不指当前代码**：G1 已改动路径边界、原子写与回读校验、事务完整性哈希、排他锁、进程树终止、取消令牌与可信授权来源。逐条状态见 §3.2 与 [EXECUTION_STATE.md](EXECUTION_STATE.md) §3。
 > 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。
 
 ## 1. 威胁模型
@@ -17,6 +17,8 @@
 | T8 秘密泄漏 | 证据、报告、日志包含凭据 | 未验证（无脱敏机制） |
 | T9 提示注入 | 源码、注释、工具输出、文件名被当作指令 | 需在协议层声明（Agent 侧不可信） |
 | T10 资源耗尽 | 无上限的解析、图构建、输出采集 | 部分（有 8 MiB/16 MiB/250 条等上限，但无统一预算） |
+
+> 上表「现状」列同为 G0 基线快照，本轮**未**逐条复核。已复核的越界写入、符号链接、事务损坏、证据伪造与进程残留类缺口见 §3.2；T8 脱敏与 T9 提示注入仍如原文所述**未闭合**（脱敏管道不存在，`evidence_export` 的 `redaction.applied: false` 是「未扫」而非「验过」）。
 
 ## 2. 操作权限等级
 
@@ -78,16 +80,18 @@
 | PB-07 | 所有读写 API 必须接受 `WorkspacePath` 类型，不接受裸 `Path` | 编译期/类型层面约束 + 审计测试 |
 | PB-08 | 历史/缓存/报告等落盘路径同样受边界约束 | 篡改 `.codeforge/history/*.json` 中的路径 → 拒绝 |
 
-### 3.2 现状缺口（已验证）
+### 3.2 G0 基线缺口与 2026-12-14 复核状态
 
-| 缺口 | 证据 | 严重度 |
-|---|---|---|
-| `workspace` 层 `resolve`/`read_text`/`refresh_file` 无边界校验与规范化 | `crates/codeforge-workspace/src/lib.rs:190-233` | 高 |
-| `transform::resolve_and_validate` 只 canonicalize **父目录**，末段符号链接可逃逸 | `crates/codeforge-transform/src/lib.rs:284-301` | 高 |
-| `undo` 直接 `workspace_root.join(&file.path)`，路径来自磁盘 JSON，`load_history` 只校验 id | `transform/src/lib.rs:229,237,312-326` | **严重**（篡改历史文件可导致越界写入） |
-| 遍历层 `follow_links(false)` 但读取/写入层不复核 | `workspace/src/lib.rs:141` vs `:190-233` | 中 |
-| Windows 大小写未处理（`strip_prefix` 区分大小写） | `workspace/src/lib.rs:235-238` | 中 |
-| SARIF 导入仅对绝对路径做符号链接校验 | `crates/codeforge-core/src/external.rs:261-312` | 中 |
+> 左三列是 **G0 审计基线快照**（远端 `main` @ `9c04c55`），行号指向当时的代码，**不代表现状**；本节标题原为「现状缺口（已验证）」，属失实命名，已更正。右列是本轮逐条复核结果，依据为当前源码与回归测试；未实测的组合如实标注，不以「已闭合」概括。
+
+| G0 缺口 | G0 证据 | 严重度 | 2026-12-14 复核 |
+|---|---|---|---|
+| `workspace` 层 `resolve`/`read_text`/`refresh_file` 无边界校验与规范化 | `crates/codeforge-workspace/src/lib.rs:190-233` | 高 | **已闭合**：`resolve_checked`（`lib.rs:230-245`）依次做保留设备名拒绝 → 绝对/相对归一 → **整路径** `canonicalize` → `strip_prefix_components` 包含判定；`refresh_file`（`:204-205`）与 `read_text`（`:218-219`）均经它解析（`c96f1e1`） |
+| `transform::resolve_and_validate` 只 canonicalize **父目录**，末段符号链接可逃逸 | `crates/codeforge-transform/src/lib.rs:284-301` | 高 | **已闭合**：现对**整条候选路径** `canonicalize`、失败即 `OutsideWorkspace`，再 `path_starts_with` 校验（`transform/src/lib.rs:349-371`），并接 PB-06 保留设备名拒绝。原文「只 canonicalize 父目录」与现行代码不符 |
+| `undo` 直接 `workspace_root.join(&file.path)`，路径来自磁盘 JSON，`load_history` 只校验 id | `transform/src/lib.rs:229,237,312-326` | **严重** | **已闭合**：`load_history` 调 `verify_integrity`（`:401-425`），历史记录带完整性哈希；回归含 `undo_rejects_path_traversal_transaction_id`、`undo_rejects_history_pointing_outside_workspace`、`undo_rejects_tampered_history_content`（后者在**重算哈希之后**仍拒绝越界，`:687-688`，故不只靠哈希） |
+| 遍历层 `follow_links(false)` 但读取/写入层不复核 | `workspace/src/lib.rs:141` vs `:190-233` | 中 | **已闭合**：读取/写入层经 `resolve_checked` 复核；`write_artifact` 另用 `symlink_metadata` 向上走拒绝链接祖先，且刻意不用 `exists`（悬空链接会被判否而跳过，`workspace/src/artifact.rs:169-176`，`dae7eed`） |
+| Windows 大小写未处理（`strip_prefix` 区分大小写） | `workspace/src/lib.rs:235-238` | 中 | **部分**：比较口径已改为组件级 `component_eq`，Windows 下 `eq_ignore_ascii_case`（`lib.rs:293-316`）+ 回归 `relative_is_case_insensitive_on_windows`（`:654`）。**两处如实保留**：只折 ASCII 大小写、不做完整 Unicode 折叠；UNC/junction/符号链接改向的组合判定仍未实测 |
+| SARIF 导入仅对绝对路径做符号链接校验 | `crates/codeforge-core/src/external.rs:261-312` | 中 | **仍未闭合**：`external.rs:292-295` 只对 `is_absolute()` 的 URI 做 `canonicalize`，相对 URI 直接拼接。属 PB-08 范畴，本轮未处理 |
 
 ## 4. 命令执行策略
 

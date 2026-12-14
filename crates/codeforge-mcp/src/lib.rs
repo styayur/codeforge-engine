@@ -17,6 +17,10 @@ use serde_json::{Value, json};
 use crate::jsonrpc::{Request, error, success};
 use crate::tools::McpServer;
 
+/// The only protocol revision this server names. It is a *legacy* revision
+/// (`2025-11-25` and earlier use an `initialize` handshake); `server/discover`
+/// and per-request `_meta` versioning belong to modern revisions and are not
+/// implemented. See `docs/genesis/adr/ADR-0008-mcp-protocol-version-support.md`.
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "codeforge-mcp";
 
@@ -269,6 +273,20 @@ mod tests {
         }
     }
 
+    fn initialize_declaring(version: Option<&str>) -> Request {
+        let mut params = json!({
+            "clientInfo": { "name": "compat-probe", "version": "0" }
+        });
+        if let Some(version) = version {
+            params["protocolVersion"] = json!(version);
+        }
+        Request {
+            id: Some(json!(1)),
+            method: "initialize".to_owned(),
+            params: Some(params),
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_notification_fires_registered_token() {
         // CN-01 transport: an inflight request registered under `id` must be
@@ -356,6 +374,63 @@ mod tests {
                 })
                 .await
                 .is_none()
+        );
+    }
+
+    /// ADR-0008 decision 2: this is a legacy-only server, so the legacy revision
+    /// semantics apply -- it names the revision it supports and lets the client
+    /// decide whether to continue. Answering `-32022` here would instead make a
+    /// probing client classify the server as modern and stop falling back.
+    #[tokio::test]
+    async fn initialize_names_the_single_supported_revision_for_every_client_version() {
+        let server = Server::new();
+        for declared in [
+            Some(PROTOCOL_VERSION),
+            Some("2025-06-18"),
+            Some("2025-11-25"),
+            Some("2026-07-28"),
+            Some("1900-01-01"),
+            None,
+        ] {
+            let response = server
+                .handle(initialize_declaring(declared))
+                .await
+                .expect("initialize must be answered");
+            assert!(
+                response.get("error").is_none(),
+                "a client-declared version must not produce a protocol error, got {response}"
+            );
+            assert_eq!(
+                response["result"]["protocolVersion"],
+                json!(PROTOCOL_VERSION),
+                "the supported revision is the only one this server names"
+            );
+        }
+    }
+
+    /// ADR-0008 decision 4: the era determination is what makes a dual-era client
+    /// fall back to `initialize`. The spec treats a *recognised modern* error as
+    /// "modern server, retry instead of falling back" and everything else as
+    /// "legacy server", so this `-32601` is load-bearing. Implementing
+    /// `server/discover` flips the classification, hence this test has to be
+    /// rewritten deliberately rather than drifting.
+    #[tokio::test]
+    async fn an_unimplemented_server_discover_keeps_clients_on_the_legacy_path() {
+        let server = Server::new();
+        let response = server
+            .handle(Request {
+                id: Some(json!(7)),
+                method: "server/discover".to_owned(),
+                params: Some(json!({
+                    "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+                })),
+            })
+            .await
+            .expect("an unknown method must still be answered");
+        assert_eq!(
+            response["error"]["code"],
+            json!(-32601),
+            "a recognised modern error would make probing clients treat this server as modern"
         );
     }
 }

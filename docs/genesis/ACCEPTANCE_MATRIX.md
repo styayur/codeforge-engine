@@ -65,7 +65,7 @@
 | change_apply | ✓ | ✓ | ✓ | ✗ blocked | 授权后成功路径：`trusted_grant_runs_apply_and_absence_refuses_before_side_effect`（可信 Write 授权 → 文件字节真实改变 → 无授权时拒绝且字节不变）；取消路径 `change_apply_short_circuits_on_cancelled_token` |
 | verification_plan | ✓ | ✓ | ✓ | ✗ blocked | `verification_plan_binds_deterministic_plan_hash`（`plan_hash` 稳定、`plan_id` 每次不同、逐项 PATH 探测） |
 | verification_run | ✓ | ✓ | ✓ | ✗ blocked | 授权后成功执行：`trusted_grant_executes_configured_verification_command`（真实 `rustc --version`、`status=passed`、`exit_code=0`、命令行与 `verification` 证据哈希在位）；列表外拒绝：`grant_without_the_program_denies_the_spawn`（`reason=denied` + `CF_POLICY_COMMAND_DENIED`）；防调包 `verification_run_rejects_mismatched_plan_hash`；`verification_summary_never_counts_skipped_or_unavailable_as_passed` |
-| evidence_export | ✓ | 部分 | 部分 | ✗ blocked | `evidence_export_inline_labels_integrity_unverified`、`evidence_export_rejects_unknown_format`（JSON/SARIF/Markdown + `CF_EVIDENCE_UNVERIFIED`）。缺口：未关联 request→preview→apply→verification、落盘走裸 `std::fs::write`、单一等级未分类。见 D 项 |
+| evidence_export | ✓ | ✓（关联账本 + 类别按槽展开 + 受控写出） | ✓ | ✗ blocked | 内联路径 `evidence_export_inline_labels_integrity_unverified`、`evidence_export_rejects_unknown_format`（JSON/SARIF/Markdown + `CF_EVIDENCE_UNVERIFIED`）。**此前三项缺口已闭合**（`d1aca50`/`dae7eed`/`d242746`/`924186f`，[ADR-0010](adr/ADR-0010-evidence-export-correlation.md)）：request→preview→apply→verification 由服务端 `TaskLedger` 关联、调用方自述 id 逐项回验（不符即 `CF_EVIDENCE_CORRELATION` 且**在任何工件写出之前**拒绝）；落盘全部改走 `WorkspaceManager::write_artifact`（保留设备名/词法越界/目录目标/链接祖先拒绝 + temp `create_new` + fsync + 回读比对 + rename）；`categories` 八类按**槽**展开取代单一等级。**真实 stdio 子进程**验收 `crates/codeforge-mcp/tests/stdio_evidence_export.rs` 2 例（含 `sha2` 第三方重算、无关 request_id 隔离）；harness 另以 `hashlib` 独立重算。**仍未闭合**：verification 环节只跑 `full: false` + 一条平凡命令；`provenance.category` 本构建只可能 `repository`；脱敏管道不存在（`applied:false` 是「未扫」而非「验过」）；受控写出有一处未闭合 TOCTOU、证据目录无配额、TTL 淘汰未测、原子写两条失败路径不可移植触发、`readOnlyHint: true` 与 path 模式写盘不一致、跨平台 `bundle_hash` 只在 Windows 实测。见 D 项 |
 
 > 上表替代此前把 12 工具一律记为 `done` 的口径。`a3485b5` 的登录与 `c8f057f`/`6ebff6c` 的单测补齐只支撑「接口存在」与部分「能力实现」，不足以支撑「服务端成功路径验收」。
 
@@ -75,12 +75,12 @@
 |---|---|---|
 | 项目视图→查询→诊断 | in-progress | **server-side 已通**：`scripts/verify_mcp_agent_acceptance.py`（`f711055`，条件 5 已按 ADR-0009 决策 11 迁移）经真实 stdio 跑通 initialize→tools/list(12)→project_inspect/project_map/code_search/symbol_lookup/diagnostics_run/dependency_trace/verification_plan 全 `ok:true`；真实**外部 Agent** 自主决策链仍未纳入（见 §3.1） |
 | 变更预览→授权→应用 | impl（服务端已通，外部 Agent 未通） | **服务端成功路径已验**：`change_preview`（Read 级）→ 宿主注入可信 Write 授权 → `change_apply` 真实改写字节并返回 before/after 哈希（`tools::tests::trusted_grant_runs_apply_and_absence_refuses_before_side_effect`）。此前把「需真实外部 Agent 授权」当作该流程的阻塞条件是口径错误：授权由宿主注入即可测，与是否有大模型客户端无关。`f711055` harness 只覆盖默认拒绝分支。真实 Agent 自主决定申请授权并复核结果，仍标 blocked |
-| 应用→验证→证据导出 | pending | — |
+| 应用→验证→证据导出 | impl（服务端第一类已通，外部 Agent 未通） | **服务端成功路径已验**：`crates/codeforge-mcp/tests/stdio_evidence_export.rs` 以真实子进程走 preview→apply（断言 `a.py` 真被改成 `x = 11`）→`verification_plan(full:false)`→`verification_run`→三次导出，四环节全部 `resolved`、`missing` 为空、调用方自述 id 被回验；篡改工件后第三次导出报 `corrupted` 并指名该工件。harness 另以 `hashlib` 独立重算全部哈希（含 `bundle_hash`）。**边界如实保留**：verification 只跑 `full: false` + 一条配置内平凡命令，**不是完整验证套件**，故「验证结论已关联」不得读成完整达成；真实外部 Agent 自主链仍 blocked |
 | 真实客户端交互 | blocked | 本机无外部 MCP 客户端；已提供可复现 stdio 脚本 `scripts/verify_mcp_agent_acceptance.py`（`f711055`）覆盖 server-side 条件 3–8；外部 Agent 自主条件 1–2 仍标 `blocked`，不把脚本运行记为真过 |
 
 ### 3.1 本机 stdio 验收脚本（server-side，非外部 Agent）
 
-`scripts/verify_mcp_agent_acceptance.py`（`f711055` 引入，条件 3/5 已按 ADR-0009 决策 11 迁移，离线、仅标准库）以真实子进程 stdio 驱动 `codeforge-mcp`，逐条机械验证 ROADMAP §G1 的 server-side 条件；本机 `stable-x86_64-pc-windows-gnu` 调试二进制实跑结果（exit 0，21 项检查全 PASS）：
+`scripts/verify_mcp_agent_acceptance.py`（`f711055` 引入，条件 3/5 已按 ADR-0009 决策 11 迁移、`46f1732` 增 ADR-0010 证据阶段、ADR-0011 增协议版本**断言**与跨盘符修复，离线、仅标准库）以真实子进程 stdio 驱动 `codeforge-mcp`，逐条机械验证 ROADMAP §G1 的 server-side 条件。本机 `stable-x86_64-pc-windows-gnu` 实跑：构建目录二进制 **exit 0、41 项全 PASS**；`b2d92fe` 产出的**真实归档解压后**的二进制 **exit 0、42 项全 PASS**——只有后者算发行物证据（ADR-0011 决策 4），构建目录那次不算：
 
 | G1 条件 | 脚本检查 | 结果 |
 |---|---|---|
@@ -90,6 +90,8 @@
 | #6 取消可存活 | `notifications/cancelled` 后 `ping` 仍应答 | PASS（脚本是顺序单管道，无法抢占在飞调用；抢占路径见 §3.2） |
 | #7 全程不写盘 | workspace 文件 sha256 集合 before == after | PASS |
 | #8 验收记录 | 脚本输出结构化 JSON（调用序列 / 请求响应样本 / 错误样本 / 未验证项 / 依赖图样本 / 边界样本） | PASS |
+| 握手协议版本被**断言** | `initialize` 应答的 `protocolVersion` 须等于 `EXPECTED_PROTOCOL_VERSION = "2024-11-05"`（`protocol_version_matches_server`）。此前只记录不断言，故记录可以声称任何版本仍 exit 0。字面量**刻意不**从 `crates/codeforge-mcp/src/lib.rs:20` 读回——读回就等于让实现自证协议版本 | PASS（实跑 `2024-11-05`） |
+| ADR-0010 证据关联 | 20 项：四环节解析、类别按**槽**展开（8 条槽条目 + `heuristic`，`unverified` 缺席）、`evidence_level` 键缺席、三分完整性、清单落盘并由脚本自身 `hashlib` 独立重算 `sha256`/`bytes`/内容寻址前缀/`bundle_hash`、首份 `prev_hash` 为 null、自述 id 回验且拒绝先于写出、二次导出幂等且链验证、manifest 只追加、篡改被上报而非重新盖章、无关请求不串链 | PASS |
 
 > **不得据此宣称 G1 达成**：#1/#2（真实外部 Agent 自主选择工具并据结果调整）需外部 MCP 客户端，本机未接入，标 BLOCKED；#6 的「取消在副作用之前触发」与「取消打断在飞执行」分别由 Rust 单测与 §3.2 的真实子进程用例证明，非本脚本。
 
@@ -99,7 +101,7 @@
 
 | 判据 | 观测 | 本机结果 |
 |---|---|---|
-| 握手版本一致 | `initialize` 应答 `protocolVersion: "2024-11-05"` | PASS |
+| 握手版本一致 | `initialize` 应答 `protocolVersion: "2024-11-05"`。**依据写明**：只与自身常量 `crates/codeforge-mcp/src/lib.rs:20` 一致，并由两条回归钉住——客户端声明 `2024-11-05`/`2025-06-18`/`2025-11-25`/`2026-07-28`/未知串/缺失 六种版本均应答同一修订且不报错；`server/discover` → `-32601` 钉住 legacy 时代判定。**不代表符合当前规范修订 `2026-07-28`**（本服务 legacy-only，见 [ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md)） | PASS（仅指与自身声明一致） |
 | 长任务在飞时 intake 不阻塞 | `verification_run` 未返回期间 `tools/list` 应答 12 工具 | PASS |
 | 取消及时终止 | 运行 3s 后发 `notifications/cancelled`，10s 预算内收到应答，且 `_meta.duration_ms >= 1000` 证明确实在飞 | PASS |
 | 取消如实上报 | 槽位 `reason == "cancelled"`、`summary.passed == 0`，不计为通过 | PASS |

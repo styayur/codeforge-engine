@@ -18,7 +18,7 @@
 
 | 变更 | 对外面 | 落地 | 说明 |
 |---|---|---|---|
-| MCP stdio 适配器 `codeforge-mcp` | 新协议面 | `a3485b5` | 换行分隔 JSON-RPC 2.0；12 工具；统一信封 `{schema_version, request_id, tool, ok, data \| error{code, kind, retryable, message}}`。协议版本 `2024-11-05`（D-03：仅新握手）。这是**新增**，不影响既有 CLI。 |
+| MCP stdio 适配器 `codeforge-mcp` | 新协议面 | `a3485b5` | 换行分隔 JSON-RPC 2.0；12 工具；统一信封 `{schema_version, request_id, tool, ok, data \| error{code, kind, retryable, message}}`。协议版本 `2024-11-05`，按官方规格属 **legacy** 修订（`2025-11-25` 及更早使用 `initialize` 握手），故本服务是 **legacy-only**：dual-era 客户端可经 `server/discover` 探测得 `-32601` 回落到 `initialize` 连上，**只讲 `2026-07-28` 且不回落的客户端连不上**。原表述「D-03：仅新握手」有误，已按 [ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md) 更正。这是**新增**，不影响既有 CLI。 |
 | Core API 工具面 | 新增 `pub` 方法 | `a3485b5` | `build_verification_plan` 公开；`CodeForgeEngine::verify_with_cancellation`、`ApplyOptions.cancellation`。仅追加。 |
 | 验证计划防调包 | 新输入字段 | `8804a45` | `verification_run` 可带 `plan_hash`；不匹配 → `CF_VERIFY_PLAN_MISMATCH`(conflict)。不带则不校验（向后兼容）。 |
 | 证据结构化 | 新字段 | `8de1294` | `VerificationCheck` 增可选 `exit_code`/`reason`（`timeout`/`denied`/`unavailable`/`cancelled`）；旧读取器按缺省忽略即可。 |
@@ -60,19 +60,31 @@
 | `.codeforge/history/*.json` | 新增 `integrity` 字段 | 加载时校验完整性 | **待核验**：旧版无 `integrity` 的历史文件在加载时的确切行为（拒绝 vs 视为可信重建）需实测确认，见 §6；未确认前不得声称「旧历史无缝兼容」 |
 | `baseline` / `fleet` 报告 | 本轮未改 schema | — | 引入 `schema_version` 属 M3/M4 计划（[MIGRATION_PLAN.md](MIGRATION_PLAN.md) §5），候选未落地 |
 
-## 5. 版本标识与切版清单（候选，未执行）
+## 5. 版本标识与切版清单（下一个候选 = `v2.0.0-rc.5`，未执行）
 
-发布 `v2.0.0-rc.1` 前，按 `scripts/check_release_metadata.py` 的校验，以下必须一致到 `2.0.0-rc.1`：
+`v2.0.0-rc.1` … `v2.0.0-rc.4` 的 tag 均已存在（rc.1–rc.3 的 tag 在但发行页从未发布，rc.4 已发布预发布）。按用户指令**保留全部旧 tag、不移动、不覆盖旧发行资产**，因此下一个候选从 `rc.5` 起切，不为单个小修复切一版。
+
+切 `rc.5` 前，按 `scripts/check_release_metadata.py` 的校验，以下必须一致到 `2.0.0-rc.5`：
 
 1. `Cargo.toml` → `[workspace.package] version`（级联全部 `codeforge-*` crate）。
 2. `Cargo.lock` 中所有 `codeforge-*` 包版本（`cargo build`/`cargo metadata` 重算）。
 3. `apps/desktop/package.json` 与 `apps/desktop/src-tauri/tauri.conf.json` 的 `version`。
-4. 新建 `docs/releases/v2.0.0-rc.1.md`（`release.yml` 的 `body_path` 需要）。
-5. `CHANGELOG.md` 增 `## v2.0.0-rc.1` 小节。
-6. CLI `codeforge --version` 输出须等于 `codeforge 2.0.0-rc.1`（`release.yml` build 阶段冒烟断言）。
-7. tag `v2.0.0-rc.1` 与 `--tag` 传入值一致。
+4. 新建 `docs/releases/v2.0.0-rc.5.md`（`release.yml` 的 `body_path` 需要）。
+5. `CHANGELOG.md` 增 `## v2.0.0-rc.5` 小节。
+6. CLI `codeforge --version` 输出须等于 `codeforge 2.0.0-rc.5`（`release.yml` build 阶段冒烟断言）。
+7. tag `v2.0.0-rc.5` 与 `--tag` 传入值一致。
+8. 发布前用**显式的必需资产清单**核对产出（[ADR-0011](adr/ADR-0011-mcp-delivery-route.md)：CLI 归档 ×2 平台、MCP 归档 ×2 平台、桌面安装器 ×3、`checksums.txt`），缺项即不得发布。
 
-> 触发链：`release.yml` 对 `push: tags: ["v*"]` 立即在 windows/linux 上全量构建并 `softprops/action-gh-release` 发布资产（`prerelease` = tag 含 `-`，`overwrite_files: true`）。因此 **push 该 tag 即等于对外发布一个 GitHub 预发布版本**，属不可逆/公开动作，须单独确认后再执行；本文件与上述 1–6 的落地可在分支上先行准备并复验（`python scripts/check_release_metadata.py --tag v2.0.0-rc.1`）。
+`rc.5` 的发行说明**必须**包含以下条目（缺任一项即视为发行说明不合格）：
+
+- **MCP 服务的启动路径**：归档内可执行文件名、stdio 传输、握手顺序，以及本服务是 **legacy-only @ `2024-11-05`** 的事实与三类客户端（legacy / dual-era / 只讲 modern）的可连性——照抄 [AGENT_INTERFACE.md](AGENT_INTERFACE.md) §6.1，不得简化成「支持 MCP」。
+- **MCP 客户端配置示例**：`mcpServers` 片段，并说明 `CODEFORGE_ALLOW_*` 是宿主会话级授权、仓库内容不能自提权（[ADR-0006](adr/ADR-0006-trusted-authorization-sources.md)）。
+- **自 rc.4 起的累计修复**：PB-06 Windows 保留设备名拒绝、授权来源门禁、在飞取消、依赖分析、证据关联导出、发行链 MCP 归档——rc.4 的资产里**没有** MCP 二进制，这一点必须在说明里写明，否则用户会去找一个不存在的文件。
+- **未验证项如实列出**：Linux/tar 投递路线、代码签名、真实外部 Agent 验收（BLOCKED 及其确切前置条件）。
+
+> 触发链：`release.yml` 对 `push: tags: ["v*"]` 立即在 windows/linux 上全量构建并 `softprops/action-gh-release` 发布资产（`prerelease` = tag 含 `-`，`overwrite_files: true`）。因此 **push 该 tag 即等于对外发布一个 GitHub 预发布版本**，属不可逆/公开动作，须单独确认后再执行；本文件与上述 1–8 的落地可在分支上先行准备并复验（`python scripts/check_release_metadata.py --tag v2.0.0-rc.5`）。
+>
+> 已发布的 `v2.0.0-rc.4` 发行页正文**不得**回头编辑（[ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md) 决策 7）：其资产不含 MCP 二进制，改仓库副本只会让仓库与发布页漂移。
 
 ## 6. 未验证 / 待决（不得记为通过）
 

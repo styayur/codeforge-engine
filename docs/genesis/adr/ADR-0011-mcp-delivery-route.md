@@ -1,5 +1,10 @@
 # ADR-0011：MCP 服务的发行投递路线
 
+- 状态：**已接受（G1 施工中）**，Windows zip 路径本地实测落地；Linux/tar 路径与 `release.yml` 改动无 run 证据
+- 日期：2026-12-14
+- 审计基线：分支 `genesis/g1-implementation` @ `e4498cb`（在其上继续施工）
+- 关联：[ADR-0008](ADR-0008-mcp-protocol-version-support.md) 验收脚本的协议版本断言、[AGENTS.md](../../../AGENTS.md) 发行身份口径、`DEPENDENCY_GRAPH.md:85` 适配器平级约束
+
 ## 背景
 
 §7 待办 E 要求检查 `release.yml`、`package_release_assets.py` 与 CLI 入口：发行流程从不构建、打包独立 MCP 服务，CLI 也没有 MCP 启动子命令。逐条核对源码后确认现状（全部为本轮实测行号，非推断）：
