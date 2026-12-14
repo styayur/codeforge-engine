@@ -704,6 +704,7 @@ version = "2.0.0-rc.4"
 dependencies = [
  "chrono",
  "codeforge-protocol",
+ "codeforge-workspace",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -736,6 +737,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

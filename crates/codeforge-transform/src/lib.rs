@@ -189,7 +189,7 @@ impl TransactionManager {
             return Err(TransformError::VerificationRejected);
         }
 
-        let _lock = WorkspaceLock::acquire(&self.workspace_root)?;
+        let _lock = acquire_lock(&self.workspace_root)?;
 
         for file in &prepared.files {
             let current = fs::read_to_string(&file.path)?;
@@ -280,7 +280,7 @@ impl TransactionManager {
     }
 
     pub fn undo(&self, transaction_id: &str) -> Result<TransactionRecord, TransformError> {
-        let _lock = WorkspaceLock::acquire(&self.workspace_root)?;
+        let _lock = acquire_lock(&self.workspace_root)?;
         let transaction = self.load_history(transaction_id)?;
         let mut targets = Vec::<(PathBuf, TransactionFile)>::new();
         for file in &transaction.files {
@@ -435,39 +435,22 @@ impl TransactionManager {
 /// fails fast instead of interleaving writes. A process crash leaves the lock
 /// behind, which is a deliberate fail-closed choice: the operator has to
 /// remove the stale file and audit the workspace before retrying.
-struct WorkspaceLock {
-    path: PathBuf,
-    token: String,
+/// The workspace lock lives in `codeforge-workspace` so that controlled writes
+/// outside the transaction path share a single owner. This keeps the transform
+/// call sites and the `WorkspaceBusy` error variant unchanged.
+fn acquire_lock(
+    workspace_root: &Path,
+) -> Result<codeforge_workspace::WorkspaceLock, TransformError> {
+    codeforge_workspace::WorkspaceLock::acquire(workspace_root).map_err(transform_lock_error)
 }
 
-impl WorkspaceLock {
-    fn acquire(workspace_root: &Path) -> Result<Self, TransformError> {
-        let path = workspace_root.join(".codeforge").join("workspace.lock");
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+fn transform_lock_error(error: codeforge_workspace::WorkspaceError) -> TransformError {
+    match error {
+        codeforge_workspace::WorkspaceError::WorkspaceBusy(path) => {
+            TransformError::WorkspaceBusy(path)
         }
-        let token = format!("{}-{}", std::process::id(), Uuid::new_v4());
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        match options.open(&path) {
-            Ok(mut file) => {
-                file.write_all(token.as_bytes())?;
-                file.sync_all()?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(TransformError::WorkspaceBusy(path));
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(Self { path, token })
-    }
-}
-
-impl Drop for WorkspaceLock {
-    fn drop(&mut self) {
-        if fs::read_to_string(&self.path).is_ok_and(|content| content == self.token) {
-            let _ = fs::remove_file(&self.path);
-        }
+        codeforge_workspace::WorkspaceError::Io(io) => TransformError::Io(io),
+        other => TransformError::Io(std::io::Error::other(other.to_string())),
     }
 }
 
@@ -775,13 +758,13 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let manager = TransactionManager::new(temp.path()).expect("manager");
         let root = manager.workspace_root.clone();
-        let lock = WorkspaceLock::acquire(&root).expect("first lock");
+        let lock = acquire_lock(&root).expect("first lock");
         assert!(matches!(
-            WorkspaceLock::acquire(&root),
+            acquire_lock(&root),
             Err(TransformError::WorkspaceBusy(_))
         ));
         drop(lock);
-        WorkspaceLock::acquire(&root).expect("re-acquire after release");
+        acquire_lock(&root).expect("re-acquire after release");
     }
 
     #[test]
@@ -806,7 +789,7 @@ mod tests {
         );
         let manager = TransactionManager::new(temp.path()).expect("manager");
         let prepared = manager.preview(&[transformation]).expect("preview");
-        let lock = WorkspaceLock::acquire(&manager.workspace_root).expect("lock");
+        let lock = acquire_lock(&manager.workspace_root).expect("lock");
         let verification = VerificationResult {
             syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
             build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 codeforge-protocol.workspace = true
+codeforge-workspace.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -10,6 +10,10 @@ use codeforge_protocol::{Language, LanguageStats, Result, WorkspaceSummary};
 use ignore::WalkBuilder;
 use sha2::{Digest, Sha256};
 
+pub mod artifact;
+
+pub use artifact::{WorkspaceLock, WrittenArtifact};
+
 const DEFAULT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const PROJECT_MARKERS: &[&str] = &[
     "pyproject.toml",
@@ -42,6 +46,12 @@ pub enum WorkspaceError {
     OutsideWorkspace(PathBuf),
     #[error("path uses a Windows reserved device name ({name}): {path:?}")]
     ReservedDeviceName { name: String, path: PathBuf },
+    #[error("workspace is busy, another operation holds the lock: {0}")]
+    WorkspaceBusy(PathBuf),
+    #[error("write target exists but is not a regular file: {0}")]
+    NotRegularFile(PathBuf),
+    #[error("write did not round-trip, the temporary file was discarded: {0}")]
+    ArtifactCorrupted(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,9 +398,7 @@ fn is_known_project_marker(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::Path;
-    #[cfg(windows)]
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn indexes_supported_source_files_and_detects_project() {
@@ -476,6 +484,169 @@ mod tests {
             .resolve_checked(Path::new("link.txt"))
             .expect_err("final-component symlink escape must be rejected");
         assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+    }
+
+    #[test]
+    fn write_artifact_creates_new_files_and_is_idempotent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let relative = Path::new(".codeforge/evidence/bundle.json");
+        let first = manager
+            .write_artifact(relative, b"{\"a\":1}")
+            .expect("first write");
+        assert!(first.written);
+        assert_eq!(first.bytes, 7);
+        assert_eq!(first.hash, hash_bytes(b"{\"a\":1}"));
+        assert_eq!(
+            fs::read(&first.path).expect("read"),
+            b"{\"a\":1}",
+            "the hash must describe bytes on disk, not the supplied buffer"
+        );
+        assert_eq!(
+            first.relative_path,
+            PathBuf::from(".codeforge/evidence/bundle.json")
+        );
+
+        let again = manager
+            .write_artifact(relative, b"{\"a\":1}")
+            .expect("repeat");
+        assert!(!again.written, "identical content must not be rewritten");
+        assert_eq!(again.hash, first.hash);
+
+        let replaced = manager
+            .write_artifact(relative, b"{\"a\":2}")
+            .expect("changed content");
+        assert!(replaced.written);
+        assert_eq!(fs::read(&replaced.path).expect("read"), b"{\"a\":2}");
+    }
+
+    #[test]
+    fn write_artifact_rejects_lexical_escapes_and_leaves_nothing_behind() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        for rejected in [
+            Path::new("../outside.txt"),
+            Path::new(".codeforge/../../outside.txt"),
+            Path::new(".."),
+        ] {
+            let error = manager
+                .write_artifact(rejected, b"x")
+                .expect_err("lexical escape must be rejected");
+            assert!(
+                matches!(error, WorkspaceError::OutsideWorkspace(_)),
+                "{rejected:?} produced {error:?}"
+            );
+        }
+        assert!(
+            !temp.path().join("outside.txt").exists(),
+            "a rejected write must not create anything outside the workspace"
+        );
+    }
+
+    #[test]
+    fn write_artifact_rejects_an_absolute_target() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let absolute = if cfg!(windows) {
+            PathBuf::from(r"E:\codeforge-artifact-outside.txt")
+        } else {
+            PathBuf::from("/codeforge-artifact-outside.txt")
+        };
+        let error = manager
+            .write_artifact(&absolute, b"x")
+            .expect_err("an absolute target is not a workspace-relative artifact");
+        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_artifact_rejects_reserved_device_name() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let error = manager
+            .write_artifact(Path::new("CON.txt"), b"x")
+            .expect_err("reserved device name must be rejected on Windows");
+        assert!(matches!(error, WorkspaceError::ReservedDeviceName { .. }));
+    }
+
+    #[test]
+    fn write_artifact_rejects_a_directory_target() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        fs::create_dir_all(temp.path().join("slot")).expect("directory");
+        let error = manager
+            .write_artifact(Path::new("slot"), b"x")
+            .expect_err("a directory is not a writable artifact");
+        assert!(matches!(error, WorkspaceError::NotRegularFile(_)));
+    }
+
+    #[test]
+    fn write_artifact_is_exclusive_with_other_workspace_writes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let lock = WorkspaceLock::acquire(manager.root()).expect("lock");
+        let error = manager
+            .write_artifact(Path::new(".codeforge/evidence/bundle.json"), b"x")
+            .expect_err("a busy workspace must refuse the write");
+        assert!(matches!(error, WorkspaceError::WorkspaceBusy(_)));
+        assert!(
+            !temp
+                .path()
+                .join(".codeforge")
+                .join("evidence")
+                .join("bundle.json")
+                .exists(),
+            "a refused write must leave no artifact and no temporary file"
+        );
+        drop(lock);
+        manager
+            .write_artifact(Path::new(".codeforge/evidence/bundle.json"), b"x")
+            .expect("the write succeeds once the lock is released");
+    }
+
+    /// A directory link pointing outside the workspace must not become the place
+    /// where artifacts land. Junctions are used on Windows because
+    /// `std::os::windows::fs::symlink_dir` needs a privilege this test cannot
+    /// assume, while `mklink /J` does not.
+    #[test]
+    fn write_artifact_rejects_a_linked_directory_pointing_outside() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(root.join(".codeforge")).expect("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        create_directory_link(&root.join(".codeforge").join("evidence"), &outside);
+
+        let manager = WorkspaceManager::open(&root).expect("workspace");
+        let error = manager
+            .write_artifact(Path::new(".codeforge/evidence/bundle.json"), b"x")
+            .expect_err("a linked directory must not redirect the write outside");
+        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+        assert!(
+            fs::read_dir(&outside).expect("outside").next().is_none(),
+            "nothing may be created at the link target"
+        );
+    }
+
+    fn create_directory_link(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("mklink /J");
+            assert!(
+                status.success(),
+                "junction creation failed for {}; the test cannot pass vacuously",
+                link.display()
+            );
+        }
     }
 
     #[cfg(windows)]
