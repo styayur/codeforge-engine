@@ -38,7 +38,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::path::{path_might_be_within, path_within};
+use crate::path::{path_might_be_within, path_within, same_program};
 
 /// Sentinel in a trusted program set that authorizes any program.
 pub const ANY_PROGRAM: &str = "*";
@@ -263,11 +263,16 @@ impl ProgramScope {
     /// caller must name what may run. For an open-by-default level (`Read`,
     /// `Analyze`, `Prepare`) it is simply unbound, so read-only enrichment keeps
     /// working without an execution grant.
+    ///
+    /// Listed entries match through [`same_program`]: one executable admits its
+    /// spelling variants, a bare name never stands in for a resolved path.
     pub fn admits(&self, program: &str, level: PermissionLevel) -> bool {
         match self {
             Self::None => !level.needs_grant(),
             Self::Any => true,
-            Self::Listed(listed) => listed.iter().any(|candidate| candidate == program),
+            Self::Listed(listed) => listed
+                .iter()
+                .any(|candidate| same_program(candidate, program)),
         }
     }
 
@@ -618,7 +623,9 @@ impl RepoPolicy {
     }
 
     /// The repository may only narrow the trusted program set; an empty list is
-    /// "no statement", not "deny everything".
+    /// "no statement", not "deny everything". Entries name programs under the same
+    /// designation rules as [`same_program`], so the repository narrows a different
+    /// executable rather than a differently spelled one.
     fn narrows(&self, program: &str) -> bool {
         self.present
             && !self.file.allowed_programs.is_empty()
@@ -626,7 +633,7 @@ impl RepoPolicy {
                 .file
                 .allowed_programs
                 .iter()
-                .any(|candidate| candidate == program)
+                .any(|candidate| same_program(candidate, program))
     }
 }
 
@@ -1148,6 +1155,40 @@ mod tests {
         assert_eq!(decision.program_scope, ProgramScope::Any);
     }
 
+    /// The repository narrowing speaks the same designation language as the host
+    /// grant: one entry covers one executable's spellings, and a bare entry never
+    /// stands in for a resolved path (or the reverse).
+    #[test]
+    fn repository_narrowing_follows_one_executable_across_spellings() {
+        let (listed, variant, unrelated) = if cfg!(windows) {
+            (
+                r"D:\apps\tools\cargo\bin\cargo.exe",
+                r"\\?\D:\apps\tools\cargo\bin\CARGO",
+                r"D:\other\cargo.exe",
+            )
+        } else {
+            ("/usr/bin/cargo", "/usr/bin/./cargo", "/opt/cargo")
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        repo_policy(dir.path(), &format!("allowed_programs = ['{listed}']\n"));
+        let engine = engine_for(dir.path(), &[PermissionLevel::Execute], &["*"]);
+        engine
+            .require(dir.path(), PermissionLevel::Execute, Some(variant))
+            .expect("the repository lists that same executable");
+        for program in [unrelated, "cargo"] {
+            let decision = engine.explain(dir.path(), PermissionLevel::Execute, Some(program));
+            assert!(
+                !decision.allowed,
+                "{program} is a different designation than the listed {listed}"
+            );
+            assert_eq!(
+                decision.reason,
+                DecisionReason::ProgramDeniedByRepository,
+                "the host grant is wide, so only the repository narrowing can refuse {program}"
+            );
+        }
+    }
+
     /// A trusted document lives **outside** the workspace it authorizes; the grant
     /// binds to that one workspace, opens only the listed levels and programs, and
     /// names its source for evidence.
@@ -1367,6 +1408,49 @@ mod tests {
         let error = engine
             .require(dir.path(), PermissionLevel::Analyze, Some("ruff"))
             .expect_err("unlisted analyzer");
+        assert_eq!(error.code, "CF_POLICY_COMMAND_DENIED");
+    }
+
+    #[test]
+    fn bare_and_absolute_programs_are_different_authorities() {
+        let listed = ProgramScope::Listed(["rustfmt".to_owned()].into_iter().collect());
+        assert!(listed.admits("rustfmt", PermissionLevel::Execute));
+        let resolved = if cfg!(windows) {
+            r"D:\apps\tools\cargo\bin\rustfmt.exe"
+        } else {
+            "/usr/local/bin/rustfmt"
+        };
+        assert!(
+            !listed.admits(resolved, PermissionLevel::Execute),
+            "a bare entry authorizes whatever PATH yields, not one resolved file"
+        );
+    }
+
+    #[test]
+    fn listed_program_grant_follows_one_executable_across_spellings() {
+        // Fleet and core hand the resolved spelling to Command::new, so a grant
+        // written any other way for the same file still has to admit it.
+        let (granted, asked, other) = if cfg!(windows) {
+            (
+                r"D:\apps\tools\cargo\bin\rustfmt.exe",
+                r"\\?\D:\apps\tools\cargo\bin\RUSTFMT",
+                r"D:\other\rustfmt.exe",
+            )
+        } else {
+            (
+                "/usr/local/bin/rustfmt",
+                "/usr/local/bin/./rustfmt",
+                "/opt/rustfmt",
+            )
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = engine_for(dir.path(), &[PermissionLevel::Execute], &[granted]);
+        engine
+            .require(dir.path(), PermissionLevel::Execute, Some(asked))
+            .expect("one executable, another spelling");
+        let error = engine
+            .require(dir.path(), PermissionLevel::Execute, Some(other))
+            .expect_err("a different file stays off the list");
         assert_eq!(error.code, "CF_POLICY_COMMAND_DENIED");
     }
 }

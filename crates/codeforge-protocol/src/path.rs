@@ -179,6 +179,60 @@ fn os_eq(left: &OsStr, right: &OsStr) -> bool {
     }
 }
 
+/// Whether two program designators name the same executable.
+///
+/// Grants in the command allow-list are keyed by the exact string handed to
+/// `Command::new`, which different construction sites spell differently for one
+/// and the same file: `find_executable` yields a resolved absolute path, a
+/// repository policy typically names a bare tool. This unifies only *spellings*
+/// (drive prefix form, separators, Windows case, a present or absent `.exe`) and
+/// never a bare name with a path — a bare grant authorizes whatever `PATH`
+/// resolves at spawn time, which is a different authority. No filesystem access:
+/// the decision must stay reproducible from the authorization snapshot.
+pub fn same_program(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let left = Path::new(left);
+    let right = Path::new(right);
+    if left.is_absolute() != right.is_absolute() {
+        return false;
+    }
+    #[cfg(windows)]
+    let (left, right) = (without_exe(left), without_exe(right));
+    let mut left = left.components();
+    let mut right = right.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) => {
+                if !component_eq(&a, &b, PrefixSpelling::AnyForm) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Drops a trailing `.exe` so `CreateProcess`'s own completion is not turned into
+/// a different program by the allow-list.
+#[cfg(windows)]
+fn without_exe(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let text = name.to_string_lossy();
+    if !text.to_ascii_lowercase().ends_with(".exe") {
+        return path.to_path_buf();
+    }
+    let stem = &text[..text.len() - 4];
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(stem),
+        _ => PathBuf::from(stem),
+    }
+}
+
 /// Why a path could not be bound into a workspace.
 ///
 /// Kept separate from each crate's error type so the boundary rule has one
@@ -456,7 +510,7 @@ impl WorkspacePath {
 mod tests {
     use super::{
         PathBoundary, RelativePath, WorkspacePath, path_might_be_within, path_within,
-        relative_within, windows_reserved_device_name,
+        relative_within, same_program, windows_reserved_device_name,
     };
     use std::path::{Path, PathBuf};
 
@@ -818,5 +872,49 @@ mod tests {
         );
         assert_eq!(bound.relative(), Some(&relative));
         assert_eq!(bound.root(), root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_program_ignores_windows_spelling_variants() {
+        let canonical = r"D:\apps\tools\cargo\bin\cargo.exe";
+        for spelling in [
+            r"\\?\D:\apps\tools\cargo\bin\cargo.exe",
+            r"\\?\D:\apps\tools\cargo\bin\cargo",
+            "D:/apps/tools/cargo/bin/CARGO.EXE",
+            r"D:\APPS\Tools\Cargo\Bin\cargo",
+            r"D:\apps\tools\cargo\bin\.\cargo.exe",
+        ] {
+            assert!(
+                same_program(canonical, spelling),
+                "{canonical} and {spelling} name one executable"
+            );
+        }
+        assert!(same_program("rustfmt", "RUSTFMT"));
+        assert!(!same_program(canonical, r"D:\other\cargo.exe"));
+        assert!(!same_program(
+            canonical,
+            r"\\?\E:\apps\tools\cargo\bin\cargo.exe"
+        ));
+        assert!(
+            !same_program("rustfmt", canonical),
+            "a bare name authorizes PATH resolution, not one resolved file"
+        );
+        assert!(
+            !same_program("./cargo", "cargo"),
+            "a leading current directory is a different designation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_program_keeps_unix_case_and_extension_meaningful() {
+        assert!(same_program("/usr/bin/cargo", "/usr/bin/cargo"));
+        assert!(same_program("/usr/bin/./cargo", "/usr/bin/cargo"));
+        assert!(!same_program("/usr/bin/cargo", "/usr/bin/CARGO"));
+        assert!(!same_program("/usr/bin/cargo", "/usr/bin/cargo.exe"));
+        assert!(!same_program("/usr/bin/cargo", "/usr/local/bin/cargo"));
+        assert!(!same_program("cargo", "/usr/bin/cargo"));
+        assert!(!same_program("./cargo", "cargo"));
     }
 }
