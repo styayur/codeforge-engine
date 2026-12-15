@@ -1,6 +1,6 @@
-# ADR-0013：工作区路径的受控类型（PB-07 第一阶段）
+# ADR-0013：工作区路径的受控类型（PB-07 第一、二阶段）
 
-- 状态：**第一阶段已实施**（三门全绿，见"验证"）。入口面、spawn 面与 CLI 信号分别列为 PB-07b/c/d；初稿中"transform 不依赖 workspace"的错误前提已在决策 1 内当场更正并留痕。
+- 状态：**第一阶段已实施 + 第二阶段入口面部分已实施**（三门全绿，见"验证"；第一阶段的 Linux/Windows runner 结果已由 CI run 49333886448 补齐）。第二阶段已收口 MCP 证据清单名与 fleet 证据目录 id，spawn 面与 CLI 信号仍列为 PB-07c/d；初稿中"transform 不依赖 workspace"的错误前提已在决策 1 内当场更正并留痕，决策 4 关于"调用方必须同形态传根"的假设已由第二阶段的 `bind` 实现更正。
 - 日期：2026-12-14
 - 审计基线：分支 `genesis/g1-implementation` @ `38ec8ad`
 - 关联：[SECURITY_MODEL.md](../SECURITY_MODEL.md) §PB-07（"所有读写 API 必须接受 `WorkspacePath` 类型，不接受裸 `Path`"）、[ACCEPTANCE_MATRIX.md](../ACCEPTANCE_MATRIX.md) PB-07 行（pending）、[RISKS.md](../RISKS.md) R-05/R-09/R-14、[ADR-0004](ADR-0004-security-model.md)、[ADR-0010](ADR-0010-evidence-export-correlation.md) 决策 3、[ADR-0006](ADR-0006-trusted-authorization-sources.md)
@@ -60,6 +60,13 @@ PB-07 的目标不是"再多一处校验"，而是让**普通路径值无法到�
 
 9. **CLI `benchmark`/fleet 沙箱的"操作者授权"口径保持不变但需缩小**：`EXECUTION_STATE.md` §5 第 5 项记录了"交互式入口视作操作者授权"。本 ADR 不推翻它，但明确它**只覆盖操作者亲手指定的目录**，不覆盖仓库内容决定的路径（`.codeforge.toml` 的 `cwd` 已有过滤，`fleet.toml` 的 `workspace_root`/`report_dir`、历史 JSON、缓存 JSON、清单 `name` 属仓库内容 ⇒ 必须走 bind）。
 
+10. **第二阶段（PB-07b 入口面）已落地部分**：
+    - **证据清单 `artifacts[].name`**（提交 `34c7a2d`）：`recheck_previous_manifest` 先 `WorkspacePath::bind(evidence_dir, name)` 再读，界外 / 保留名 / 无法解析都记为 `"error": "unusable artifact name: …"` 的 mismatch 而**不是**一次读取。改前是 `evidence_dir.join(name)`：清单是磁盘上的仓库内容而非调用方参数，于是一个字符串就成了"该进程可达任意路径"的哈希与存在性探针（`..` 向上、绝对拼写整条替换根）。新测 `manifest_artifact_names_cannot_reach_outside_the_evidence_directory` 钉住三件事：两种越界拼写各出一条 mismatch、**两条都不带 `found` 字段**（证明界外文件没被读过）、界内工件仍然零 mismatch。
+    - **fleet 证据目录 id**：`EvidenceWriter::write` 把 `input.id` 先过 `RelativePath::parse` 再 `bind_pending`——id 由 `run_id` 与仓库名拼成，而仓库名在目录名非 UTF-8 时回落成配置原文，`join` 遇到绝对原文会**丢弃报告根**。配套把 `config.rs` 的回落值由"配置原文"改成"配置末段组件"，从源头去掉分隔符注入。`FleetError` 新增 `EvidencePathRejected { id, reason }`，即**第 7 项对外破坏**（非穷举匹配的消费者会编译失败）。
+    - **`bind` 必须解析根**（与上一条同一提交，且由上一条的测试暴露）：见决策 4 的更正说明——第一阶段实现只在候选路径上 `canonicalize`，根用调用方原样，于是 Windows 上 plain 根 + verbatim 目标被判为界外，**每条正常路径都会被拒**；这不是收紧而是功能破坏，且在任何日志里都表现得像"边界在工作"。
+    - **已复核、本轮无需改动的入口**（记下来以免重复审计）：授权比对两侧同为 canonical（`policy.rs:180`、`:377`、`:710`，`canonical_root` 定义在 `:813`，环境变量 grant 在 `:932` 也走它）；`root_arg`（`tools.rs:1964`）自己 canonicalize；`--report-dir` 只存在于 `FleetRunOptions`（`runner.rs:65`）而 fleet 配置无同名字段 ⇒ 属操作者参数而非内容驱动写点；`cache.json` 读回的 summary 在 `runner.rs:220-223` 仅被改 `message` 后返回，其 `path` / `report_path` / `evidence.report_dir` 不参与后续 I/O；桌面 `open_workspace` 得到的 `engine.root()` 已是 canonical（`core/src/lib.rs:171`），`run_fleet` 钉死 `dry_run = true` / `apply = false` / `open_pr = false`。
+    - **仍未闭合**（不得计入 PB-07b 完成）：`fleet.toml` 的 `workspace_root` 仍由文件内容决定报告写到哪棵目录树——按决策 9 的口径它与 CLI 同属操作者指定的配置文件，真要收紧需要先有覆盖 fleet 的 grant 类型，归 PB-07c；`EvidenceWriter::latest()` 仍跟随目录项里的符号链接（读侧，非写侧）；决策 8 列的 8 处 `strip_prefix` 词法回落原样保留。
+
 ## 后果
 
 - `codeforge-protocol` 成为路径边界的唯一算法所有者；`resolve_checked`/`resolve_and_validate` 的返回类型变更波及 core/mcp/transform 的调用点（`FileRecord.path` 一类仍是 `PathBuf`，本轮不动）。
@@ -93,13 +100,20 @@ PB-07 的目标不是"再多一处校验"，而是让**普通路径值无法到�
 | 桌面面类型兼容 | `cargo check -p codeforge-desktop --offline` Finished（2m30s，仅遗留的 `tracing-subscriber` 未使用告警）；桌面只持有 `PreparedChange` 与 `file.relative_path`（`apps/desktop/src-tauri/src/lib.rs:104`），不触碰变更后的字段类型 | done（类型层，非打包） |
 | MCP 错误映射 | `workspace_error` 新增 `InvalidRelative → CF_PATH_ESCAPE/Denied` 臂，置于 `other => internal` 兜底之前 | done |
 | 三门复验 | `cargo fmt --all -- --check` 无输出；`cargo clippy --workspace --exclude codeforge-desktop --all-targets --offline -- -D warnings` Finished（零告警）；`cargo test --workspace --exclude codeforge-desktop --offline` = **35 个测试阶段、238 passed / 0 failed / 3 ignored**（基线 227 + 新增 11：protocol 7、workspace 2、fleet 2） | done（本机 windows-gnu） |
+| 真机 runner 复验（第一阶段） | CI run 49333886448（commit `9252caf`，CI / Security / CodeQL / GLib 四流全 success）。**windows-latest** 作业 `151810234897` 日志：`relative_path_rejects_reserved_names_and_colons_on_windows`、`replace_paths_matches_a_differently_cased_windows_spelling`、`preview_rejects_reserved_device_name_on_windows`、`resolve_rejects_reserved_device_name_on_windows`、`relative_is_case_insensitive_on_windows` 全 ok，24 阶段 **238 passed / 0 failed**。**ubuntu-latest** 作业 `151810234532` 日志：`relative_path_keeps_unix_legal_names_on_unix`、`preview_rejects_symlink_escape`、`rejects_symlink_escape_from_workspace`、`bind_requires_an_existing_target_inside_the_root` 全 ok，24 阶段 **235 passed / 0 failed** | done（Linux + Windows runner 各自跑了自己那侧的测） |
+| 清单名不再选择读取目标（第二阶段） | 新测 `manifest_artifact_names_cannot_reach_outside_the_evidence_directory`（mcp 由 63 → 64 条）：`../secret.txt` 与真实存在的绝对拼写各出一条 `unusable artifact name` mismatch 且**无 `found` 字段**，界内工件零 mismatch，`bundle_hash` 回读仍为 `b1` | done（本机 windows-gnu；runner 侧随下一轮 CI） |
+| 根拼写不再是调用方的义务（第二阶段） | protocol 新测 `binding_resolves_a_root_the_caller_spelled_plainly`（37 → 38 条）：plain 根与 canonical 根绑定出**同一个** `WorkspacePath`，`root()` 返回解析后的根，`../outside.txt` 仍 `Outside`。该测同时是 fleet 侧改动的必要性证明——第一阶段的 `bind` 在 plain 根下会拒绝界内工件 | done |
+| fleet 报告根不可越（第二阶段） | 新测 `evidence_ids_cannot_name_a_directory_outside_the_report_root`（fleet 由 15 → 16 条）：`../leaked`、`..`、空串、真实绝对路径（Windows 另加 `CON`）四条 id 全为 `EvidencePathRejected` 且**报告根目录本身都没被创建**；既有 `writes_complete_evidence_bundle` / `latest_uses_modification_time_not_lexical_order` 原样通过 | done（本机 windows-gnu） |
+| 第二阶段三门 | fmt 无输出；clippy Finished 零告警；`cargo test --workspace --exclude codeforge-desktop --offline` = **35 阶段 241 passed / 0 failed / 3 ignored**（238 + protocol 1 + mcp 1 + fleet 1） | done（本机 windows-gnu） |
 
 ## 未验证
 
 - `bind` 只证明"bind 成功那一刻"路径在界内；从 bind 到 `open`/`rename` 之间父目录被改指向的窗口（ADR-0010 的 TOCTOU 项）本轮不闭合。
-- **本轮全部证据取自 windows-gnu 主机**：`#[cfg(windows)]` 的两条新测试在 Linux runner 上会被编译剔除，`#[cfg(not(windows))]` 的 `relative_path_keeps_unix_legal_names_on_unix` 在本机不运行；unix 侧符号链接与 `com1.c` 可写性须由 Linux runner 复验（AGENTS.md：跨平台结果不可互替）。桌面只做了类型检查，MSVC 下的 bundle 构建/安装/启动仍归 CI。
-- Windows junction / UNC / 长路径（`\\?\` 前缀差异）行为未在真机复验；`bind` 走 `canonicalize` 故根常带 `\\?\`，而 `path_within` 取 Strict 语义——同一位置的 verbatim 与 plain 拼写**不会**互相判为界内，这是有意的 fail-closed，但也意味着调用方必须传同一形态的根。
-- 反序列化通道的真实覆盖面未穷尽：本轮只收口 transform 的写路径与 MCP 证据清单读取，`FleetCache`/`RepoRunSummary`/桌面 IPC 仍可在无类型约束下携带路径（PB-07b）。
+- **第一阶段的本地证据取自 windows-gnu 主机**；同一提交的 Linux / Windows 侧结果由 CI run 49333886448 补齐（见"验证"表"真机 runner 复验"行）。仍未覆盖的平台事实：**macOS 本轮无任何运行证据**（`ci.yml` 无 macos 作业），桌面 MSVC bundle 的构建/安装/启动只在 `release.yml` 打标签时发生，分支提交不做。
+- Windows junction / UNC / 长路径未真机复验。第二阶段更正了第一阶段的一处错误假设：`bind` **不再要求调用方传同一形态的根**（它自己 canonicalize 根），混用 verbatim 与 plain 拼写不再是使用方的义务；但 `path_within` 仍是 Strict，直接调它的两处（`core/context.rs:308`、`fleet/config.rs:117`）依赖各自上游已 canonicalize（分别是 `CodeForgeEngine::open` 与 `FleetConfig::from_toml_str`），这个前提没有类型强制。
+- 反序列化通道的覆盖面**未穷尽**：第二阶段收口了 MCP 证据清单的 `artifacts[].name` 与 fleet 证据目录 id；`FleetCache`/`RepoRunSummary` 仍能携带路径字段，本轮只核验了"当前消费者不拿它们做 I/O"（`runner.rs:220-223`），没有让类型本身拒绝。protocol 的 15 个 `PathBuf` 契约字段仍是裸路径（决策 6 的独立迁移）。
+- fleet 报告写入**不复用** workspace 的写入不变量：`evidence.rs:atomic_write` 用 `File::create`（非 `create_new`）且没有链接祖先走查，只有 temp 文件的回读比对（`:285`）。本轮把"id 选择写到哪棵目录"关住了，没关"目标目录里已存在符号链接"这一类。
 - "磁盘/线格式不变"是**类型与构造点层面的论证 + 相关断言仍绿**，没有做改前/改后同一链路产物的逐字节 diff。切 `rc.5` 前应在 CI 或对 HEAD 建一次 worktree，各跑一遍证据导出并比对 `manifest-*.json` 与 `.codeforge/history/*.json` 字段。
+
 - `root()` 与 `FileRecord.path` 仍返回裸路径，"所有裸路径消失"这一更强的说法本轮不成立。
 - spawn 面与 CLI 取消面未触碰（PB-07c/d），`codeforge benchmark` 现在仍可在无 `Execute` grant 下执行 PATH 上的 `cargo`/`go`/`npm`。
