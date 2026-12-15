@@ -1,6 +1,6 @@
 # ADR-0017：仓库政策随工作区身份走，沙箱执行继承收窄（PB-07g）
 
-- 状态：**已批准并实施**（本机 GNU 单测 + 本机 Windows 真实 `verify` A/B/C 与 `fleet format --apply` 前后对照；runner 复验与 unix 侧待取，见"未验证"）
+- 状态：**已批准并实施**（本机 GNU 单测 + 本机 Windows 真实 `verify` A/B/C 与 `fleet format --apply` 前后对照；**runner 双侧已复验**（CI run `49517785088` @ `69c5587`，见验证表 12–13 行），unix 侧仍只有单测而无真实 spawn 样本，见"未验证"）
 - 日期：2026-12-15
 - 审计基线：分支 `genesis/g1-implementation` @ `b773dd5`（ADR-0016 文档提交之后）
 - 关联：[ADR-0016](ADR-0016-program-spelling.md)（同一处比较的另一半，也是本判定必须先解决它的原因）、[ADR-0014](ADR-0014-spawn-policy-root.md)（政策根的第二职责是执行边界，决定了本判定不能换根）、[ADR-0015](ADR-0015-fleet-sandbox-verification.md)（沙箱复制排除 `.codeforge` 的来源）、[ADR-0013](ADR-0013-workspace-path-type.md)（受控类型：唯一构造入口、不可反序列化）、[ADR-0006](ADR-0006-trusted-authorization-sources.md)（快照语义）、[SECURITY_MODEL.md](../SECURITY_MODEL.md) CE-02、[ACCEPTANCE_MATRIX.md](../ACCEPTANCE_MATRIX.md) PB-07 行
@@ -79,10 +79,12 @@
 | 9 | 改后真实 `fleet format --apply`，同一仓库只 `[permissions] execute = false` | exit 4，`CF_POLICY_DENIED: execute access is denied for this workspace by repository policy \\?\D:\temp\cf-pb07c\fleet3\repoA\.codeforge\policy.toml`（`adr17-fleet-denylevel.json`）——级别维度同样继承，不只是程序列表 |
 | 10 | 改后真实 `fleet format --apply`，同一仓库诚实写 `allowed_programs = ["rustfmt","cargo"]` | `run: partial_success`、仓库行 `findings`、`pending_transformations: 1`、沙箱验证 syntax/build/tests **passed**、`changes applied transactionally`（`adr17-fleet-bare.json`）——继承没把 fleet 变成跑不动，且沙箱内的**验证**（`verify_sandbox_result` 的引擎）也受同一份政策放行 |
 | 11 | 三门（本机 GNU，最终态） | `cargo fmt --all -- --check` exit 0；`cargo clippy --workspace --exclude codeforge-desktop --all-targets -- -D warnings` exit 0（0 warnings）；`cargo test --workspace --exclude codeforge-desktop --offline` exit 0——**35 个测试阶段全绿，256 passed / 0 failed / 3 ignored**（改前基线 249 passed，+7 全部来自本单元新增用例），日志 `D:/temp/cf-pb07c/gates/adr17-test.log` |
+| 12 | runner 复验（CI run `49517785088` @ `69c5587`，Windows 侧） | windows-latest 作业 `152448914703`：**24 个测试阶段 256 passed / 0 failed / 3 ignored**（与本机 GNU 的 256 一致；35 vs 24 是本分支既有口径差）。本单元 7 条新测逐条 `... ok`：`path::tests::designation_entry_covers_a_resolved_program_on_windows`、`policy::tests::bare_repository_entry_covers_the_resolved_program`、`policy::tests::inherited_repository_policy_narrows_a_sandbox_root`、`policy::tests::inherited_repository_policy_denies_a_level_at_an_unrelated_root`、`policy::tests::inherited_repository_policy_never_widens_the_host_grant`、`tools::tests::runner_applies_the_inherited_repository_policy_to_adapter_plans`、`inherited_repository_policy_denies_before_the_spawn`；同 run 的 Rust 1.90 MSRV 作业 `152448914474` success |
+| 13 | runner 复验（同一 run 的 unix 侧 + 同提交其余工作流） | ubuntu-latest 作业 `152448914042`：**24 阶段 253 passed / 0 failed / 3 ignored**，本机不编译的 `path::tests::designation_entry_matches_trailing_unix_components` 在此 `... ok`，其余 6 条同样 `... ok`（两侧计数差 3 与 ADR-0016 那批口径一致）；同提交 Security `49517785045`、CodeQL `49517777752`、GLib source backport `49517784960` 全 success，`Native auto-merge` `49517785062` 对非 merge ref 正常 skipped。日志：`D:/temp/cf-pb07c/gates/adr17-{windows,ubuntu}.log` |
 
 ## 未验证
 
-- **真实 runner 两侧**：本轮新增用例含 2 条 cfg 门（`designation_entry_covers_a_resolved_program_on_windows` 仅 Windows、`designation_entry_matches_trailing_unix_components` 仅 unix），本机只执行了前者；unix 侧后缀匹配与 `RepositoryPolicy` 继承要等本提交推送后 CI 的 windows / ubuntu 作业复验——上表的三门数字**只是本机 GNU 证据**，不构成平台矩阵证据。
+- ~~**真实 runner 两侧**~~ **已闭合（2026-12-15，CI run `49517785088` @ `69c5587`）**：两条 cfg 门各自在对应 runner 上执行过——windows-latest `152448914703` 256 passed / 0 failed / 3 ignored（含 `designation_entry_covers_a_resolved_program_on_windows`），ubuntu-latest `152448914042` 253 passed / 0 failed / 3 ignored 且本机不编译的 `designation_entry_matches_trailing_unix_components` `... ok`；其余五条（4 条政策继承 + fleet + verification 集成）两侧均 `... ok`（逐条见验证表 12–13 行）。**runner 上仍然只有单测**：真机 `fleet format --apply` / `codeforge verify` 的成功与拒绝样本只在 Windows 本机 GNU 环境跑过，unix 侧的 spawn 级证据仍未取到。
 - **MCP `optimize` 的候选树继承**（背景 4）：代码路径已由引擎注入闭合，但本轮未跑真机端到端（需要能产出安全 fix 的 fixture）。
 - **仓库自定义命令在继承后的收窄**：`.codeforge.toml` 的 `[commands.*]` 会被复制进沙箱（背景 3），本轮未构造"仓库既定义自定义命令、又用 `allowed_programs` 排除它"的样本。
 - ADR-0016 遗留的 MCP `tools/call` 与 `format`/`verify`/`fix` 配置层拼写一致性、植入 `PATH` 二进制的演示，仍未做。
