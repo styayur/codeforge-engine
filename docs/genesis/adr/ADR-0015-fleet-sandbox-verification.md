@@ -1,6 +1,6 @@
 # ADR-0015：fleet 格式化流水线必须验证"将被落盘的最终状态"
 
-- 状态：**已批准并实施**（本机 GNU 单元测试 + 两次真实 `fleet format --apply` 成功运行；runner 复验与 `--open-pr` 分支待取，见"未验证"）
+- 状态：**已批准并实施**（本机 GNU 单元测试 + 两次真实 `fleet format --apply` 成功运行 + CI run `49497279517` 两侧 runner 复验；`--open-pr` 分支仍未跑，见"未验证"）
 - 日期：2026-12-15
 - 审计基线：分支 `genesis/g1-implementation` @ `3463452`（PB-07c 实现 `ac65ab6` 之后）；实施提交 `98a20a9`
 - 关联：[ADR-0014](ADR-0014-spawn-policy-root.md)（本 ADR 是其为关闭"改绑后端到端未观察"而跑真实 fleet 流水线时暴露的缺陷）、[ADR-0005](ADR-0005-evidence-model.md)（证据可信性）、[ADR-0013](ADR-0013-workspace-path-type.md) 决策 3（一致性判定复用 `WorkspacePath::bind`）、[ACCEPTANCE_MATRIX.md](../ACCEPTANCE_MATRIX.md) PB-07 行
@@ -59,7 +59,7 @@
 
 ## 验证
 
-本机基线 = 分支 `genesis/g1-implementation` @ `3463452` 之上的未切版工作树；命令与口径同 ADR-0014 最后一行。**runner 复验待取**。
+本机基线 = 分支 `genesis/g1-implementation` @ `3463452` 之上的未切版工作树；命令与口径同 ADR-0014 最后一行。**runner 复验已取**：CI run `49497279517` @ `6f28604`（本 ADR 的文档提交，Rust 源与 `98a20a9` 相同）——windows-latest 作业 `152378401824` 24 阶段 **245 passed / 0 failed / 3 ignored**（protocol lib 38、fleet lib 17），ubuntu-latest 作业 `152378402102` 24 阶段 **242 passed / 0 failed / 3 ignored**（protocol lib 37、fleet lib 16），Rust 1.90 MSRV 作业 success；两侧日志里 `sandbox_verification_refuses_a_replayed_formatter_edit` 均 `... ok`。同提交 Security `49497279667`、GLib source backport `49497279436` 全 success，`Native auto-merge` `49497279425` 对非 merge ref 正常 skipped。
 
 | 条件 | 证据 | 状态 |
 |---|---|---|
@@ -69,13 +69,14 @@
 | fleet 端到端真实成功（宽 grant 口径） | run `209db1f7f74345758a774cb51386d8f6`：`Status: PartialSuccess`、`Execution: Complete`、`repoA Findings pending=1`、"formatter completed in an isolated workspace; changes applied transactionally"，exit 1（findings 而非失败）；落地文件为 7 行规范格式**无残尾**，`git diff --stat` = 6 insertions / 4 deletions，仓库内 `cargo check` exit 0 | 本机 GNU 观察 |
 | fleet 端到端真实成功（窄 grant 口径） | run `b132b1045a064a14b4236fe37bff643b`：`TMP/TEMP=D:\temp\cf-pb07c\fleet3\tmp`、`CODEFORGE_GRANT_WORKSPACES=D:/temp/cf-pb07c/fleet3` 单根，结果同上（同文件、同 diff） | 本机 GNU 观察 |
 | 前后证据口径已核对 | `after.json`：syntax/build/tests = passed；`before.json`：build/tests = skipped——因为 baseline 走 `verify(false)`，检测类 build/test 槽位只在 `full` 分支填充（`crates/codeforge-core/src/lib.rs:838-841`）。`.codeforge/history/d2ca1e77-….json` 内 `verification.build/tests = passed`、`files = ["src\\lib.rs"]` | 本机 GNU 观察（口径差异按决策记入"未验证"） |
+| 新测在真实 runner 两侧均通过（原「本机未验」项已关闭） | 上一段的 CI 计数：windows 作业 fleet lib 17 passed、ubuntu 作业 fleet lib 16 passed，两侧 `... ok` 均命中 `sandbox_verification_refuses_a_replayed_formatter_edit`；本机 GNU 同测通过（fleet 17/0/0） | 真机已验（2026-12-15） |
 | 三门 | `cargo +stable-x86_64-pc-windows-gnu fmt --all -- --check` exit 0；`clippy --workspace --exclude codeforge-desktop --all-targets --offline -- -D warnings` exit 0；`test --workspace --exclude codeforge-desktop --offline` **35 phases / 245 passed / 0 failed / 3 ignored**（前值 244，+1 条 fleet 新测；`-p codeforge-fleet` 17 passed / 0 failed） | 本机 GNU 全绿 |
 
 ## 未验证
 
-- **runner 未复验**：新测试涉及 `canonicalize`、`WorkspacePath::bind` 与实际文件读写，Windows/Linux 拼写差异必须在 runner 上关闭（规则同 ADR-0013 决策 10、ADR-0014）。
+- ~~runner 未复验~~ **已关闭（2026-12-15）**：CI run `49497279517` @ `6f28604` 两侧 fleet lib 均绿（windows 作业 `152378401824` fleet 17 passed / ubuntu 作业 `152378402102` fleet 16 passed，新测名在两份日志里都 `... ok`），差额全部来自既有 `#[cfg]` 门（protocol 38/37、fleet 17/16）。本 ADR 涉及的 `canonicalize`、`WorkspacePath::bind` 与真实读写不再属"本机未验"。
 - **`--open-pr` 分支未跑**：只观察到本地事务式 `--apply`；建分支、`gh pr create` 与远端可见结果需要真实远端与认证。
 - **`before.json` 的 build/tests 恒为 skipped**：证据包的"前后对比"只有 after 侧含真实构建/测试。本批按替代方案第 4 行**未改**该口径，需要单独的验证口径决策。
-- **sandbox 与仓库环境不同构**：`Sandbox::create` 排除 `.git`/`.codeforge`/`target`（`crates/codeforge-core/src/sandbox.rs:21-32`），因此仓库自定义验证命令在 sandbox 里读不到，`after.json` 只反映内置检测计划；这一差异未被测量。
-- **程序允许列表仍要求逐字节相同**：真实运行必须写 `D:\apps\tools\cargo\bin\rustfmt.exe`，`rustfmt` 或正斜杠拼写永不命中（`ProgramScope::admits` 精确比较）。归一化口径需要自己的决策与测试，另立 ADR。
+- **sandbox 与仓库环境不同构**：`Sandbox::create` 排除 `.git`/`.codeforge`/`target`（`crates/codeforge-core/src/sandbox.rs:21-32`），因此仓库自定义验证命令在 sandbox 里读不到，`after.json` 只反映内置检测计划；这一差异未被测量。**2026-12-15 追加实测**：同一条排除让仓库的 `allowed_programs` 收窄在 fleet 路径上也失效——fixture 仓库写 `allowed_programs = ['sh']`、宿主 grant `*`，`fleet format --apply` 仍完成格式化并事务落盘（报告 `f23c3ec9614141fe88e4035f0d66b993`，事务 `525491f6-e168-4982-a40e-3a9538709c46.json`），沙箱内 `cargo check` 与 `cargo test` 均 `passed`；同一策略文件在 `codeforge benchmark`（非沙箱根）上则直接 `ProgramDeniedByRepository`。修法属"策略随工作区身份走还是随目录走"的设计决策，另案（ADR-0016 未验证清单已记）。
+- ~~程序允许列表仍要求逐字节相同~~ **已另立 [ADR-0016](ADR-0016-program-spelling.md) 并实施**：`same_program` 只统一同一可执行文件的写法（分隔符、verbatim 前缀、Windows 大小写、`.exe` 有无），本机三条真实运行改用异形拼写仍通过；裸名与绝对路径仍是两种授权语义（拒绝有意保留）。本 ADR 那两次成功运行写的整条路径 grant 依旧有效。
 - 桌面端 `apps/desktop` 未构建未运行；fleet 流水线不经桌面路径，故不作为本 ADR 的阻塞项，但 `benchmark`/`verify` 的 Tauri 侧仍未观察（同 ADR-0014）。
