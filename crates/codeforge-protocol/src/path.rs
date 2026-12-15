@@ -215,6 +215,58 @@ pub fn same_program(left: &str, right: &str) -> bool {
     }
 }
 
+/// Whether a repository allow-list entry names the tool that `program` runs.
+///
+/// A repository entry can only narrow a ceiling the host already opened, and it
+/// states which *tool* the repository expects rather than which executable file
+/// the operator authorizes. So an absolute entry keeps the exact-file rule of
+/// [`same_program`], while a bare or plainly relative entry also matches the
+/// trailing components of a resolved path (`cargo` covers
+/// `D:\apps\tools\cargo\bin\cargo.exe`). An entry containing `.` or `..` locates a
+/// file inside the tree and never stands in for a resolved tool. No filesystem
+/// access, and no widening of the host boundary: the repository list is consulted
+/// only after the trusted grant has admitted the program.
+pub fn program_matches_designation(entry: &str, program: &str) -> bool {
+    if same_program(entry, program) {
+        return true;
+    }
+    let entry = Path::new(entry);
+    if entry.is_absolute() {
+        return false;
+    }
+    let entry = stripped_extension(entry);
+    let entry_parts: Vec<_> = entry.components().collect();
+    if entry_parts.is_empty()
+        || entry_parts
+            .iter()
+            .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return false;
+    }
+    let program = stripped_extension(Path::new(program));
+    let program_parts: Vec<_> = program.components().collect();
+    let Some(offset) = program_parts.len().checked_sub(entry_parts.len()) else {
+        return false;
+    };
+    entry_parts
+        .iter()
+        .zip(&program_parts[offset..])
+        .all(|(entry, actual)| component_eq(entry, actual, PrefixSpelling::AnyForm))
+}
+
+/// Windows-side extension stripping for the program comparisons (see
+/// [`same_program`]).
+#[cfg(not(windows))]
+fn stripped_extension(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Drops a trailing `.exe`, where `CreateProcess` would complete the name itself.
+#[cfg(windows)]
+fn stripped_extension(path: &Path) -> PathBuf {
+    without_exe(path)
+}
+
 /// Drops a trailing `.exe` so `CreateProcess`'s own completion is not turned into
 /// a different program by the allow-list.
 #[cfg(windows)]
@@ -510,7 +562,7 @@ impl WorkspacePath {
 mod tests {
     use super::{
         PathBoundary, RelativePath, WorkspacePath, path_might_be_within, path_within,
-        relative_within, same_program, windows_reserved_device_name,
+        program_matches_designation, relative_within, same_program, windows_reserved_device_name,
     };
     use std::path::{Path, PathBuf};
 
@@ -916,5 +968,78 @@ mod tests {
         assert!(!same_program("/usr/bin/cargo", "/usr/local/bin/cargo"));
         assert!(!same_program("cargo", "/usr/bin/cargo"));
         assert!(!same_program("./cargo", "cargo"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn designation_entry_covers_a_resolved_program_on_windows() {
+        let canonical = r"D:\apps\tools\cargo\bin\cargo.exe";
+        for entry in [
+            "cargo",
+            "CARGO.EXE",
+            r"bin\cargo.exe",
+            r"cargo\bin\cargo",
+            "cargo.exe",
+        ] {
+            assert!(
+                program_matches_designation(entry, canonical),
+                "{entry} states the tool that {canonical} resolves to"
+            );
+        }
+        assert!(program_matches_designation(
+            "cargo",
+            r"\\?\D:\apps\tools\cargo\bin\CARGO"
+        ));
+        for entry in [
+            "rustfmt",
+            r"D:\other\cargo.exe",
+            "./cargo",
+            r"..\bin\cargo",
+            "",
+        ] {
+            assert!(
+                !program_matches_designation(entry, canonical),
+                "{entry} does not name the tool behind {canonical}"
+            );
+        }
+        assert!(
+            !program_matches_designation(canonical, "cargo"),
+            "an absolute repository entry never stands in for a PATH-resolved bare spawn"
+        );
+        assert!(!program_matches_designation(
+            "cargo",
+            r"D:\cargo\bin\rustfmt.exe"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn designation_entry_matches_trailing_unix_components() {
+        assert!(program_matches_designation("cargo", "/usr/local/bin/cargo"));
+        assert!(program_matches_designation(
+            "bin/cargo",
+            "/usr/local/bin/cargo"
+        ));
+        assert!(program_matches_designation("cargo", "/opt/cargo"));
+        assert!(!program_matches_designation(
+            "Cargo",
+            "/usr/local/bin/cargo"
+        ));
+        assert!(!program_matches_designation(
+            "cargo.exe",
+            "/usr/local/bin/cargo"
+        ));
+        assert!(!program_matches_designation(
+            "./cargo",
+            "/usr/local/bin/cargo"
+        ));
+        assert!(!program_matches_designation(
+            "/usr/bin/cargo",
+            "/usr/local/bin/cargo"
+        ));
+        assert!(!program_matches_designation(
+            "/usr/local/bin/cargo",
+            "cargo"
+        ));
     }
 }

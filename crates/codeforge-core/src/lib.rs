@@ -16,6 +16,7 @@ use codeforge_benchmark::BenchmarkRunner;
 use codeforge_diagnostics::{DiagnosticsAggregator, normalize_severity};
 use codeforge_engines::{EngineRegistry, EngineRequest, find_executable};
 use codeforge_git::GitRepository;
+use codeforge_protocol::policy::RepositoryPolicy;
 use codeforge_protocol::{
     BenchmarkResult, Confidence, Diagnostic, DiagnosticCategory, EngineStatus, FileEdit, Language,
     Patch, SourceContext, SourceRange, TextEdit, TimingSummary, Transformation, VerificationCheck,
@@ -154,6 +155,10 @@ pub struct CodeForgeEngine {
     registry: EngineRegistry,
     config: CodeForgeConfig,
     authorization: Authorization,
+    /// Snapshot of `<root>/.codeforge/policy.toml`, taken with `config` and the
+    /// workspace. Sandboxed verification inherits it because the copy of the tree
+    /// carries no `.codeforge` directory (ADR-0017 decision 1, 4).
+    repository_policy: RepositoryPolicy,
     diagnostics: RwLock<Vec<Diagnostic>>,
     analysis_cache: RwLock<HashMap<PathBuf, CachedFileAnalysis>>,
 }
@@ -170,6 +175,7 @@ impl CodeForgeEngine {
         let workspace = WorkspaceManager::open(root)?;
         let root = workspace.root().to_path_buf();
         let config = CodeForgeConfig::load(&root)?;
+        let repository_policy = RepositoryPolicy::load(&root);
         let mut registry = EngineRegistry::with_builtin_adapters();
         registry.extend(EngineRegistry::with_external_tools(&root));
         Ok(Self {
@@ -178,6 +184,7 @@ impl CodeForgeEngine {
             registry,
             config,
             authorization: Authorization::ambient(),
+            repository_policy,
             diagnostics: RwLock::new(Vec::new()),
             analysis_cache: RwLock::new(HashMap::new()),
         })
@@ -193,6 +200,26 @@ impl CodeForgeEngine {
     pub fn with_authorization(mut self, authorization: Authorization) -> Self {
         self.authorization = authorization;
         self
+    }
+
+    /// Replace the repository restriction this engine's commands are narrowed by.
+    ///
+    /// `open` reads the policy of the tree it opens, which is the right answer
+    /// whenever the tree is where the processes run. An embedding host that copies
+    /// a workspace into a sandbox and verifies the copy names the *source*
+    /// workspace's policy here, so the repository's ceiling keeps holding over the
+    /// run that decides what gets applied back (ADR-0017 decision 4). Like
+    /// [`Self::with_authorization`], only the embedding host calls this, and the
+    /// value it passes can only refuse.
+    #[must_use]
+    pub fn with_repository_policy(mut self, policy: RepositoryPolicy) -> Self {
+        self.repository_policy = policy;
+        self
+    }
+
+    /// The repository restriction currently in force for this engine.
+    pub fn repository_policy(&self) -> &RepositoryPolicy {
+        &self.repository_policy
     }
 
     pub fn root(&self) -> &Path {
@@ -613,7 +640,8 @@ impl CodeForgeEngine {
         let plan = self.verification_plan(root, &languages, full);
         let plan = plan
             .with_policy_root(root)
-            .with_authorization(self.authorization.clone());
+            .with_authorization(self.authorization.clone())
+            .with_repository_policy(self.repository_policy.clone());
         let plan = match cancellation {
             Some(token) => plan.with_cancellation(token),
             None => plan,
@@ -759,6 +787,7 @@ impl CodeForgeEngine {
                     .with_policy_root(&self.root)
                     .with_policy_level(PermissionLevel::Analyze)
                     .with_authorization(self.authorization.clone())
+                    .with_repository_policy(self.repository_policy.clone())
                     .timeout(std::time::Duration::from_secs(120))
                     .max_output_bytes(32 * 1024 * 1024);
                 if let Ok(result) = pipeline.run_command(spec).await
@@ -792,6 +821,7 @@ impl CodeForgeEngine {
             .with_policy_root(&self.root)
             .with_policy_level(PermissionLevel::Analyze)
             .with_authorization(self.authorization.clone())
+            .with_repository_policy(self.repository_policy.clone())
             .timeout(std::time::Duration::from_secs(300))
             .max_output_bytes(64 * 1024 * 1024);
             let allowed = files.iter().cloned().collect::<HashSet<_>>();
@@ -1007,6 +1037,7 @@ impl CodeForgeEngine {
         self.detect_benchmark_command(root).map(|spec| {
             spec.with_policy_root(root.to_path_buf())
                 .with_authorization(self.authorization.clone())
+                .with_repository_policy(self.repository_policy.clone())
         })
     }
 

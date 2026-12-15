@@ -12,6 +12,7 @@ use codeforge_protocol::{
     TransformationClass, VerificationResult, VerificationStatus,
 };
 use codeforge_transform::{ApplyOptions, PreparedChange, TransactionManager};
+use codeforge_verification::RepositoryPolicy;
 use sha2::Digest;
 use tokio::sync::{Mutex, Semaphore};
 use tracing::Instrument;
@@ -603,7 +604,13 @@ async fn run_formatter_pipeline(
 ) -> Result<RepoRunSummary, FleetError> {
     let sandbox = codeforge_core::Sandbox::create(&context.repository.path)?;
     let sandbox_root = sandbox.root().to_path_buf();
-    let runner = ToolRunner::default().with_policy_root(sandbox_root.clone());
+    // The sandbox copy carries no `.codeforge`, so the repository's own ceiling has
+    // to be named explicitly or it silently stops applying to the run that decides
+    // what gets written back (ADR-0017 decision 1).
+    let repository_policy = RepositoryPolicy::load(&context.repository.path);
+    let runner = ToolRunner::default()
+        .with_policy_root(sandbox_root.clone())
+        .with_repository_policy(repository_policy.clone());
     let mut tool_messages = Vec::new();
     for plan in plans {
         let mut sandbox_plan = plan;
@@ -681,8 +688,13 @@ async fn run_formatter_pipeline(
     }
 
     let baseline = engine_verification(&context.repository.path).await?;
-    let sandbox_verification =
-        verify_sandbox_result(&context.repository.name, &sandbox_root, &source_preview).await?;
+    let sandbox_verification = verify_sandbox_result(
+        &context.repository.name,
+        &sandbox_root,
+        &source_preview,
+        repository_policy,
+    )
+    .await?;
     let status = if verification_passes(&context.config, &sandbox_verification) {
         RepoRunStatus::Findings
     } else {
@@ -875,7 +887,10 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
             ..ApplyOptions::default()
         },
     )?;
-    let sandbox_verification = CodeForgeEngine::open(sandbox.root())?.verify(true).await?;
+    let sandbox_verification = CodeForgeEngine::open(sandbox.root())?
+        .with_repository_policy(RepositoryPolicy::load(&context.repository.path))
+        .verify(true)
+        .await?;
     let status = if verification_passes(&context.config, &sandbox_verification) {
         RepoRunStatus::Findings
     } else {
@@ -1080,9 +1095,13 @@ async fn verify_sandbox_result(
     repository: &str,
     sandbox_root: &Path,
     preview: &PreparedChange,
+    repository_policy: RepositoryPolicy,
 ) -> Result<VerificationResult, FleetError> {
     ensure_sandbox_matches_preview(repository, sandbox_root, preview)?;
-    Ok(CodeForgeEngine::open(sandbox_root)?.verify(true).await?)
+    Ok(CodeForgeEngine::open(sandbox_root)?
+        .with_repository_policy(repository_policy)
+        .verify(true)
+        .await?)
 }
 
 fn ensure_sandbox_matches_preview(

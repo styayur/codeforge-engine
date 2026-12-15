@@ -9,7 +9,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use codeforge_protocol::policy::PolicyEngine;
-pub use codeforge_protocol::policy::{Authorization, GrantSource, PermissionLevel};
+pub use codeforge_protocol::policy::{
+    Authorization, GrantSource, PermissionLevel, RepositoryPolicy,
+};
 use codeforge_protocol::{
     CancellationToken, VerificationCheck, VerificationResult, VerificationStatus,
 };
@@ -44,6 +46,7 @@ pub struct CommandSpec {
     policy_root: Option<PathBuf>,
     policy_level: PermissionLevel,
     authorization: Option<Authorization>,
+    repository_policy: Option<RepositoryPolicy>,
     cancellation: Option<CancellationToken>,
 }
 
@@ -65,6 +68,7 @@ impl CommandSpec {
             policy_root: None,
             policy_level: PermissionLevel::Execute,
             authorization: None,
+            repository_policy: None,
             cancellation: None,
         }
     }
@@ -126,6 +130,23 @@ impl CommandSpec {
     /// environment of whatever machine runs them.
     pub fn with_authorization(mut self, authorization: Authorization) -> Self {
         self.authorization = Some(authorization);
+        self
+    }
+
+    /// Evaluates this execution against the policy of the workspace it stands in
+    /// for, rather than the one found in `policy_root`.
+    ///
+    /// A sandbox or candidate copy of a workspace carries no `.codeforge`
+    /// directory, so its own tree reports "no repository policy" and the source
+    /// repository's ceiling would lapse precisely while the engine is mutating a
+    /// tree on that repository's behalf (ADR-0017 background 2). Only the
+    /// restriction is inherited: the trusted grant set and the `cwd`-inside-root
+    /// boundary keep resolving against `policy_root`, because that is where the
+    /// process actually runs. The value comes from
+    /// [`RepositoryPolicy::load`], so repository content can supply restrictions
+    /// and never authority.
+    pub fn with_repository_policy(mut self, policy: RepositoryPolicy) -> Self {
+        self.repository_policy = Some(policy);
         self
     }
 
@@ -240,6 +261,33 @@ impl VerificationPlan {
             slot.map(|spec| {
                 if spec.policy_root.is_none() {
                     spec.with_policy_root(root.clone())
+                } else {
+                    spec
+                }
+            })
+        };
+        Self {
+            syntax: attach(self.syntax),
+            typecheck: attach(self.typecheck),
+            build: attach(self.build),
+            tests: attach(self.tests),
+            fuzz: attach(self.fuzz),
+            differential: attach(self.differential),
+            equivalence: attach(self.equivalence),
+            benchmark: attach(self.benchmark),
+        }
+    }
+
+    /// Inherit one workspace's repository restriction across every command slot.
+    ///
+    /// Like [`Self::with_authorization`], this is stamped by the caller that knows
+    /// which workspace the plan is being run for; the plan itself is assembled
+    /// from repository configuration and never carries a policy of its own.
+    pub fn with_repository_policy(self, policy: RepositoryPolicy) -> Self {
+        let attach = |slot: Option<CommandSpec>| {
+            slot.map(|spec| {
+                if spec.repository_policy.is_none() {
+                    spec.with_repository_policy(policy.clone())
                 } else {
                     spec
                 }
@@ -385,7 +433,12 @@ impl VerificationPipeline {
             Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
             None => PolicyEngine::new(),
         };
-        if let Err(denied) = engine.require(&root, spec.policy_level, Some(&spec.program)) {
+        if let Err(denied) = engine.require_with_repository(
+            &root,
+            spec.policy_level,
+            Some(&spec.program),
+            spec.repository_policy.as_ref(),
+        ) {
             return Err(VerificationError::Denied {
                 code: denied.code.to_owned(),
                 message: denied.message,

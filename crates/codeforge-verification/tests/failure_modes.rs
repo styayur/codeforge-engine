@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use codeforge_protocol::VerificationStatus;
 use codeforge_verification::{
-    Authorization, CommandSpec, GrantSource, PermissionLevel, VerificationPipeline,
+    Authorization, CommandSpec, GrantSource, PermissionLevel, RepositoryPolicy, VerificationError,
+    VerificationPipeline,
 };
 
 /// ADR-0014 decision 1 removed the "no policy root means no policy check" path, so
@@ -129,4 +130,58 @@ async fn timeout_binds_timeout_reason_and_executes_via_failed_status() {
     let result = VerificationPipeline.run_optional(Some(spec)).await;
     assert_eq!(result.status, VerificationStatus::Failed);
     assert_eq!(result.reason.as_deref(), Some("timeout"));
+}
+
+/// A sandbox copy of a workspace carries no `.codeforge`, so the repository's own
+/// ceiling only reaches the spawn when the caller names the source policy on the
+/// spec (ADR-0017 decision 1). The control case proves the gap is real: left to the
+/// copy, the very same command is admitted and fails at `spawn` instead.
+#[tokio::test]
+async fn inherited_repository_policy_denies_before_the_spawn() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    let sandbox = tempfile::tempdir().expect("sandbox tempdir");
+    std::fs::create_dir_all(source.path().join(".codeforge")).expect("mkdir");
+    std::fs::write(
+        source.path().join(".codeforge").join("policy.toml"),
+        "allowed_programs = [\"only-this-tool\"]\n",
+    )
+    .expect("policy");
+    let program = sandbox
+        .path()
+        .join("formatter")
+        .join("cargo")
+        .to_string_lossy()
+        .into_owned();
+    let spec = CommandSpec::new(program.clone(), std::iter::empty::<&str>(), sandbox.path())
+        .with_policy_root(sandbox.path())
+        .with_authorization(host_session(sandbox.path(), &program));
+
+    let control = VerificationPipeline
+        .run_command(spec)
+        .await
+        .expect_err("no such program exists");
+    assert!(
+        matches!(control, VerificationError::Start { .. }),
+        "without the hand-down the copy reports no repository policy, so the run is \
+         admitted and only the spawn fails: {control:?}"
+    );
+
+    let spec = CommandSpec::new(program.clone(), std::iter::empty::<&str>(), sandbox.path())
+        .with_policy_root(sandbox.path())
+        .with_authorization(host_session(sandbox.path(), &program))
+        .with_repository_policy(RepositoryPolicy::load(source.path()));
+    let denied = VerificationPipeline
+        .run_command(spec)
+        .await
+        .expect_err("the source repository listed a different tool");
+    match denied {
+        VerificationError::Denied { code, message } => {
+            assert_eq!(code, "CF_POLICY_COMMAND_DENIED");
+            assert!(
+                message.contains("excluded by the repository allow-list"),
+                "the refusal must name the repository layer, got {message}"
+            );
+        }
+        other => panic!("expected a repository refusal, got {other:?}"),
+    }
 }

@@ -23,6 +23,13 @@
 //! for *that* workspace; a grant bound to one workspace never leaks to another.
 //! Permission is always evaluated before any write or process spawn.
 //!
+//! One inheritance rule: a caller that executes a *copy* of a workspace (a fleet
+//! sandbox, an `optimize` candidate tree) loads the source workspace's
+//! [`RepositoryPolicy`] and hands it to
+//! [`PolicyEngine::explain_with_repository`]. A copy carries no `.codeforge`
+//! directory, so without that hand-down the repository's ceiling lapses exactly
+//! where the engine is about to mutate a tree on the repository's behalf.
+//!
 //! # The two `Execute` questions
 //!
 //! `require(root, Execute, None)` asks the generic question: may this workspace
@@ -38,7 +45,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::path::{path_might_be_within, path_within, same_program};
+use crate::path::{path_might_be_within, path_within, program_matches_designation, same_program};
 
 /// Sentinel in a trusted program set that authorizes any program.
 pub const ANY_PROGRAM: &str = "*";
@@ -533,7 +540,7 @@ impl PolicyDecision {
 
 /// Repository-side restrictions. Read-only as an authority source: whatever it
 /// says about *allowing* is ignored.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 struct RepoPermissions {
     read: Option<bool>,
@@ -568,22 +575,34 @@ impl RepoPermissions {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 struct RepoPolicyFile {
     permissions: RepoPermissions,
     allowed_programs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
-struct RepoPolicy {
+/// A workspace's own `.codeforge/policy.toml`, read as a restriction only.
+///
+/// The only route to one that carries statements is [`RepositoryPolicy::load`]
+/// (`Default` gives the absent policy, which refuses nothing); no field is public,
+/// nothing deserializes from a caller's document, and every question this type
+/// answers can only produce a refusal. An embedding host that executes a *copy* of
+/// a workspace (a fleet sandbox, an `optimize` candidate tree) loads the policy
+/// from the source workspace and passes it down, because the copy does not carry
+/// `.codeforge` (ADR-0017 decision 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepositoryPolicy {
     file: RepoPolicyFile,
     path: PathBuf,
     present: bool,
 }
 
-impl RepoPolicy {
-    fn load(root: &Path) -> Self {
+impl RepositoryPolicy {
+    /// Reads `<root>/.codeforge/policy.toml`. A missing or unparsable file yields
+    /// an absent policy, which refuses nothing — the same footing as before this
+    /// type existed (ADR-0017 decision 5).
+    pub fn load(root: &Path) -> Self {
         let path = root.join(".codeforge").join("policy.toml");
         let parsed = std::fs::read_to_string(&path)
             .ok()
@@ -623,9 +642,12 @@ impl RepoPolicy {
     }
 
     /// The repository may only narrow the trusted program set; an empty list is
-    /// "no statement", not "deny everything". Entries name programs under the same
-    /// designation rules as [`same_program`], so the repository narrows a different
-    /// executable rather than a differently spelled one.
+    /// "no statement", not "deny everything". Entries name programs under
+    /// [`program_matches_designation`] rather than [`same_program`]: a bare entry
+    /// states which tool the repository expects, so it also covers the resolved
+    /// path the engine actually spawns, while an absolute entry still means that
+    /// one executable (ADR-0017 decision 3). Widening here cannot widen the host
+    /// boundary, because the trusted grant is consulted first.
     fn narrows(&self, program: &str) -> bool {
         self.present
             && !self.file.allowed_programs.is_empty()
@@ -633,7 +655,7 @@ impl RepoPolicy {
                 .file
                 .allowed_programs
                 .iter()
-                .any(|candidate| same_program(candidate, program))
+                .any(|candidate| program_matches_designation(candidate, program))
     }
 }
 
@@ -690,7 +712,24 @@ impl PolicyEngine {
         level: PermissionLevel,
         program: Option<&str>,
     ) -> Result<(), PolicyError> {
-        let decision = self.explain(root, level, program);
+        self.require_with_repository(root, level, program, None)
+    }
+
+    /// As [`Self::require`], for an execution that stands in for another
+    /// workspace (ADR-0017 decision 1).
+    ///
+    /// `repository` replaces the file the engine would otherwise read from
+    /// `root`, and only that: the trusted grant set and the path boundary are
+    /// still resolved against `root`, because `root` is where the process runs.
+    /// Passing `None` keeps the default behaviour exactly.
+    pub fn require_with_repository(
+        &self,
+        root: &Path,
+        level: PermissionLevel,
+        program: Option<&str>,
+        repository: Option<&RepositoryPolicy>,
+    ) -> Result<(), PolicyError> {
+        let decision = self.explain_with_repository(root, level, program, repository);
         if decision.allowed {
             Ok(())
         } else {
@@ -714,8 +753,33 @@ impl PolicyEngine {
         level: PermissionLevel,
         program: Option<&str>,
     ) -> PolicyDecision {
+        self.explain_with_repository(root, level, program, None)
+    }
+
+    /// As [`Self::explain`], with the repository policy supplied by the caller.
+    ///
+    /// `None` reads `<root>/.codeforge/policy.toml`, which is correct whenever the
+    /// execution happens in the workspace it belongs to. A sandbox or candidate
+    /// copy of a workspace carries no `.codeforge` directory (`codeforge-core`'s
+    /// `copy_workspace` excludes it), so the caller names the source workspace's
+    /// policy here; otherwise the repository's ceiling would silently stop
+    /// applying (ADR-0017 background 2).
+    pub fn explain_with_repository(
+        &self,
+        root: &Path,
+        level: PermissionLevel,
+        program: Option<&str>,
+        repository: Option<&RepositoryPolicy>,
+    ) -> PolicyDecision {
         let canonical = canonical_root(root);
-        let repo = RepoPolicy::load(&canonical);
+        let loaded;
+        let repo = match repository {
+            Some(policy) => policy,
+            None => {
+                loaded = RepositoryPolicy::load(&canonical);
+                &loaded
+            }
+        };
         let opening = self.authorization.opening(&canonical, level);
         let context = DecisionContext {
             grant_sources: opening.iter().map(|grant| grant.source.label()).collect(),
@@ -1187,6 +1251,157 @@ mod tests {
                 "the host grant is wide, so only the repository narrowing can refuse {program}"
             );
         }
+    }
+
+    /// A repository names a **tool**; the engine spawns whatever that tool resolves
+    /// to. A bare entry has to cover the resolved path, otherwise the honest author
+    /// who writes `allowed_programs = ["cargo"]` locks their own verification out
+    /// and only a checked-in host filesystem layout passes (ADR-0017 background 5).
+    #[test]
+    fn bare_repository_entry_covers_the_resolved_program() {
+        let (listed, other_listed, unlisted) = if cfg!(windows) {
+            (
+                r"D:\apps\tools\cargo\bin\cargo.exe",
+                r"D:\apps\tools\cargo\bin\rustfmt.exe",
+                r"D:\apps\tools\git\bin\git.exe",
+            )
+        } else {
+            (
+                "/usr/local/bin/cargo",
+                "/usr/local/bin/rustfmt",
+                "/usr/local/bin/git",
+            )
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        repo_policy(dir.path(), "allowed_programs = [\"cargo\", \"rustfmt\"]\n");
+        let engine = engine_for(dir.path(), &[PermissionLevel::Execute], &["*"]);
+        for program in [listed, other_listed] {
+            engine
+                .require(dir.path(), PermissionLevel::Execute, Some(program))
+                .unwrap_or_else(|error| {
+                    panic!("{program} is the tool the repository listed: {error}")
+                });
+        }
+        for program in [unlisted, "git"] {
+            let decision = engine.explain(dir.path(), PermissionLevel::Execute, Some(program));
+            assert!(
+                !decision.allowed,
+                "{program} is neither of the two tools the repository listed"
+            );
+            assert_eq!(
+                decision.reason,
+                DecisionReason::ProgramDeniedByRepository,
+                "the wide host grant proves the refusal came from the repository list"
+            );
+        }
+    }
+
+    /// The hand-down exists because a sandbox copy carries no `.codeforge`: left to
+    /// the copy, the engine reports "no repository policy" and the ceiling lapses
+    /// exactly while a tree is being mutated on the repository's behalf
+    /// (ADR-0017 background 2).
+    #[test]
+    fn inherited_repository_policy_narrows_a_sandbox_root() {
+        let source = tempfile::tempdir().expect("source tempdir");
+        let sandbox = tempfile::tempdir().expect("sandbox tempdir");
+        let outside = if cfg!(windows) {
+            r"D:\apps\tools\cargo\bin\cargo.exe"
+        } else {
+            "/usr/local/bin/cargo"
+        };
+        repo_policy(source.path(), "allowed_programs = [\"sh\"]\n");
+        let policy = RepositoryPolicy::load(source.path());
+        let engine = engine_for(sandbox.path(), &[PermissionLevel::Execute], &["*"]);
+        let alone = engine.explain(sandbox.path(), PermissionLevel::Execute, Some(outside));
+        assert!(
+            alone.allowed && alone.repository_policy_file.is_none(),
+            "the copy really does declare no policy, which is the defect"
+        );
+        let inherited = engine.explain_with_repository(
+            sandbox.path(),
+            PermissionLevel::Execute,
+            Some(outside),
+            Some(&policy),
+        );
+        assert!(!inherited.allowed, "the source repository listed only sh");
+        assert_eq!(
+            inherited.reason,
+            DecisionReason::ProgramDeniedByRepository,
+            "a widened reason would mean the host grant took the refusal"
+        );
+        assert_eq!(
+            inherited.repository_policy_file.as_deref(),
+            Some(
+                source
+                    .path()
+                    .join(".codeforge")
+                    .join("policy.toml")
+                    .as_path()
+            ),
+            "evidence names the repository the ceiling came from, not the copy"
+        );
+    }
+
+    /// The same lapse covers the level question, not just the program list, so the
+    /// inheritance has to answer it too.
+    #[test]
+    fn inherited_repository_policy_denies_a_level_at_an_unrelated_root() {
+        let source = tempfile::tempdir().expect("source tempdir");
+        let sandbox = tempfile::tempdir().expect("sandbox tempdir");
+        repo_policy(
+            source.path(),
+            "[permissions]\nwrite = false\nexecute = false\n",
+        );
+        let policy = RepositoryPolicy::load(source.path());
+        let engine = engine_for(
+            sandbox.path(),
+            &[PermissionLevel::Write, PermissionLevel::Execute],
+            &["*"],
+        );
+        engine
+            .require(sandbox.path(), PermissionLevel::Write, None)
+            .expect("the copy declares nothing");
+        let denied = engine
+            .require_with_repository(sandbox.path(), PermissionLevel::Write, None, Some(&policy))
+            .expect_err("the source repository denies write");
+        assert_eq!(denied.code, "CF_POLICY_DENIED");
+        let decision = engine.explain_with_repository(
+            sandbox.path(),
+            PermissionLevel::Execute,
+            None,
+            Some(&policy),
+        );
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, DecisionReason::RepositoryDeniedLevel);
+    }
+
+    /// Inheritance moves the repository question only. A program the host never
+    /// authorized is still refused **by the host**, so a checked-in list cannot
+    /// borrow authority for a tool the operator did not grant (ADR-0006).
+    #[test]
+    fn inherited_repository_policy_never_widens_the_host_grant() {
+        let source = tempfile::tempdir().expect("source tempdir");
+        let sandbox = tempfile::tempdir().expect("sandbox tempdir");
+        let cargo = if cfg!(windows) {
+            r"D:\apps\tools\cargo\bin\cargo.exe"
+        } else {
+            "/usr/local/bin/cargo"
+        };
+        repo_policy(source.path(), "allowed_programs = [\"cargo\"]\n");
+        let policy = RepositoryPolicy::load(source.path());
+        let engine = engine_for(sandbox.path(), &[PermissionLevel::Execute], &["rustfmt"]);
+        let decision = engine.explain_with_repository(
+            sandbox.path(),
+            PermissionLevel::Execute,
+            Some(cargo),
+            Some(&policy),
+        );
+        assert!(!decision.allowed);
+        assert_eq!(
+            decision.reason,
+            DecisionReason::ProgramNotAuthorized,
+            "the repository listing a tool must not stand in for a host grant"
+        );
     }
 
     /// A trusted document lives **outside** the workspace it authorizes; the grant
