@@ -47,6 +47,7 @@
 - [adr/ADR-0012-supply-chain-gate.md](adr/ADR-0012-supply-chain-gate.md) — `deny.toml` 为何对 cargo-deny 0.22 是无效配置、schema 重写的语义映射、wildcard 与 yanked 的修根因方式、chrono 到期自封 ignore 的取舍
 - [adr/ADR-0013-workspace-path-type.md](adr/ADR-0013-workspace-path-type.md) — 工作区路径为何必须有受控类型、类型放 `protocol` 的可达性理由（含初稿「transform 不依赖 workspace」这一错误前提的更正）、`.` 归一化与保留名的 Windows 专属边界、`bind`/`bind_pending` 之分与 TOCTOU 未闭合的诚实口径、第二阶段入口面（清单工件名、fleet 证据目录 id、`bind` 须自行解析根）与"已核验无需改动"的入口清单
 - [adr/ADR-0014-spawn-policy-root.md](adr/ADR-0014-spawn-policy-root.md) — 子进程执行根为何必须显式（缺根即跳过整个策略引擎）、`CF_POLICY_ROOT_MISSING` 与级别拒绝为何要分码、根与 `cwd` 为何两侧都解析、未绑定生产构造点的**完整清单**（初稿两处 → 复核后七处）与 fleet 适配器为何绑 sandbox 根而非仓库路径、探测类站点为何取"可执行文件目录 + `Analyze`"、一条"因漏洞才绿"的断言如何暴露
+- [adr/ADR-0015-fleet-sandbox-verification.md](adr/ADR-0015-fleet-sandbox-verification.md) — fleet 格式化流水线为何禁止把仓库范围的 edit 重放到已含改动的 sandbox（存在 13 天、每次 `format --apply` 都会损坏被验证状态）、验证前为何必须逐文件证明 sandbox 与 preview 一致、fleet 沙箱落在 temp 树导致环境 grant 覆盖不到的窄口径解法、两次真实 `fleet format --apply` 成功运行与 `before/after.json` 的 build/tests 口径差异
 
 ## 3. 文档约定
 

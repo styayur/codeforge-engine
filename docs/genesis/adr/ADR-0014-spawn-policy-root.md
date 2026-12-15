@@ -1,6 +1,6 @@
 # ADR-0014：子进程执行根必须显式（PB-07c）
 
-- 状态：**已批准并实施第 1–3 条决策**（验证表逐条给本机证据；第 4–5 条明确留给下一批；决策 3 的构造点清单在实施中被复核并更正，见"背景"第 1 点与"实施中发现"）
+- 状态：**已批准并实施第 1–3 条决策**（验证表逐条给本机证据，三条判定测的 Linux/Windows runner 结果已在 `3463452` 回填，补跑取得的真实端到端结果见"未验证"第 2 条与 [ADR-0015](ADR-0015-fleet-sandbox-verification.md)；第 4–5 条明确留给下一批；决策 3 的构造点清单在实施中被复核并更正，见"背景"第 1 点与"实施中发现"）
 - 日期：2026-12-15
 - 审计基线：分支 `genesis/g1-implementation` @ `c9e1710`
 - 关联：[ADR-0004](ADR-0004-security-model.md)（默认拒绝）、[ADR-0006](ADR-0006-trusted-authorization-sources.md)（可信授权来源）、[ADR-0013](ADR-0013-workspace-path-type.md) 决策 8（本 ADR 兑现其中列为 PB-07c 的部分）、[SECURITY_MODEL.md](../SECURITY_MODEL.md)（"子进程执行边界依赖 PATH 解析与环境允许列表"行）、[ACCEPTANCE_MATRIX.md](../ACCEPTANCE_MATRIX.md) PB-07 行
@@ -54,7 +54,7 @@
 
 ## 验证
 
-本机基线 = 分支 `genesis/g1-implementation` @ `c9e1710` 之上的未切版工作树；三门命令见最后一行。**runner 复验待取**（下一批回填，规则同 ADR-0013 决策 10）。
+本机基线 = 分支 `genesis/g1-implementation` @ `c9e1710` 之上的未切版工作树；三门命令见最后一行。**runner 复验已取**（文档提交 `3463452`）：CI run `49490314191` 三作业全 success——windows-latest `152355111864` 24 阶段 **244 passed / 0 failed / 3 ignored**、ubuntu-latest `152355112197` 24 阶段 **241 passed / 0 failed / 3 ignored**、Rust 1.90 MSRV `152355112348` success；`tests::missing_policy_root_is_refused_not_unchecked`、`tests::cwd_outside_the_policy_root_is_refused`、`unbound_policy_root_binds_root_missing_reason` **在两侧日志均 `... ok`**；同提交 Security `49490314283`、CodeQL `49490308584`、GLib `49490314112` 全 success，`Native auto-merge` `49490314176` 对非 merge ref 正常 skipped。规则同 ADR-0013 决策 10。
 
 | 条件 | 证据 | 状态 |
 |---|---|---|
@@ -63,7 +63,7 @@
 | 两侧拼写不同不误判 | 同一测第二段：根用 plain 拼写（`dir/ws`）、`cwd` 用其 canonical 形式，仍判界内并真实执行 `--exact tests::environment_fixture` 到 exit 0 | 本机 GNU 通过 |
 | 根自身无法解析也不放行 | 缺根与不可解析共用 `CF_POLICY_ROOT_MISSING`（`:358`），不可解析 `cwd` 走 `CF_PATH_ESCAPE`（`:368`）——两者都返回拒绝而非 `Start` | 本机 GNU 通过（同上前两条覆盖"存在/不存在"两侧） |
 | 对外检查点可见拒绝原因 | 新集成测 `unbound_policy_root_binds_root_missing_reason`（`crates/codeforge-verification/tests/failure_modes.rs`）：`run_optional` ⇒ `status=Unavailable`、`reason="denied"`、message 含 `CF_POLICY_ROOT_MISSING` | 本机 GNU 通过（该文件 6 passed / 0 failed） |
-| 生产构造点已绑 | `grep -rn "with_policy_root" crates/codeforge-core/src/lib.rs crates/codeforge-fleet/src` 命中 10 处：core 的统一出口 `benchmark_command()`（`lib.rs:1008`）、fleet `ToolRunner::execute`（`tools.rs:249`）、`tools.rs` `version()`（`:272`）、`doctor::probe_command()`（`doctor.rs:104`）、`pr.rs` 两处（`:141`、`:169`）、调用点 sandbox 根（`runner.rs:606`），外加既有的 plan 绑定（`lib.rs:615/759/792`） | 本机 GNU 编译通过；**端到端真实执行未跑**（见"未验证"） |
+| 生产构造点已绑 | `grep -rn "with_policy_root" crates/codeforge-core/src/lib.rs crates/codeforge-fleet/src` 命中 10 处：core 的统一出口 `benchmark_command()`（`lib.rs:1008`）、fleet `ToolRunner::execute`（`tools.rs:249`）、`tools.rs` `version()`（`:272`）、`doctor::probe_command()`（`doctor.rs:104`）、`pr.rs` 两处（`:141`、`:169`）、调用点 sandbox 根（`runner.rs:606`），外加既有的 plan 绑定（`lib.rs:615/759/792`） | 本机 GNU 编译通过；**端到端已真实跑通**：`codeforge benchmark` 在确切程序路径 grant 下 exit 0，fleet 适配器在 `TMP/TEMP` 指向已授权工作区时 `format --apply` 跑完并事务落盘（逐条见 ADR-0015 验证表 4–5 行） |
 | 既有断言未删未改 | `policy_root_default_denies_execution`、`trusted_grant_admits_listed_program_and_refuses_others`、`repository_policy_cannot_authorize_its_own_command`、`repository_allowlist_narrows_a_trusted_grant` 及 5 条集成测试断言原样保留；14 个构造点只改"根 + 授权 + `cwd`"，其中两条拒绝样本（`cargo` 系）改的是把 `cwd` 从界外移进已声明的根，断言仍要求 `CF_POLICY_DENIED` | 本机 GNU 通过 |
 | 三门 | `cargo +stable-x86_64-pc-windows-gnu fmt --all -- --check` exit 0；`clippy --workspace --exclude codeforge-desktop --all-targets --offline -- -D warnings` exit 0；`test --workspace --exclude codeforge-desktop --offline` **35 phases / 244 passed / 0 failed / 3 ignored**（基线 241，+3 条新测） | 本机 GNU 全绿 |
 
@@ -71,7 +71,8 @@
 
 - 8 处裸 `Command::new`（git ×5、fleet doctor ×2、benchmark 内部 ×1、`gh pr` ×2）**仍在 verification 之外自行 spawn**，本 ADR 的两条判定对它们不适用。
 - `gh pr` 的 `Publish` 级授权未落（决策 4），当前它随适配器命令吃 `Execute` 口径。
-- 有 grant 会话下的成功路径只在**本机 GNU** 验过；Linux/Windows runner 与真机（macOS 无作业）未复验。**`codeforge benchmark` 与 fleet 适配器改绑后的端到端真实执行没有取过任何一次成功结果**——本机只证明了编译与策略判定，未证明"在宿主 grant 下 sandbox 里的格式化/基准命令确实跑通"。这条必须靠 runner + 一次真实 `fleet run` / `codeforge benchmark` 关闭。
+- 三条判定测试的 runner 结果已回填（见"验证"表上方段落），但**有 grant 会话下的成功路径本身只在**本机 GNU 验过；runner 只跑测试，不跑真实 `benchmark`/`fleet run`，macOS 无作业。**改绑后的端到端真实成功执行已在补跑中取得**：`codeforge benchmark` 以解析后的确切程序路径 grant 跑到 exit 0（3 样本，median 72.161 ms / p95 74.868 ms / variance 5.221550），`codeforge doctor` 在无任何 grant 下真实执行探针（`rustfmt 1.11.0-stable (20ddd01716 2026-11-25)`、`cargo 1.100.1 (3acc79c0c 2026-11-05)`、`gofmt` 可执行、缺失工具报 `missing` 而非拒绝，exit 0）——证实"可执行文件目录 + `Analyze`"这条探测口径可用，`fleet format --apply` 见下一行的交叉结果。本机 GNU 全绿不等于 runner 复验完成。
+- **补跑端到端时暴露了一个先于本 ADR 存在的 fleet 缺陷**：格式化流水线把仓库范围的 edit 重放到已经含有该改动的 sandbox，损坏后被验证状态，导致合法改动被判 `VerificationFailure`。该缺陷及其修复、两次真实成功运行（宽/窄两种 grant 口径）逐条记在 [ADR-0015](ADR-0015-fleet-sandbox-verification.md)；本 ADR 的"适配器绑 sandbox 根"结论在其中得到正面验证（拒绝消息里的根正是 `\\?\D:\temp\…\workspace`，不是仓库路径）。
 - 桌面端（`apps/desktop`）在本机未构建未运行，`benchmark` / `verify` 走新拒绝口径后的 Tauri 侧行为未观察；排除项与理由同 ADR-0013。
 - `policy_root` 仍未类型化（替代方案第 1 行），"漏绑"是运行期固定拒绝而不是编译期错误。
 - 未做 TOCTOU 处理：`canonicalize` 与 `Command::spawn` 之间 `cwd` 被改指向的窗口仍在（与 ADR-0010 同一未闭合项）。
