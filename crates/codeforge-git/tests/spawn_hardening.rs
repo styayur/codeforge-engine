@@ -177,7 +177,15 @@ async fn analyzing_a_repository_does_not_run_its_monitor_or_filters() {
     dirty_worktree(&repository, "four");
 
     let handle = GitRepository::discover(&repository).expect("discover");
-    assert_eq!(handle.root(), repository.as_path());
+    // `discover` reports the root the way git does, and git's spelling of a
+    // Windows path is not the one `tempdir` handed in (8.3 short name versus the
+    // long form). "It found *this* repository" means the same directory, so both
+    // spellings are compared through the filesystem.
+    assert_eq!(
+        std::fs::canonicalize(handle.root()).expect("canonicalize the discovered root"),
+        std::fs::canonicalize(&repository).expect("canonicalize the fixture root"),
+        "discover must resolve to the repository it was given, not a parent"
+    );
     assert!(
         !handle.is_clean().await.expect("is_clean"),
         "a content-dirty worktree must still be reported dirty"

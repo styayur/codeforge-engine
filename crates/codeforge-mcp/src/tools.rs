@@ -2084,40 +2084,104 @@ fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
     }
 }
 
+/// Every transaction and concurrency fault is a decision the caller can branch
+/// on, so each variant carries its own code instead of falling through to the
+/// internal-error catch-all (ADR-0020). The two path rejections keep the wording
+/// `workspace_error` already uses for the same fact, so the preview and apply
+/// entry points agree; every other variant reports `error.to_string()` verbatim,
+/// which is what keeps existing log and document quotations intact.
 fn transform_error(error: codeforge_transform::TransformError) -> ToolError {
-    match error {
-        codeforge_transform::TransformError::OutsideWorkspace(path) => ToolError {
-            code: "CF_PATH_ESCAPE".to_owned(),
-            kind: ErrorKind::Denied,
-            message: format!("path escapes the workspace: {}", path.display()),
-            retryable: false,
-            details: None,
-        },
-        codeforge_transform::TransformError::ReservedDeviceName { name, path } => ToolError {
-            code: "CF_RESERVED_NAME".to_owned(),
-            kind: ErrorKind::Denied,
-            message: format!(
+    let (code, kind, retryable, message) = match &error {
+        codeforge_transform::TransformError::OutsideWorkspace(path) => (
+            "CF_PATH_ESCAPE",
+            ErrorKind::Denied,
+            false,
+            format!("path escapes the workspace: {}", path.display()),
+        ),
+        codeforge_transform::TransformError::ReservedDeviceName { name, path } => (
+            "CF_RESERVED_NAME",
+            ErrorKind::Denied,
+            false,
+            format!(
                 "path uses a Windows reserved device name ({name}): {}",
                 path.display()
             ),
-            retryable: false,
-            details: None,
-        },
-        other => ToolError::internal(other.to_string()),
+        ),
+        codeforge_transform::TransformError::MissingWorkspace(_)
+        | codeforge_transform::TransformError::RangeOutsideFile { .. }
+        | codeforge_transform::TransformError::OverlappingEdits(_)
+        | codeforge_transform::TransformError::InvalidUtf8Boundary(_)
+        | codeforge_transform::TransformError::InvalidTransactionId(_) => (
+            "CF_INVALID_INPUT",
+            ErrorKind::InvalidInput,
+            false,
+            error.to_string(),
+        ),
+        codeforge_transform::TransformError::StalePreview(_) => (
+            "CF_STALE_PREVIEW",
+            ErrorKind::Conflict,
+            false,
+            error.to_string(),
+        ),
+        codeforge_transform::TransformError::UndoConflict(_) => (
+            "CF_UNDO_CONFLICT",
+            ErrorKind::Conflict,
+            false,
+            error.to_string(),
+        ),
+        codeforge_transform::TransformError::WorkspaceBusy(_) => (
+            "CF_WORKSPACE_BUSY",
+            ErrorKind::Conflict,
+            true,
+            error.to_string(),
+        ),
+        codeforge_transform::TransformError::TransactionNotFound(_) => (
+            "CF_TRANSACTION_NOT_FOUND",
+            ErrorKind::NotFound,
+            false,
+            error.to_string(),
+        ),
+        codeforge_transform::TransformError::VerificationRejected => (
+            "CF_VERIFY_REJECTED",
+            ErrorKind::Conflict,
+            false,
+            error.to_string(),
+        ),
+        codeforge_transform::TransformError::Cancelled(_) => (
+            "CF_CANCELLED",
+            ErrorKind::Cancelled,
+            true,
+            error.to_string(),
+        ),
+        codeforge_transform::TransformError::CorruptTransaction(_)
+        | codeforge_transform::TransformError::Io(_)
+        | codeforge_transform::TransformError::Json(_) => {
+            ("CF_INTERNAL", ErrorKind::Internal, false, error.to_string())
+        }
+    };
+    ToolError {
+        code: code.to_owned(),
+        kind,
+        message,
+        retryable,
+        details: None,
     }
 }
 
 fn core_error(error: codeforge_core::CoreError) -> ToolError {
-    let message = error.to_string();
-    if message.contains("outside the workspace") || message.contains("escapes") {
-        return ToolError {
-            code: "CF_PATH_ESCAPE".to_owned(),
-            kind: ErrorKind::Denied,
-            message,
-            retryable: false,
-            details: None,
-        };
+    match error {
+        codeforge_core::CoreError::Workspace(inner) => workspace_error(inner),
+        codeforge_core::CoreError::Transform(inner) => transform_error(inner),
+        other => unclassified_core_error(&other),
     }
+}
+
+/// Variants ADR-0020 does not classify keep the message-based fallback, so an
+/// unclassified fault still surfaces as an internal error instead of being
+/// guessed at. `VerificationError` cancellation and rejection are still decided
+/// by wording here; classifying them belongs to the same ADR's next batch.
+fn unclassified_core_error(error: &codeforge_core::CoreError) -> ToolError {
+    let message = error.to_string();
     if message.contains("was cancelled") {
         return ToolError {
             code: "CF_CANCELLED".to_owned(),
@@ -2602,6 +2666,278 @@ mod tests {
             std::fs::read_to_string(dir.path().join("a.py")).expect("read a"),
             "x = 11\n",
             "the refusal may not rewrite the file"
+        );
+    }
+
+    /// ADR-0020 decision 6: each transaction variant carries its own
+    /// `(code, kind, retryable)` triple, so a caller can tell a conflict it may
+    /// retry from a fault it may not. The match in [`transform_error`] is
+    /// exhaustive, which is what stops a variant added later from silently
+    /// landing back on `CF_INTERNAL`.
+    #[test]
+    fn every_transaction_variant_maps_to_its_own_code() {
+        use codeforge_transform::TransformError;
+        let path = || PathBuf::from("ws/a.py");
+        let cases: Vec<(TransformError, &str, ErrorKind, bool)> = vec![
+            (
+                TransformError::MissingWorkspace(path()),
+                "CF_INVALID_INPUT",
+                ErrorKind::InvalidInput,
+                false,
+            ),
+            (
+                TransformError::OutsideWorkspace(path()),
+                "CF_PATH_ESCAPE",
+                ErrorKind::Denied,
+                false,
+            ),
+            (
+                TransformError::ReservedDeviceName {
+                    name: "CON".to_owned(),
+                    path: path(),
+                },
+                "CF_RESERVED_NAME",
+                ErrorKind::Denied,
+                false,
+            ),
+            (
+                TransformError::RangeOutsideFile {
+                    file: path(),
+                    start: 4,
+                    end: 2,
+                },
+                "CF_INVALID_INPUT",
+                ErrorKind::InvalidInput,
+                false,
+            ),
+            (
+                TransformError::OverlappingEdits(path()),
+                "CF_INVALID_INPUT",
+                ErrorKind::InvalidInput,
+                false,
+            ),
+            (
+                TransformError::InvalidUtf8Boundary(path()),
+                "CF_INVALID_INPUT",
+                ErrorKind::InvalidInput,
+                false,
+            ),
+            (
+                TransformError::InvalidTransactionId("no-such-id".to_owned()),
+                "CF_INVALID_INPUT",
+                ErrorKind::InvalidInput,
+                false,
+            ),
+            (
+                TransformError::StalePreview(path()),
+                "CF_STALE_PREVIEW",
+                ErrorKind::Conflict,
+                false,
+            ),
+            (
+                TransformError::UndoConflict(path()),
+                "CF_UNDO_CONFLICT",
+                ErrorKind::Conflict,
+                false,
+            ),
+            (
+                TransformError::WorkspaceBusy(path()),
+                "CF_WORKSPACE_BUSY",
+                ErrorKind::Conflict,
+                true,
+            ),
+            (
+                TransformError::TransactionNotFound("no-such-id".to_owned()),
+                "CF_TRANSACTION_NOT_FOUND",
+                ErrorKind::NotFound,
+                false,
+            ),
+            (
+                TransformError::VerificationRejected,
+                "CF_VERIFY_REJECTED",
+                ErrorKind::Conflict,
+                false,
+            ),
+            (
+                TransformError::Cancelled(1),
+                "CF_CANCELLED",
+                ErrorKind::Cancelled,
+                true,
+            ),
+            (
+                TransformError::CorruptTransaction("no-such-id".to_owned()),
+                "CF_INTERNAL",
+                ErrorKind::Internal,
+                false,
+            ),
+            (
+                TransformError::Io(std::io::Error::other("disk")),
+                "CF_INTERNAL",
+                ErrorKind::Internal,
+                false,
+            ),
+            (
+                TransformError::Json(serde_json::from_str::<Value>("{").unwrap_err()),
+                "CF_INTERNAL",
+                ErrorKind::Internal,
+                false,
+            ),
+        ];
+        for (error, code, kind, retryable) in cases {
+            let verbatim = error.to_string();
+            let mapped = transform_error(error);
+            assert_eq!(mapped.code, code, "code for {verbatim}");
+            assert_eq!(mapped.kind, kind, "kind for {verbatim}");
+            assert_eq!(mapped.retryable, retryable, "retryable for {verbatim}");
+            assert!(!mapped.message.is_empty(), "message for {verbatim}");
+            assert!(mapped.details.is_none(), "details stay empty (ADR-0020)");
+        }
+    }
+
+    /// ADR-0020 decision 3: the two path rejections keep the wording
+    /// `workspace_error` already uses for the same fact, so the preview and the
+    /// apply entry points cannot drift apart on a message a document quotes.
+    #[test]
+    fn transaction_path_rejections_keep_the_shared_wording() {
+        use codeforge_transform::TransformError;
+        let escaped = transform_error(TransformError::OutsideWorkspace(PathBuf::from("ws/../x")));
+        assert_eq!(escaped.code, "CF_PATH_ESCAPE");
+        assert_eq!(
+            escaped.message, "path escapes the workspace: ws/../x",
+            "the preview path already reports this wording"
+        );
+        let reserved = transform_error(TransformError::ReservedDeviceName {
+            name: "CON".to_owned(),
+            path: PathBuf::from("ws/CON"),
+        });
+        assert_eq!(reserved.code, "CF_RESERVED_NAME");
+        assert_eq!(
+            reserved.message,
+            "path uses a Windows reserved device name (CON): ws/CON"
+        );
+    }
+
+    /// A second in-flight transaction is the concurrency case ADR-0020 exists
+    /// for: it has to come back as a retryable conflict, leave the bytes and the
+    /// transaction ledger alone, and still apply once the lock is released.
+    #[tokio::test]
+    async fn a_concurrent_transaction_is_a_conflict_not_an_internal_fault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.py"), "x = 1\n").expect("write a");
+        let root = dir.path().to_str().unwrap().to_owned();
+        let server = McpServer::authorized_for(
+            dir.path(),
+            [PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        );
+        let (preview_data, ..) = server
+            .handle_tool(
+                "change_preview",
+                &json!({
+                    "root": root,
+                    "source": {
+                        "kind": "edits",
+                        "edits": [{ "path": "a.py", "replacement": "x = 11\n" }]
+                    }
+                }),
+            )
+            .await
+            .expect("preview");
+        let preview_id = preview_data["preview_id"]
+            .as_str()
+            .expect("preview_id")
+            .to_owned();
+        let apply_args = json!({ "root": root, "preview_id": preview_id });
+
+        // Holding the lock is exactly what another transaction holds while it is
+        // in flight; `WorkspaceLock` refuses a second holder instead of queueing.
+        let held = codeforge_workspace::WorkspaceLock::acquire(
+            &codeforge_protocol::path::WorkspacePath::bind(dir.path(), Path::new("a.py"))
+                .expect("bind"),
+        )
+        .expect("hold the workspace lock");
+        let error = server
+            .handle_tool("change_apply", &apply_args)
+            .await
+            .expect_err("a busy workspace must refuse the apply");
+        assert_eq!(error.code, "CF_WORKSPACE_BUSY", "{error:?}");
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(error.retryable, "losing a lock is worth retrying");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).expect("read a"),
+            "x = 1\n",
+            "a refused apply may not rewrite the file"
+        );
+        assert!(
+            !dir.path().join(".codeforge").join("history").exists(),
+            "a refused apply may not record a transaction"
+        );
+        drop(held);
+
+        // The refusal was clean, so the very same preview still applies.
+        let (applied, ..) = server
+            .handle_tool("change_apply", &apply_args)
+            .await
+            .expect("apply once the lock is released");
+        assert!(applied["transaction_id"].as_str().is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).expect("read a"),
+            "x = 11\n"
+        );
+    }
+
+    /// A preview that is still valid but whose target file was rewritten since is
+    /// a different fact from an expired `preview_id` (`CF_CHANGE_STALE_PREVIEW`):
+    /// the caller has to re-preview, not re-fetch an id. Both must stay
+    /// distinguishable and neither may be an internal fault (ADR-0020 decision
+    /// 4).
+    #[tokio::test]
+    async fn a_worktree_changed_after_preview_is_a_conflict_not_an_internal_fault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.py"), "x = 1\n").expect("write a");
+        let root = dir.path().to_str().unwrap().to_owned();
+        let server = McpServer::authorized_for(
+            dir.path(),
+            [PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        );
+        let (preview_data, ..) = server
+            .handle_tool(
+                "change_preview",
+                &json!({
+                    "root": root,
+                    "source": {
+                        "kind": "edits",
+                        "edits": [{ "path": "a.py", "replacement": "x = 11\n" }]
+                    }
+                }),
+            )
+            .await
+            .expect("preview");
+        let preview_id = preview_data["preview_id"]
+            .as_str()
+            .expect("preview_id")
+            .to_owned();
+
+        std::fs::write(dir.path().join("a.py"), "x = 2\n").expect("rewrite a");
+        let error = server
+            .handle_tool(
+                "change_apply",
+                &json!({ "root": root, "preview_id": preview_id }),
+            )
+            .await
+            .expect_err("a rewritten target must refuse the apply");
+        assert_eq!(error.code, "CF_STALE_PREVIEW", "{error:?}");
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(!error.retryable, "re-previewing is a decision, not a retry");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).expect("read a"),
+            "x = 2\n",
+            "the newer content must survive the refusal"
+        );
+        assert!(
+            !dir.path().join(".codeforge").join("history").exists(),
+            "a refused apply may not record a transaction"
         );
     }
 

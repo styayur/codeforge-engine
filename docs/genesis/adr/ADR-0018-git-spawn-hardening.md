@@ -89,7 +89,13 @@
    - `filter.<n>.process` 与 `diff.<n>.command`（`drvprobe2`，每步先清 marker）：`filter.f.process` **不是布尔开关而是程序说明符**——写成 `true` 时未加固 `git status` 直接把它当子进程拉起并失败（`error: could not read greeting from subprocess 'true'`，exit 128）；写成 `sh -c 'touch …; cat'` 时未加固 `status` 产出 process marker，未加固 `diff` 也产出 process marker（diff 同样跑 clean 族）。`diff.drv.command` 在**不带 `--ext-diff`** 的普通 `git diff` 上被执行（marker `difccmd`），而 `diff.drv.gui` 未被触发（只有 git-gui 用）。加固形状（清空 `process`/`required`/`command`/`gui`/`textconv`/`clean`）下 `status` 与 `diff` 均 exit 0、输出逐条正确、marker 为空 ⇒ 决策 3 的键集合既堵住了这两条通道，也没有把合法仓库弄坏。
 2. **集成测试即活夹具证明**：两条加固测试都先跑未加固的控制调用并**断言 marker 必须出现**，再跑加固调用并断言 marker 不得出现；因此"加固后没有 marker"不可能空洞成立。`git_environment.rs` 同样先证明 `GIT_DIR` 能覆盖 `-C`，再证明加固后 `head_sync`/`branch_sync`/`worktree_dirty` 仍描述目标仓库。
 3. **本机三门**（`stable-x86_64-pc-windows-gnu`，`--offline`，排除 `codeforge-desktop`；日志 `D:/temp/cf-pb07g/gates-{clippy,test2}.log`）：`cargo fmt --all -- --check` exit 0；`cargo clippy --workspace --all-targets -- -D warnings` exit 0（**0 warning**）；`cargo test --workspace` exit 0 —— **37 阶段 265 passed / 0 failed / 3 ignored**（基线 35 阶段 256/0/3，+9 条全部来自本单元：`codeforge-git` lib 1 → **5**、新增 `git_environment` **1**、新增 `spawn_hardening` **2**，`codeforge-protocol` lib 47 → **49**（`spawn.rs` 两条）；阶段 +2 即两个新集成测试二进制）。`cargo test -p codeforge-git` 单独连跑 6 次均 8 passed / 0 failed（返工后）。
-4. **runner 双侧**：待推送后由 CI run 回填（本提交只声称本机证据）。
+4. **runner 三 job**（CI run `49566572930`，提交 `867c482`，日志 `D:/temp/cf-pb07i/ci-867c482.log`）：
+   - `Rust 1.90 MSRV`（job `152620326986`）**success**；该 job 只跑 `cargo check --workspace --all-targets --locked`，不跑测试。
+   - `ubuntu-latest`（job `152620327593`）**success**：26 个测试阶段 **262 passed / 0 failed**，本单新增的 `ambient_git_directory_cannot_redirect_the_probed_repository`、`a_pre_commit_hook_cannot_run_through_the_commit_path`、`analyzing_a_repository_does_not_run_its_monitor_or_filters` 均 ok。
+   - `windows-latest`（job `152620327748`）**failure**：失败点不是加固逻辑，而是本单新增测试自己的一行路径拼写断言。`spawn_hardening.rs:180` 把 `GitRepository::discover` 返回的 root 与夹具 root 直接比较，而 git 的 `rev-parse --show-toplevel` 给出长名形式 `C:/Users/runneradmin/AppData/Local/Temp/.tmpgYJgm4/repo`、`tempfile::tempdir()` 在 runner 上给出 8.3 短名 `C:\Users\RUNNER~1\AppData\Local\Temp\.tmpgYJgm4\repo`——同一目录、字面不等。同 job 的 `a_pre_commit_hook_cannot_run_through_the_commit_path` 与 `ambient_git_directory_…` 均 ok。
+   - **处置（源码侧，未改远端状态）**：改为两侧都经 `std::fs::canonicalize` 再比较（`spawn_hardening.rs:185`），因为 `discover` 的 root 本来就不是调用方的拼写。**生产侧无此缺陷**：`crates/codeforge-core/src/context.rs:283` 早已对 `repository.root()` 与入参 root 各自 `canonicalize` 后才做 `strip_prefix`。
+   - **本机制造不出该差异**：本机 `D:\temp\user` 的 8.3 短名与长名相同（实测 `Scripting.FileSystemObject.GetFolder(...).ShortPath`），所以修复只能由 runner 复跑证明。本机复跑 `cargo test -p codeforge-git` 8 passed / 0 failed，三门全绿（fmt exit 0、clippy exit 0 且 0 warning、test exit 0，**37 阶段 269 passed / 0 failed / 3 ignored**，日志 `D:/temp/cf-pb07i/gates-{fmt,clippy,test}.log`）。
+   - ubuntu 的 262 与本机 269 未逐条核对差额来源（平台门控用例与 windows job 提前失败都可能参与），且 ubuntu 结果**不得**当作 Windows 侧证据。
 
 ## 未验证 / 余项
 
@@ -101,3 +107,4 @@
 6. `core.attributesFile=`（空值）在本机被 git 接受且未改变 `status` 输出，但只测了 Windows 侧；unix 侧的空值语义只有 CI 单测覆盖。
 7. 政策分级（决策 7 登记的余项）与 `run()` 输出上限未做，故本 ADR **不**声称 git 路径已受 `PolicyEngine` 管辖。
 8. **枚举快照的时间窗**：`GitRepository` 的驱动集合在 `discover` 时定格，之后对 `.git/config`（或其 `include.path` 引入文件）的改写不会被同一句柄的后续命令重新读到；即"discover 之后由另一进程写入的新驱动"不在清空集合内。未构造端到端样本，也未决定是否改为每次命令重新枚举（那会把只读路径的 spawn 数翻倍）。模块级 `worktree_dirty` 每次枚举，不存在这个窗口。
+9. **8.3 短名拼写修复尚无 runner 证据**：验证 4 的处置把 `spawn_hardening.rs` 的 root 断言改为按文件系统解析比较，但本机造不出短名差异，故该修复目前只有推理与本机全绿，须由下一次 `windows-latest` 复跑确认；在此之前不得声称"windows 侧已全绿"。
