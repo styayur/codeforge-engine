@@ -88,12 +88,12 @@
 ## 验证
 
 1. **本机**：三门全绿；两条真实路径测试证明 `CF_STALE_PREVIEW` 与 `CF_WORKSPACE_BUSY` 确实在 `change_apply` 上可达、且失败后字节与事务账本不变——不是只测映射表。
-2. **runner**：待推送后由 CI run 回填（本提交只声称本机证据）。第一类服务端验收脚本 `scripts/verify_server_side_success_flow.py` 的并发/过期分支同样待该脚本落地后回填。
-3. **本机未制造的情形**（不得当作已验证）：Windows 8.3 短名与长名的拼写差异；以及真实两个在飞 `change_apply`——同进程内用 `WorkspaceLock` 持锁模拟的是"另一个事务正持有锁"，不是两个 stdio 子进程的并发竞争。
+2. **runner 已回填**：CI run `49572709300` @ `4ee7597` 全绿——`ubuntu-latest` job `152642287911` success（26 阶段 **266 passed / 0 failed / 3 ignored**）、`windows-latest` job `152642288587` success（26 阶段 **269 passed / 0 failed / 3 ignored**，与本机 GNU 工具链逐字相同）、`Rust 1.90 MSRV` job `152642288562` success（该 job 只跑 `cargo check --workspace --all-targets --locked`，**不构成测试证据**）；Security run `49572709263` 的 cargo-audit / cargo-deny / secret-scan / frontend-audit 四个 job 全部 success，GLib 回源 run `49572709267` success。本 ADR 新增的 4 条测试在两侧的 `codeforge-mcp` 阶段内实跑。**第一类服务端验收脚本已落地**（[ADR-0021](ADR-0021-server-side-success-flow-acceptance.md)）：`scripts/verify_server_side_success_flow.py` 在真实 stdio 子进程上取得 `CF_STALE_PREVIEW`/conflict 与 `CF_WORKSPACE_BUSY`/conflict/**retryable true** 的线级样本，并断言二者都不是 `CF_INTERNAL`、且失败后字节与事务账本不变；该脚本目前**只有 win32 一次运行**（91/91），跨平台结果未取。
+3. **本机未制造、但已由 runner 证明的情形**：Windows 8.3 短名与长名的拼写差异——`windows-latest` 复跑已绿，故"修复有效"成立，但本机仍无短名环境样本（见 [ADR-0018](ADR-0018-git-spawn-hardening.md) 未验证 9 的闭合说明）。**仍未制造的情形**：真实两个在飞 `change_apply`——同进程内用 `WorkspaceLock` 持锁模拟的是"另一个事务正持有锁"，验收脚本用**外来锁文件**模拟的同样是"另一个持有者在场"，两者都不是两个 stdio 子进程的并发竞争。
 
 ## 未验证 / 余项
 
 1. `details` 字段仍为 `None`：客户端拿不到结构化的冲突上下文（例如"哪个文件被改写"只能从消息文本读）。填 `details` 属线协议扩容，需单独授权。
 2. `Verification`/`Io`/`Git`/`Config`/`Sandbox`/`Benchmark` 变体仍走既有回退，未逐变体核对是否都应给码。
 3. CLI 侧（`codeforge apply`/`undo`）不走 MCP 码，本 ADR 不影响其退出码与消息；两侧对同一冲突的对外形状是否应一致，未做决策。
-4. 真实并发竞争的线协议样本（两个在飞 `change_apply`）依赖验收脚本首跑，本机尚未取得。
+4. 真实并发竞争的线协议样本（两个在飞 `change_apply`）**仍未取得**。验收脚本首跑（[ADR-0021](ADR-0021-server-side-success-flow-acceptance.md)）已把 `CF_STALE_PREVIEW` 与 `CF_WORKSPACE_BUSY` 变成真实 stdio 子进程上的线级样本，但并发那一支用的是**外来锁文件**模拟持有者，不是第二个服务端进程；该脚本目前也只有 win32 一次运行，跨平台与真并发都还是余项。
