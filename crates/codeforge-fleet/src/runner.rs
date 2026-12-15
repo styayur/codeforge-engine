@@ -682,7 +682,7 @@ async fn run_formatter_pipeline(
 
     let baseline = engine_verification(&context.repository.path).await?;
     let sandbox_verification =
-        verify_sandbox_with_transformations(&sandbox_root, &transformations, &baseline).await?;
+        verify_sandbox_result(&context.repository.name, &sandbox_root, &source_preview).await?;
     let status = if verification_passes(&context.config, &sandbox_verification) {
         RepoRunStatus::Findings
     } else {
@@ -1074,26 +1074,49 @@ async fn engine_diagnostics(
         .diagnostics)
 }
 
-async fn verify_sandbox_with_transformations(
+/// The sandbox already holds the formatter output, so the previewed edits must not be
+/// replayed onto it; verify as-is once its bytes are proven to match the source apply.
+async fn verify_sandbox_result(
+    repository: &str,
     sandbox_root: &Path,
-    transformations: &[Transformation],
-    baseline: &VerificationResult,
+    preview: &PreparedChange,
 ) -> Result<VerificationResult, FleetError> {
-    let manager = TransactionManager::new(sandbox_root)?;
-    let preview = manager.preview(transformations)?;
-    if !preview.files.is_empty() {
-        manager.apply(
-            &preview,
-            "fleet formatter sandbox",
-            baseline.clone(),
-            Vec::new(),
-            ApplyOptions {
-                force: true,
-                ..ApplyOptions::default()
-            },
-        )?;
-    }
+    ensure_sandbox_matches_preview(repository, sandbox_root, preview)?;
     Ok(CodeForgeEngine::open(sandbox_root)?.verify(true).await?)
+}
+
+fn ensure_sandbox_matches_preview(
+    repository: &str,
+    sandbox_root: &Path,
+    preview: &PreparedChange,
+) -> Result<(), FleetError> {
+    for file in &preview.files {
+        let refusal = |reason: String| FleetError::TransformationFailed {
+            repository: repository.to_owned(),
+            reason,
+        };
+        let target =
+            codeforge_protocol::path::WorkspacePath::bind(sandbox_root, &file.relative_path)
+                .map_err(|error| {
+                    refusal(format!(
+                        "sandbox edit target {} is unusable: {error}",
+                        file.relative_path.display()
+                    ))
+                })?;
+        let actual = std::fs::read_to_string(target.absolute()).map_err(|error| {
+            refusal(format!(
+                "sandbox edit target {} cannot be read: {error}",
+                file.relative_path.display()
+            ))
+        })?;
+        if actual != file.after {
+            return Err(refusal(format!(
+                "sandbox file {} drifted from the previewed formatter output",
+                file.relative_path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn verification_passes(config: &FleetConfig, result: &VerificationResult) -> bool {
@@ -1582,6 +1605,58 @@ mod tests {
         assert!(verification_passes(&relaxed, &result));
         result.tests.status = VerificationStatus::Failed;
         assert!(!verification_passes(&relaxed, &result));
+    }
+
+    #[test]
+    fn sandbox_verification_refuses_a_replayed_formatter_edit() {
+        let repo = tempfile::tempdir().expect("repo");
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        // The formatter grows the file, which is what makes a replay silently in-range.
+        let original = "pub fn messy(a:i32,b:i32)->i32{a+b}\n";
+        let formatted = "pub fn messy(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+        let relative = PathBuf::from("src").join("lib.rs");
+        std::fs::create_dir_all(repo.path().join("src")).expect("repo src");
+        std::fs::create_dir_all(sandbox.path().join("src")).expect("sandbox src");
+        std::fs::write(repo.path().join(&relative), original).expect("write repo");
+        std::fs::write(sandbox.path().join(&relative), formatted).expect("write sandbox");
+
+        let transformations = transformations_for_changed_files(
+            repo.path(),
+            sandbox.path(),
+            std::slice::from_ref(&relative),
+            TransformationClass::StyleOnly,
+        )
+        .expect("formatter transformations");
+        let preview = TransactionManager::new(repo.path())
+            .expect("repo manager")
+            .preview(&transformations)
+            .expect("repo preview");
+        assert_eq!(preview.files[0].after, formatted);
+        ensure_sandbox_matches_preview("fixture", sandbox.path(), &preview)
+            .expect("a sandbox holding the formatter output is the post-apply state");
+
+        let replay = TransactionManager::new(sandbox.path())
+            .expect("sandbox manager")
+            .preview(&transformations)
+            .expect("replaying a whole-file edit onto the sandbox stays in range");
+        assert_ne!(
+            replay.files[0].after, formatted,
+            "the replay must visibly corrupt the sandbox"
+        );
+        std::fs::write(sandbox.path().join(&relative), &replay.files[0].after)
+            .expect("write replay");
+        let refusal = ensure_sandbox_matches_preview("fixture", sandbox.path(), &preview)
+            .expect_err("a replayed sandbox must not be verified as the applied state");
+        assert!(
+            matches!(&refusal, FleetError::TransformationFailed { repository, .. } if repository == "fixture"),
+            "{refusal}"
+        );
+        assert!(refusal.to_string().contains("drifted"), "{refusal}");
+
+        std::fs::remove_file(sandbox.path().join(&relative)).expect("remove sandbox file");
+        let refusal = ensure_sandbox_matches_preview("fixture", sandbox.path(), &preview)
+            .expect_err("a sandbox target that no longer resolves must be refused");
+        assert!(refusal.to_string().contains("unusable"), "{refusal}");
     }
 
     #[tokio::test]
