@@ -65,8 +65,9 @@
 ## 验证
 
 1. **本机（win32，GNU 工具链）全绿**：`python scripts/verify_server_side_success_flow.py` 退出码 0，`track 1 (programmatic server side): PASS`，record 里 91 条断言全过、0 条失败，30 次工具调用按场景分组记录，14 次拒绝全部落在预期 `(code, kind)` 上：`CF_VERIFY_REJECTED`×3、`CF_VERIFY_UNAVAILABLE`×1、`CF_POLICY_DENIED`×2、`CF_PATH_ESCAPE`×2、`CF_CHANGE_STALE_PREVIEW`×1、`CF_STALE_PREVIEW`×1、`CF_VERIFY_PLAN_MISMATCH`×2、`CF_WORKSPACE_BUSY`×1、`CF_CANCELLED`×1。**复跑可重现**：台账与迁移说明回填之后在同一工作树再跑一次（`run4.log`），退出码、91 条断言、30 次调用与 14 次拒绝的码分布逐项相同——即不是一次侥幸绿；两次运行都只覆盖 win32。
-2. **第二类轨道仍为 BLOCKED**，由脚本自己声明而不是由本文件事后声明：record 的 `track_2_real_external_agent` 字段写明条件 1/2 需要真实外部 MCP 客户端自主选工具并适应结果，本脚本驱动的是固定序列。
+2. **第二类轨道仍为 BLOCKED**，由脚本自己声明而不是由本文件事后声明：record 的 `track_2_real_external_agent` 字段写明条件 1/2 需要真实外部 MCP 客户端自主选工具并适应结果，本脚本驱动的是固定序列。**〔2026-12-16 更正〕** 本条的实质（本脚本不是第二类，不得冒充）仍然成立，但"第二类因缺客户端而 BLOCKED"这一**前提**已失实：本机有已认证的真实 MCP 客户端（Codex CLI 0.174.0），它此前连不上的原因是本服务 `tools/list` 的 `cacheScope` 取了规格外取值，已由 [ADR-0008](ADR-0008-mcp-protocol-version-support.md) 决策 8 修复。**八场景验收本身仍未执行**，不得因"能连上"而记为已完成。
 3. **本单元未改动任何 Rust 源码**，故 PB-07i 的三门与 runner 结果不受影响；`4ee7597` 的 runner 已全绿（见 EXECUTION_STATE 验证基线与 ADR-0018/0020 的回填）。
+4. **本提交自身的 runner 结果已取到**（`94cdc71`）：CI run `49579207174`、Security run `49579206784`、GLib 回源 run `49579206942` 全 **success**，`Native auto-merge` `49579206988` 对非 merge ref 正常 skipped。**这条证据的边界必须写明**：三个工作流都**不跑** `scripts/verify_server_side_success_flow.py`（`grep -rn scripts/ .github/workflows/` 只有 `check_release_metadata.py`、`verify_offline_editor_notices.cjs`、`check_desktop_browser.py`、`package_release_assets.py`、`extract_release_archive.py`、`verify_mcp_agent_acceptance.py`、`checksum_release_assets.py`），所以绿的是"本提交没有破坏 Rust 门禁与供应链门禁"，**不是**"脚本在 ubuntu 上跑通"；脚本的跨平台结果仍未取得（未验证 1）。
 
 ## 未验证 / 余项
 

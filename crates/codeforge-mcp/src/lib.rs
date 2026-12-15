@@ -186,7 +186,9 @@ impl Server {
             json!({
                 "resultType": "complete",
                 "ttlMs": 60_000,
-                "cacheScope": "session",
+                // The list is static and caller-independent, so it carries no
+                // per-caller data; `public` is the only accurate scope value.
+                "cacheScope": "public",
                 "tools": tools,
             }),
         )
@@ -431,6 +433,44 @@ mod tests {
             response["error"]["code"],
             json!(-32601),
             "a recognised modern error would make probing clients treat this server as modern"
+        );
+    }
+
+    /// A strict client deserialises `cacheScope` as an enum, so an out-of-set
+    /// value fails the whole `tools/list` response rather than one field. This
+    /// pins conformance to PROTOCOL_DESIGN §2.2 (`public`/`private` only); the
+    /// server previously emitted `"session"`, which no client accepts.
+    #[tokio::test]
+    async fn tools_list_carries_a_spec_valid_cache_scope() {
+        let server = Server::new();
+        let response = server
+            .handle(Request {
+                id: Some(json!(2)),
+                method: "tools/list".to_owned(),
+                params: Some(json!({})),
+            })
+            .await
+            .expect("tools/list must be answered");
+        let result = &response["result"];
+        assert_eq!(result["resultType"], json!("complete"));
+        assert!(
+            matches!(
+                result["cacheScope"].as_str(),
+                Some("public") | Some("private")
+            ),
+            "cacheScope must be one of the two spec values, got {}",
+            result["cacheScope"]
+        );
+        assert!(
+            result["ttlMs"].as_u64().is_some(),
+            "ttlMs must be an unsigned integer, got {}",
+            result["ttlMs"]
+        );
+        assert!(
+            result["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the advertised tool list must not be empty"
         );
     }
 }

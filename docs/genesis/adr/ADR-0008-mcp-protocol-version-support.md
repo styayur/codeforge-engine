@@ -1,6 +1,6 @@
 # ADR-0008：MCP 协议版本支持策略（legacy-only @ `2024-11-05`）
 
-- 状态：**已接受（G1 施工中）**，支持策略与兼容性测试已落地，真实客户端行为未验证
+- 状态：**已接受（G1 施工中）**，支持策略与兼容性测试已落地；真实客户端回落路径已于 2026-12-16 **实测**（Codex CLI 0.174.0），并据此发现并修复一处使严格客户端丢弃整个 `tools/list` 应答的字段越界缺陷（决策 8）
 - 日期：2026-12-14
 - 审计基线：分支 `genesis/g1-implementation` @ `e4498cb`（在其上继续施工）
 - 关联：[ADR-0003](ADR-0003-agent-interface.md) 协议依据与 D-03、[ADR-0007](ADR-0007-stdio-transport-concurrency.md) §8 第 8 条的前向引用、[ADR-0011](ADR-0011-mcp-delivery-route.md) 验收脚本的协议版本断言、[PROTOCOL_DESIGN.md](../PROTOCOL_DESIGN.md) §1/§2/§7 D-2/§8
@@ -61,9 +61,13 @@
 
 7. **不修改已发布的 `v2.0.0-rc.4` 发行说明正文。** 待办 F 要求补「启动路径」，但 rc.4 的发行资产**根本不含 MCP 二进制**（ADR-0011 之前从未投递），且正文已在发布页固化：改仓库文件会与发布页分叉，补启动路径又会描述包里不存在的可执行文件。改为：启动路径与客户端配置示例写进**仓库文档**，并作为**下一候选**发行说明的必需条目。
 
+8. **`tools/list` 的 `cacheScope` 取 `"public"`；原值 `"session"` 是缺陷，2026-12-16 修正**（决策 5 保留这三个字段，但保留不等于保留一个越界取值）。依本仓 [PROTOCOL_DESIGN](../PROTOCOL_DESIGN.md) §2.2:39 与 `2026-07-28` 规格，该字段**只**接受 `"public"`/`"private"`。严格反序列化列表结果的客户端会因**单个字段越界**而丢弃**整个** `tools/list` 应答：实测 Codex CLI 0.174.0 因此报 `MCP server startup failed server_name="codeforge" error=Unexpected response type` 并放弃本服务，12 个工具一个都拿不到，且失败是**沉默的**（客户端只说「没有 CodeForge 工具」，不提协议原因）。取 `"public"` 而非 `"private"` 的理由：工具清单来自 `registry::tool_definitions()`，是静态的、与调用者无关的 schema，不含任何 per-caller 数据，故 `"public"` 是唯一如实的取值；`"private"` 会谎称响应含私密数据。对 stdio 传输该取值是**惰性**的（不存在跨调用者共享缓存），但若 [ADR-0011](ADR-0011-mcp-delivery-route.md) 将来增加 streamable-HTTP 投递路径，`"public"` + `ttlMs: 60000` 意味着网关可在 60 秒内跨调用者共享该清单，届时须重新评估。新增 `tools_list_carries_a_spec_valid_cache_scope` 钉住取值集合与非空清单，防止静默回退。
+
+9. **本轮维持 legacy-only，不因真实客户端可连而提前转 dual-era。** 实测表明 Codex CLI 0.174.0 是**会回落的** dual-era 客户端：它先发 `server/discover`（`_meta` 声明 `io.modelcontextprotocol/protocolVersion: 2026-07-28`），收到 `-32601` 后按规格判为 legacy 并回落 `initialize`，随后正常 `tools/list`。这既没有推翻决策 3 的代价声明（「只讲 modern 且不回落的客户端连不上」仍然成立，只是**该客户端不属于这一类**），也没有把决策 3 变为无代价。转 dual-era 仍是 G2 义务（决策 3、后果第 5 条），需要按时代分别服务、强制校验每请求 `_meta`、无状态化，且改变已在线协议面，须各自取得授权。
+
 ## 理由
 
-- 待办 F 的验收条件是「依官方规格、真实客户端与兼容性测试定支持策略」。规格侧已复抓核实（含兼容矩阵与错误码分配），真实客户端侧仍不可得（第二类验收 BLOCKED），因此**兼容性测试**是本轮唯一能落地的证据来源——这要求测试钉的是**可观测行为**（时代判定、各客户端版本下的应答），而不是文档措辞。
+- 待办 F 的验收条件是「依官方规格、真实客户端与兼容性测试定支持策略」。规格侧已复抓核实（含兼容矩阵与错误码分配），真实客户端侧仍不可得（第二类验收 BLOCKED），因此**兼容性测试**是本轮唯一能落地的证据来源——这要求测试钉的是**可观测行为**（时代判定、各客户端版本下的应答），而不是文档措辞。**（2026-12-16 更正）** 「真实客户端侧仍不可得」是**当时**的判断，现已不成立：本机装有 Codex CLI 0.174.0 且已认证，可直接驱动本服务。原先把它记成 BLOCKED 的前置条件描述（「没有外部 Agent」）是错的，真正的阻塞是一个线协议缺陷（决策 8）。
 - PROTOCOL_DESIGN §8 第 2 条本来就把「客户端分别以 `2026-07-28`、`2025-11-25`、未知版本调用，断言错误码与降级行为」列为 G1 必做项，从未执行。本决策把它补齐，且断言的是「应答唯一支持修订且不报错」这一**真实**降级行为，而不是臆想的错误码。
 - 时代判定之所以比版本号更重要：规格把「回落与否」完全交给错误码的**可识别性**。一个版本号字面量的回归只会让握手数据变错，而时代判定的回归会让客户端走错分支、且**失败方式沉默**（矩阵里 Modern × Legacy 一行明写服务端可以「沉默」）。沉默失败是最需要测试钉住的一类。
 
@@ -71,7 +75,7 @@
 
 - 下一候选的**必需资产清单**除 ADR-0011 的 8 项外，发行说明必须新增 MCP 启动路径与客户端配置示例；rc.4 发布页正文保持原样不动。
 - `ACCEPTANCE_MATRIX.md`「握手版本一致」一行改为写明依据（与自身常量一致 + 规格时代归类）与边界（不代表符合 `2026-07-28`）。
-- 第二类验收多一条**精确前置条件**：客户端须为 legacy 或 dual-era。只讲 `2026-07-28` 且不回落的客户端当前连不上——这必须写进 BLOCKED 记录的缺失条件，不得含糊成「没有外部 Agent」。
+- 第二类验收多一条**精确前置条件**：客户端须为 legacy 或 dual-era。只讲 `2026-07-28` 且不回落的客户端当前连不上——这必须写进 BLOCKED 记录的缺失条件，不得含糊成「没有外部 Agent」。**（2026-12-16 更新）** 该前置条件已在真实客户端上部分落地：Codex CLI 0.174.0 属 dual-era（探测 `server/discover` 后回落 `initialize`），故**可以**连；但它曾长期连不上的真实原因是决策 8 的 `cacheScope` 越界缺陷，**不是**时代判定。把两者混为一谈会得出「必须转 dual-era 才能接真实客户端」的错误结论。
 - `MODULE_MAP.md` 的 crate 表须改判为「手写 stdio JSON-RPC 适配器，无 `rmcp`」，并保留 D-02 的引入时机待决状态。
 - 协议阶段（G2）新增两项显式迁移义务：实现 `server/discover` + 每请求 `_meta` 校验；`-32000` 换到保留区间外并同步 `ADR-0007` 决策 2 与 `AGENT_INTERFACE.md:81` 的三处口径。两者都改变线协议面，须各自取得授权。
 
@@ -99,12 +103,15 @@
 | 启动路径与配置示例进入仓库文档 | `AGENT_INTERFACE.md` §6.1「启动路径与客户端配置」：三类客户端可连性表、两条二进制途径及其证据边界、握手/列工具/调用/取消的 JSON 帧序列、四处不得误读的细节、`mcpServers` 配置示例与宿主会话级 `env` 授权说明 | **已落地**（仅写入 `docs/genesis/`；顶层 `README.md` **未**加 MCP 章节，因为已发布的 Stable `v1.1.1` 不含该服务，加上去会失实——待下一个候选切版时随发行说明一并处理） |
 | 下一个候选的发行说明必须含 MCP 启动路径 | `MIGRATION_NOTES.md` 切版清单新增必需条目 | **已落地**（条目已写入；候选尚未切版，故无发行说明文本可核） |
 | rc.4 发布页正文未被改动 | `gh release view v2.0.0-rc.4`（2026-12-14）：`publishedAt 2026-12-13T16:06:36Z`、`isDraft false`、`isPrerelease true`、6 个资产（`checksums.txt`、CLI zip、CLI tar.gz、AppImage、deb、`x64-setup.exe`），正文首段仍为「Release candidate — not stable」 | **已核实未改动** |
+| 真实客户端时代行为**已实测**（原为规格推断） | 2026-12-16，Codex CLI 0.174.0（`codex doctor`：auth ✓、`auth_mode=chatgpt`、stored ChatGPT tokens true），经 stdio 中继逐帧抓取（`server/discover` → `-32601` → `initialize` → `notifications/initialized` → `tools/list`）：客户端**确实回落** `initialize`，未因 `-32601` 放弃；`server/discover` 缺席**不是**连接失败的原因 | **已落地**（观测，非推断） |
+| `cacheScope` 越界缺陷已修复并有回归 | 修复前同一客户端报 `MCP server startup failed server_name="codeforge" error=Unexpected response type`（两次独立复现）；`cacheScope` 改为 `"public"` 并重建后，同一命令**零**启动失败、`tools/list` 返回全部 12 个工具。新增 `tools_list_carries_a_spec_valid_cache_scope`（`codeforge-mcp` lib 69 passed / 0 failed） | **已落地** |
 
 ## 未验证
 
-- **真实客户端时代行为未实测**：无外部 MCP 客户端，`-32601` ⇒ 判为 legacy ⇒ 回落 `initialize` 这条路径是**按规格文本推断**，不是观测。不得表述为「已验证与真实客户端兼容」。
+- **真实客户端时代行为已实测，但只覆盖一个客户端**：2026-12-16 以 Codex CLI 0.174.0 观测到 `-32601` ⇒ 判为 legacy ⇒ 回落 `initialize` 这条路径**确实成立**（逐帧抓取，见验证表），故本条不再是纯推断。但**仍不得**表述为「已验证与真实客户端兼容」：其他 MCP 客户端（Claude Code、Gemini CLI、各类 IDE 宿主、Python/TS SDK）未测，且同一台机器上 `claude`/`gemini`/`ollama`/`cursor-agent` 均不存在，无法就地扩测。
 - **`2024-11-05` legacy 修订的规范正文未逐条核对**：本轮只核实了 `2026-07-28` 的版本协商与向后兼容章节。legacy 修订自身对 `initialize` 参数、能力字段与错误码的要求未逐条比对，故「符合 legacy 修订」这一说法**未验证**。
 - **服务端不要求先握手即可服务工具**：`lib.rs:53-77` 的方法分派没有「必须先 `initialize`」闸门，故未握手的客户端也能调 `tools/list`/`tools/call`。这一宽容行为本轮既未测也未声明为契约，不得被读成「已验证 legacy 会话语义」。
 - PROTOCOL_DESIGN §8 其余各项（无状态交错、stdio 纯净性、Schema 往返）本轮**未**系统执行，不得因本 ADR 落地而被读成 §8 全部完成。
-- 只讲 modern 且不回落的真实客户端**是否实际存在、占多少**：未调研，故「连不上」的影响面未知。
+- 只讲 modern 且不回落的真实客户端**是否实际存在、占多少**：仍未调研，故「连不上」的影响面未知。**但已观测到一个反例方向的样本**：Codex CLI 0.174.0 会发 `server/discover` 探测（形似 modern-only）**却会回落**，故它不属于「不回落」那一类；决策 3 的代价声明对它不成立，不得据此推断所有 modern 客户端都能连。
+- **`cacheScope` 越界的影响面只在一个客户端上被观测**：已证实它使 Codex CLI 0.174.0 放弃本服务，但「严格反序列化的客户端都会丢弃整个 `tools/list`」是**由 rmcp 的失败形态推断**的——本机无 `rmcp` 源码可读，未能核对其反序列化是否真把该字段当作强类型枚举。其他客户端是否同样失败未测。修复后是否还有**第二个**越界字段未排除：本轮只证明「改掉这一处后该客户端能连上」，不等于线协议面已全部合规。
 - 代码签名与公证未接入（同 ADR-0011），MCP 二进制未签名。

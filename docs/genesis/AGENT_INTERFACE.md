@@ -319,7 +319,7 @@ MCP 约束（已验证，见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md)）：
 // 3) 列工具
 → {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
 ← {"jsonrpc":"2.0","id":2,"result":{
-     "resultType":"complete","ttlMs":60000,"cacheScope":"session","tools":[...]}}
+     "resultType":"complete","ttlMs":60000,"cacheScope":"public","tools":[...]}}
 
 // 4) 调工具；root 是工作区根，每次调用都在服务端重新解析并校验边界
 → {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
@@ -331,7 +331,7 @@ MCP 约束（已验证，见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md)）：
 
 四处不得误读的细节：
 
-1. `resultType` / `ttlMs` / `cacheScope` 是 modern 时代的**字段形状**，它们的存在**不**证明本服务支持 modern 时代（ADR-0008 决策 5）。
+1. `resultType` / `ttlMs` / `cacheScope` 是 modern 时代的**字段形状**，它们的存在**不**证明本服务支持 modern 时代（ADR-0008 决策 5）。其中 `cacheScope` 原写作 `"session"`，**不在** [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md) §2.2 允许的两个取值（`"public"`/`"private"`）之内；严格反序列化列表结果的客户端会因这一个字段越界而丢弃**整个** `tools/list` 应答，故 2026-12-16 改为 `"public"`（工具清单是静态的、与调用者无关，不含任何 per-caller 数据）。该取值现由 `codeforge-mcp` 的 `tools_list_carries_a_spec_valid_cache_scope` 钉住。
 2. `initialize` 应答里的 `_meta.client_info` 是 snake_case 的回显，**不是**规范的 `io.modelcontextprotocol/*` 命名空间字段。
 3. 握手顺序是**文档路径，不是强制前置**：服务端在 `initialize` 之前也会应答 `tools/list`/`tools/call`（`lib.rs:53-77` 无握手门禁）。这一宽容性未被测试钉住，见 ADR-0008「未验证」。
 4. `tools/call` 可带 `_meta.request_id` 作为**服务端内部**的关联 ID（缺失时自动生成 UUIDv4，`lib.rs:217-222`）；它是 snake_case 的自有字段，**不是**规范的 `_meta` 命名空间，客户端不应依赖其取值。

@@ -93,7 +93,7 @@
 | 握手协议版本被**断言** | `initialize` 应答的 `protocolVersion` 须等于 `EXPECTED_PROTOCOL_VERSION = "2024-11-05"`（`protocol_version_matches_server`）。此前只记录不断言，故记录可以声称任何版本仍 exit 0。字面量**刻意不**从 `crates/codeforge-mcp/src/lib.rs:20` 读回——读回就等于让实现自证协议版本 | PASS（实跑 `2024-11-05`） |
 | ADR-0010 证据关联 | 20 项：四环节解析、类别按**槽**展开（8 条槽条目 + `heuristic`，`unverified` 缺席）、`evidence_level` 键缺席、三分完整性、清单落盘并由脚本自身 `hashlib` 独立重算 `sha256`/`bytes`/内容寻址前缀/`bundle_hash`、首份 `prev_hash` 为 null、自述 id 回验且拒绝先于写出、二次导出幂等且链验证、manifest 只追加、篡改被上报而非重新盖章、无关请求不串链 | PASS |
 
-> **不得据此宣称 G1 达成**：#1/#2（真实外部 Agent 自主选择工具并据结果调整）需外部 MCP 客户端，本机未接入，标 BLOCKED；#6 的「取消在副作用之前触发」与「取消打断在飞执行」分别由 Rust 单测与 §3.2 的真实子进程用例证明，非本脚本。
+> **不得据此宣称 G1 达成**：#1/#2（真实外部 Agent 自主选择工具并据结果调整）需外部 MCP 客户端；~~本机未接入，标 BLOCKED~~ **该前提已于 2026-12-16 更正**——本机确有已认证的真实客户端（Codex CLI 0.174.0），它此前连不上的原因是本服务 `tools/list` 的 `cacheScope` 取了规格外取值，**已修复**（见 §3.4）。但**八场景验收本身尚未执行**，不得因"能连上"而记为已完成；#6 的「取消在副作用之前触发」与「取消打断在飞执行」分别由 Rust 单测与 §3.2 的真实子进程用例证明，非本脚本。
 
 ### 3.2 真实 stdio 子进程取消验收（第一类：程序化服务端验收，不依赖外部 Agent）
 
@@ -127,9 +127,28 @@
 | 运行中取消 | 以预注册取消（tombstone 路径，键为 JSON-RPC request id `4242`）→ `CF_CANCELLED`(cancelled/retryable true) ×1 | PASS |
 | 残留三条 | 每次拒绝均断言：目标文件字节未变、`.codeforge/history/` 无新记录、未取走工作区锁 | PASS ×14 |
 
-> **不得据此宣称的**：① 第二类真实外部 Agent 验收仍 **BLOCKED**（本机无外部 MCP 客户端），本脚本**不得**冒充第二类；② 并发那一支是**外来锁文件模拟持有者**，不是两个 stdio 子进程的真竞争；③ 只有 win32 一次运行，跨平台结果未取、不得外推；④ `integrity` 只查存在性不重算（重算在 §3.1 脚本内）；⑤ 脚本本身**无 runner 结果**——它不在 CI 工作流里。
+> **不得据此宣称的**：① 第二类真实外部 Agent 验收**仍未执行**——~~BLOCKED（本机无外部 MCP 客户端）~~ 该理由已于 2026-12-16 被推翻（客户端可用，见 §3.4），但八场景本身尚未跑过，本脚本**不得**冒充第二类；② 并发那一支是**外来锁文件模拟持有者**，不是两个 stdio 子进程的真竞争；③ 只有 win32 一次运行，跨平台结果未取、不得外推；④ `integrity` 只查存在性不重算（重算在 §3.1 脚本内）；⑤ 脚本本身**无 runner 结果**——它不在 CI 工作流里。
 >
 > 首跑曾因断言写成 Rust 变体名（`"Conflict"`/`"Denied"`/…）而红：`ErrorKind` 在线上序列化为 **snake_case**（`invalid_input`/`denied`/…/`internal`，`envelope.rs:9` 的 `#[serde(rename_all)]`）。失败日志**保留为证据**（`D:/temp/cf-track1/run1.log`），现以模块级字面量钉住——把读回的 kind 与自身比较什么都证明不了。
+
+### 3.4 真实外部 MCP 客户端接入观测（第二类的前置条件，2026-12-16）
+
+**这一节不是第二类验收**，只记录"真实客户端能不能连上本服务"这一前置条件的实测结果，以及由此暴露并修复的一处线协议缺陷。八场景验收本身**尚未执行**。
+
+此前记为"第二类因『没有外部 Agent』BLOCKED，剩余两条路径都要动用户级状态或凭据"。复核后**两处均失实**：
+
+| 项 | 观测 |
+|---|---|
+| 客户端是否可用 | **可用**。`codex-cli 0.174.0`（`C:\Users\suchihsin\AppData\Local\Microsoft\WinGet\Links\codex.exe`，`CODEX_HOME=D:\data\codex`），`codex doctor` 报 auth ✓、`auth_mode=chatgpt`、stored ChatGPT tokens true |
+| 是否必须改用户级状态 | **不需要**。`codex exec -c 'mcp_servers.codeforge={command=…,args=[…]}'` 内联覆盖即可注册并拉起本服务；不需要 `codex mcp add`、不改 `config.toml`、不复制 `auth.json` |
+| 握手序列（线级抓取，stdio 中转逐帧记录） | `server/discover`（id 0，`_meta` 声明 `2026-07-28`）→ 本服务 `-32601` → 客户端**容忍并回落** → `initialize`（id 1，声明 `2025-06-18`）→ `notifications/initialized` → `tools/list`（id 2，带 `params._meta.progressToken`） |
+| 对 ADR-0008 决策 3 的意义 | 决策 3 设想的风险是"只讲 modern 且不回落的真实客户端连不上本服务"。该客户端是**双时代且会回落**的，风险在这一客户端上**未成真**。这不推翻也不豁免该成本论断——双时代支持仍是 G2 义务（决策 9） |
+| 实测到的真实故障 | `MCP server startup failed server_name="codeforge" error=Unexpected response type`。根因：`tools/list` 的 `cacheScope` 取了 **`"session"`**，而 `PROTOCOL_DESIGN` §2.2:39 与 2026-07-28 规格只允许 `"public"`/`"private"`；严格客户端因此丢弃**整个** `tools/list` 应答，而非一个字段 |
+| 故障的可见性 | **静默**。Agent 只表现为"没有 CodeForge MCP 工具可用"，从措辞看不出是线协议不合规，极易被误记为"客户端不支持" |
+| 修复 | `cacheScope` → `"public"`（清单来自 `registry::tool_definitions()`，静态、与调用方无关、不含任何 per-caller 数据；写 `private` 会虚报私有数据）。回归 `tools_list_carries_a_spec_valid_cache_scope` 钉住取值集合与清单非空（[ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md) 决策 8） |
+| 修复前后对比 | 改前**两次独立复现均必现**启动失败；改后**零失败、12 个工具全部返回** |
+
+> **不得据此宣称的**：① `cacheScope` 的影响只在**一个**客户端上观测过；② "严格客户端一律丢弃整个应答"是由失败形状**推断**——本机无 `rmcp` 源码，无法证明该字段是强类型枚举；③ **不排除还有第二处越界字段**，本轮只证明"改这一处能让该客户端连上"，不等于全量线协议合规；④ **八场景验收本身未执行**，"能连上"不是第二类已通；⑤ 本观测**不依赖**也不构成 §3.3 第一类脚本的跨平台证据。
 
 ## 4. CI / 供应链（§8）
 
@@ -140,6 +159,7 @@
 | RC 发布 preflight（rc.1 clippy → rc.2 msi → rc.3 pwsh 变量 → rc.4 expression） | done | rc.1 tag ubuntu preflight 因死 import `PathBuf` 红（`5d1590e` 修，分支 CI `49116837343` 全绿）；rc.2 唯 windows-x64 挂 `tauri-bundler .../windows/msi/mod.rs`「pre-release 段须数字且 ≤65535 for msi target」；rc.3（`d5558e3`）用 bash `$TAURI_ARGS` 传 `--bundles nsis`，但 Build step 默认 PowerShell 不展开该变量 → 回落 `targets:"all"` 仍挂 msi，三空标签均未发布。**rc.4 改在 run 命令内用 shell 无关 expression `${{ matrix.platform=='windows' && (contains(env.RELEASE_TAG,'-') && '--bundles nsis' || '--bundles msi,nsis') || matrix.tauri_args }}` 内联（GitHub 在交由任何 shell 前替换）**；`gh run view 49129538554` 四 job 全 success，`gh release view v2.0.0-rc.4` 预发布在位（`prerelease:true`/`draft:false`/published 2026-12-13T16:06:36Z）、`checksums.txt` 与 6 资产经 CI 发布后回读校验全过、`CodeForge.Engine_2.0.0-rc.4_x64-setup.exe`（NSIS）在位且无 msi、`make_latest:false`（v1.1.1 仍 Latest）。除 release.yml 与版本号外无源码改动 |
 | `deny.toml` 接入 CI | done（merge ref + 分支头各一次 runner 证据） | 2026-12-14 接入 `security.yml` 新 `cargo-deny` job（`cargo install cargo-deny --version 0.22.3 --locked`，版本必须钉：配置按 0.22 schema 书写）。**原文件对 0.22 是无效配置**：`[advisories] vulnerability`/`unmaintained` 的 lint 级键在该系列被删，工具报 `error[unexpected-value]` + `failed to deserialize config` 后 exit 2，故历史状态是「零检查」而非「宽松检查」。本地实测 `cargo deny check` **exit 0 / 0 error / 41 warning**，取绿方式均非放宽：4 条 `yanked` 用 lockfile 升级修（serde/serde_core/serde_derive `1.0.230`、pin-project-lite `0.2.19`），12 条 `wildcard` 用 `publish = false` + `allow-wildcard-paths` 修（`wildcards = "deny"` 未动；两组反证实验见 ADR-0012 验证表：关掉 flag → 12 error 复现，registry `*` 在私有 crate 里仍报错），chrono `unmaintained` 因上游 `patched = []` 只能记到期自封 ignore（2027-06-30）。**runner 证据已取两次**：merge ref run `49313824001` / job `151738268170`（`7630dbd`，ubuntu-latest）`cargo-deny` **success**，0 条 `error[`、39 `duplicate` + 2 `license-not-encountered`（与本机逐类同数），`publish.workspace = true` 在 stable/Linux 解析正常；**分支头** run `49318847230` @ `ec3042a`——为闭合「门禁审不到分支头」给 `security.yml` 加 `workflow_dispatch`（`ec3042a`，ADR-0012 决策 8）后手动触发，`cargo-audit`/`cargo-deny`/`frontend-audit`/`secret-scan` **四 job 全 success**（deny job `151756195927` 0 `error[`/39+2 与本机同数；audit job `151756195059` 末行 `warning: 2 allowed warnings found`，无 serde_json）。**仍缺**：分支头证据靠人工触发，push（仅 `main`）与 schedule 两条路径无各自记录、亦未自动化（R-21）（[ADR-0012](adr/ADR-0012-supply-chain-gate.md)） |
 | CodeQL 7 条 dismissed 告警处置留痕 | done（留痕）/ blocked（远端） | 逐条核对完成并落盘 [`security/codeql-triage.md`](../../security/codeql-triage.md)：RISKS R-12 原「`dismissal_reason=null`、无处置留痕」表述**失实**——7 条均有 `false positive` 理由、dismissing account `styayur`、`2026-12-03T04:10:31–34Z` 时间戳与技术注释。真实缺口三条：(1) 告警 1–5 共用一条注释，其排除的 GObject/MyBoxed/GValue 恰是被标代码所属类型，理由不可复核；(2) CodeQL 配置不在仓库（无工作流引用，GitHub 默认设置）且 `build-mode: none` 即未真实构建；(3) 唯一能编译 glib 的 Linux 桌面目标不在扫描矩阵内。可达性实测：`cargo tree -i glib` 主机（Windows）图**无匹配**，仅 Linux 下经 `atk ← gtk ← tauri ← codeforge-desktop` 进入，故 6 条 error 级告警不涉及任何 CLI/MCP 发行物。**远端处置未改**（改安全处置属外部状态变更，不在本轮授权内），3 项待owner决策记于该文件 §6 |
+| PB-07k 平台双分支测试的 runner 证据 | done（两侧，仅限单测） | CI run `49584685264` @ `401958d` 五个工作流全绿（CI、Security `49584685047`、GLib 回源 `49584684927`、CodeQL `49584670056` 均 `success`；Native auto-merge `49584684894` `skipped`）。ubuntu 作业 `152685293388` 日志逐字含 `test pr::tests::publication_is_refused_before_any_mutation_under_an_execution_grant ... ok`，该作业以 `cargo test --workspace --lib --bins --tests` 运行、fleet lib **18 passed / 0 failed**；19-vs-18 的差额已逐名核实为 `runner.rs:1556` 的 `#[cfg(windows)]` 专属测 `replace_paths_matches_a_differently_cased_windows_spelling`，**不是** unix 侧缺失 ⇒ 标记文件断言（"拒绝时标记文件不存在、放行时存在"）**首次在真实 unix 环境成立**。**仍缺**：`--open-pr` 的真实远端运行（需真实 `gh` 认证 + 远端 + 一次对外可见发布，属外部状态变更须单独授权）；两侧结果不得互推 |
 | 桌面 tauri build（CI） | done | `v2.0.0-rc.4` release run 中 Build windows-x64/linux-x64 均跑通 `beforeBuildCommand pnpm build` + `pnpm tauri build`，产出 AppImage/deb（linux）与 `setup.exe`（windows NSIS）并上传，证明桌面 **构建** 在 ubuntu/windows runner 可复现 |
 | 桌面运行时启动/交互 | blocked | 本机无 Node/MSVC 侧、release runner 无 GUI，构建成功不等于应用启动/交互可用；未实机验证 |
 | 发布配置（不覆盖历史资产、不改标签、预发布不抢 Latest） | done | rc.1→rc.4 依序向前切、未移动既有标签、未删历史资产；`v2.0.0-rc.4` 以 `prerelease:true`+`make_latest:!contains(tag,'-')` 发布，`overwrite_files:true` 仅作用于本次 rc.4 自身资产重传，Latest 仍 v1.1.1 |
@@ -147,6 +167,7 @@
 ## 5. 未验证 → 不得记为通过
 
 - 真实 Agent 客户端交互、MRTR 审批流、Windows symlink/junction 实测、进程残留实发率、`.codeforge.toml` 真实触发面。
+- **第二类八场景验收未执行**（§3.4）。此前以"没有外部 Agent"记 BLOCKED 的理由**已被推翻**：客户端可用，真实阻塞是 `tools/list` 的 `cacheScope` 越界，已修复。现在缺的不是客户端而是**执行**——八场景本身一次都没跑过。同时**不得**把 §3.4 的观测当成第二类部分完成：`cacheScope` 只在一个客户端上观测、"严格客户端一律丢弃整个应答"是推断、不排除第二处越界字段。
 - 12 工具均已具备针对性行为单测（`c8f057f` + `6ebff6c`）；惟 `verification_run` 的 skipped/unavailable 不计通过属纯 helper 断言，未跑真实外部进程；真实外部 Agent 的端到端链路与下表 §3 场景仍待验（见 §5 首项），不记为完整验收通过。
 - `cargo-deny` job 与 `publish.workspace = true`：**已取到 ubuntu-latest runner 证据**——Security run `49572709263` @ `4ee7597` 的 `cargo-deny` 作业 `152642288281` success（该 job `runs-on: ubuntu-latest`，`security.yml:32-33`），故此前记的"只有本机 Windows（windows-gnu）证据、`cargo deny` 0.22.3 的编译耗时与 ubuntu 上 advisory DB 拉取未在 runner 验证"已闭合；同 run 的 `cargo-audit` `152642287918`、`secret-scan` `152642288742`、`frontend-audit` `152642288919` 亦全 success。**仍未取**：CodeQL 工作流在分支头上的结论（见下条）、Linux/tar 投递路线、代码签名。
 - CodeQL 的 7 条告警只完成**留痕与逐条技术核对**（`security/codeql-triage.md`），未做本地 CodeQL 运行、未追溯 `copy_into_value`/`clear_value` 的调用点（该两条记为 plausible 而非 sound），远端处置亦未变更；因此「扫描配置可评审」「告警理由可复核」两条仍不成立。
