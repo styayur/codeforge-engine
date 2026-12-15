@@ -45,6 +45,8 @@ pub enum FleetError {
     MissingRepository(PathBuf),
     #[error("repository escapes the configured fleet workspace: {0}")]
     RepositoryOutsideWorkspace(PathBuf),
+    #[error("evidence run id {id} cannot name a directory inside the report root: {reason}")]
+    EvidencePathRejected { id: String, reason: String },
     #[error("operation is unavailable for {repository}: {reason}")]
     ToolUnavailable { repository: String, reason: String },
     #[error("verification failed for {repository}: {reason}")]

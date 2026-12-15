@@ -58,7 +58,20 @@ impl EvidenceWriter {
     }
 
     pub fn write(&self, input: EvidenceInput) -> Result<WrittenEvidence, FleetError> {
-        let report_dir = self.root.join(&input.id);
+        // The id is text, not a validated component: it is built by joining a run id to
+        // a repository name, and that name falls back to the config spelling when the
+        // directory name is not UTF-8. `Path::join` with an absolute argument discards
+        // the report root outright and `..` walks out of it, so the fragment goes
+        // through the shared boundary type before anything is created. A reserved
+        // Windows device name is refused for the same reason: `reports\CON` is a write
+        // to a console, not to a file.
+        let relative = codeforge_protocol::path::RelativePath::parse(Path::new(&input.id))
+            .map_err(|error| path_rejected(&input.id, error))?;
+        let report_dir =
+            codeforge_protocol::path::WorkspacePath::bind_pending(&self.root, &relative)
+                .map_err(|error| path_rejected(&input.id, error))?
+                .absolute()
+                .to_path_buf();
         std::fs::create_dir_all(&report_dir)?;
         let evidence = VerificationEvidence::from_result(&input.after);
         let bundle = EvidenceBundle {
@@ -259,6 +272,13 @@ fn render_patch(patch: &Patch) -> String {
     output
 }
 
+fn path_rejected(id: &str, error: codeforge_protocol::path::PathBoundary) -> FleetError {
+    FleetError::EvidencePathRejected {
+        id: id.to_owned(),
+        reason: error.to_string(),
+    }
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
     let parent = path.parent().ok_or_else(|| {
         FleetError::Io(std::io::Error::new(
@@ -344,6 +364,43 @@ mod tests {
         assert!(written.sarif.is_file());
         assert!(written.patch_diff.is_file());
         assert!(written.tools_json.is_file());
+    }
+
+    /// PB-07b: an evidence id is text that later becomes a directory fragment. Joined
+    /// unchecked, an absolute spelling discards the report root entirely and `..` walks
+    /// out of it, so a repository-controlled name chooses where fleet evidence lands.
+    #[test]
+    fn evidence_ids_cannot_name_a_directory_outside_the_report_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let writer = EvidenceWriter::new(temp.path().join("reports"));
+        let root_of_everything = temp.path().join("elsewhere");
+        let root_of_everything = root_of_everything.to_string_lossy().into_owned();
+
+        let escaping: Vec<&str> = vec!["../leaked", "..", "", &root_of_everything];
+        #[cfg(windows)]
+        let escaping: Vec<&str> = escaping.into_iter().chain(["CON"]).collect();
+
+        for id in escaping {
+            let error = writer
+                .write(input(id, temp.path()))
+                .err()
+                .unwrap_or_else(|| panic!("{id:?} must not be accepted as a report directory"));
+            match error {
+                FleetError::EvidencePathRejected { id: named, .. } => {
+                    assert_eq!(named, id, "the refusal names the id it rejected");
+                }
+                other => panic!("{id:?} rejected with the wrong variant: {other:?}"),
+            }
+        }
+
+        assert!(
+            !temp.path().join("reports").exists(),
+            "a refusal must not create the report root it never wrote to"
+        );
+        assert!(
+            !temp.path().join("leaked").exists(),
+            "nothing may be written beside the report root"
+        );
     }
 
     #[test]
