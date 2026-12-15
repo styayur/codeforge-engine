@@ -603,7 +603,7 @@ async fn run_formatter_pipeline(
 ) -> Result<RepoRunSummary, FleetError> {
     let sandbox = codeforge_core::Sandbox::create(&context.repository.path)?;
     let sandbox_root = sandbox.root().to_path_buf();
-    let runner = ToolRunner::default();
+    let runner = ToolRunner::default().with_policy_root(sandbox_root.clone());
     let mut tool_messages = Vec::new();
     for plan in plans {
         let mut sandbox_plan = plan;

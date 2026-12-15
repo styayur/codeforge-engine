@@ -136,6 +136,9 @@ impl PrManager {
                     ],
                     repository_root,
                 )
+                // Still `Execute`: the `Publish` split for network publication is
+                // ADR-0014 decision 4, deliberately left to the next batch.
+                .with_policy_root(repository_root)
                 .timeout(std::time::Duration::from_secs(60)),
             )
             .await?;
@@ -163,6 +166,7 @@ async fn lookup_pr(gh: &Path, root: &Path, branch: &str) -> Result<Option<String
                 ],
                 root,
             )
+            .with_policy_root(root)
             .timeout(std::time::Duration::from_secs(30)),
         )
         .await?;

@@ -91,11 +91,13 @@ impl CommandSpec {
 
     /// Authorize this execution against the workspace rooted at `root`.
     ///
-    /// When set, `run_command` refuses to spawn unless a *trusted* grant (host
-    /// session, trusted out-of-repository configuration, or an `Authorization`
-    /// supplied by the embedding host) opens `Execute` for that workspace and
-    /// names this program. The repository's own `.codeforge/policy.toml` is read
-    /// only as a restriction, so a checked-in config cannot authorize itself.
+    /// **Required.** `run_command` refuses a spec without it (ADR-0014 decision 1)
+    /// rather than spawning unchecked. With a root, a *trusted* grant (host session,
+    /// trusted out-of-repository configuration, or an `Authorization` supplied by the
+    /// embedding host) must open `policy_level` for that workspace and name this
+    /// program, and the spec's `cwd` must lie inside the root (decision 2). The
+    /// repository's own `.codeforge/policy.toml` is read only as a restriction, so a
+    /// checked-in config cannot authorize itself.
     pub fn with_policy_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.policy_root = Some(root.into());
         self
@@ -335,23 +337,65 @@ impl VerificationPipeline {
         if spec.cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
             return Err(VerificationError::Cancelled { label: spec.label });
         }
-        if let Some(root) = &spec.policy_root {
-            let engine = match &spec.authorization {
-                Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
-                None => PolicyEngine::new(),
-            };
-            if let Err(denied) = engine.require(root, spec.policy_level, Some(&spec.program)) {
-                return Err(VerificationError::Denied {
-                    code: denied.code.to_owned(),
-                    message: denied.message,
-                });
-            }
+        // ADR-0014 decisions 1 and 2: an unbound spec is refused instead of run
+        // unchecked, and the working directory has to be inside the root that the
+        // grant is about. Both sides are resolved first because on Windows
+        // `canonicalize` yields a verbatim spelling while callers usually hold the
+        // plain one; comparing the two would report an inside directory as escaping.
+        let root = spec
+            .policy_root
+            .as_ref()
+            .ok_or_else(|| VerificationError::Denied {
+                code: "CF_POLICY_ROOT_MISSING".to_owned(),
+                message: format!(
+                    "no workspace root was declared for {}; refusing to spawn against no policy root",
+                    spec.label
+                ),
+            })?;
+        let root = root
+            .canonicalize()
+            .map_err(|source| VerificationError::Denied {
+                code: "CF_POLICY_ROOT_MISSING".to_owned(),
+                message: format!(
+                    "policy root {} cannot be resolved: {source}",
+                    root.display()
+                ),
+            })?;
+        let cwd = spec
+            .cwd
+            .canonicalize()
+            .map_err(|source| VerificationError::Denied {
+                code: "CF_PATH_ESCAPE".to_owned(),
+                message: format!(
+                    "working directory {} cannot be resolved: {source}",
+                    spec.cwd.display()
+                ),
+            })?;
+        if !codeforge_protocol::path::path_within(&root, &cwd) {
+            return Err(VerificationError::Denied {
+                code: "CF_PATH_ESCAPE".to_owned(),
+                message: format!(
+                    "working directory {} is outside the policy root {}",
+                    spec.cwd.display(),
+                    root.display()
+                ),
+            });
+        }
+        let engine = match &spec.authorization {
+            Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
+            None => PolicyEngine::new(),
+        };
+        if let Err(denied) = engine.require(&root, spec.policy_level, Some(&spec.program)) {
+            return Err(VerificationError::Denied {
+                code: denied.code.to_owned(),
+                message: denied.message,
+            });
         }
         let started = Instant::now();
         let mut command = Command::new(&spec.program);
         command
             .args(&spec.args)
-            .current_dir(&spec.cwd)
+            .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -554,6 +598,22 @@ fn summarize_process(result: &ProcessResult) -> String {
 mod tests {
     use super::*;
 
+    /// A host-session grant that really admits `program` inside `root`.
+    ///
+    /// ADR-0014 decision 1 closed the "omit the root and no policy runs at all"
+    /// path, so a test that needs a live process has to declare both the root and
+    /// the grant. Keep the program string identical to what `CommandSpec::new`
+    /// records (`Into<PathBuf>` then `to_string_lossy`) because the allow-list
+    /// compares those strings exactly.
+    fn host_grant(root: &std::path::Path, program: &str) -> Authorization {
+        Authorization::for_workspace(
+            GrantSource::HostSession,
+            root,
+            [PermissionLevel::Execute],
+            [program],
+        )
+    }
+
     #[test]
     #[ignore = "subprocess fixture"]
     #[allow(clippy::zombie_processes)] // Fixture must exit before its pipe-holding child.
@@ -578,16 +638,23 @@ mod tests {
 
     #[tokio::test]
     async fn deadline_includes_inherited_output_pipes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = std::env::current_exe()
+            .expect("test exe")
+            .to_string_lossy()
+            .into_owned();
         let spec = CommandSpec::new(
-            std::env::current_exe().expect("test exe"),
+            &exe,
             [
                 "--exact",
                 "tests::inherited_pipe_helper",
                 "--ignored",
                 "--nocapture",
             ],
-            std::env::current_dir().expect("cwd"),
+            dir.path(),
         )
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(dir.path(), &exe))
         .env("CODEFORGE_PIPE_TEST", "parent")
         .timeout(Duration::from_millis(500));
         let started = Instant::now();
@@ -600,12 +667,11 @@ mod tests {
 
     #[tokio::test]
     async fn captures_successful_process() {
-        let spec = CommandSpec::new(
-            "rustc",
-            ["--version"],
-            std::env::current_dir().expect("cwd"),
-        )
-        .timeout(Duration::from_secs(10));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = CommandSpec::new("rustc", ["--version"], dir.path())
+            .with_policy_root(dir.path())
+            .with_authorization(host_grant(dir.path(), "rustc"))
+            .timeout(Duration::from_secs(10));
         let result = VerificationPipeline.run_command(spec).await.expect("run");
         assert!(result.success());
         assert!(result.stdout.contains("rustc"));
@@ -635,16 +701,22 @@ mod tests {
         expected.push(format!("CODEFORGE_ENV_OUTPUT={output_value}"));
         expected.sort();
 
+        let exe = std::env::current_exe()
+            .expect("test exe")
+            .to_string_lossy()
+            .into_owned();
         let spec = CommandSpec::new(
-            std::env::current_exe().expect("test exe"),
+            &exe,
             [
                 "--exact",
                 "tests::environment_fixture",
                 "--ignored",
                 "--nocapture",
             ],
-            std::env::current_dir().expect("cwd"),
+            temp.path(),
         )
+        .with_policy_root(temp.path())
+        .with_authorization(host_grant(temp.path(), &exe))
         .env("CODEFORGE_ENV_OUTPUT", output_value)
         .timeout(Duration::from_secs(10));
         let result = VerificationPipeline.run_command(spec).await.expect("run");
@@ -658,25 +730,32 @@ mod tests {
 
     #[tokio::test]
     async fn reports_missing_executable_as_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let spec = CommandSpec::new(
             "codeforge-executable-that-does-not-exist",
             std::iter::empty::<&str>(),
-            std::env::current_dir().expect("cwd"),
-        );
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(
+            dir.path(),
+            "codeforge-executable-that-does-not-exist",
+        ));
         let result = VerificationPipeline.run_optional(Some(spec)).await;
         assert_eq!(result.status, VerificationStatus::Unavailable);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("unavailable"),
+            "a program that cannot start must not be reported as a policy refusal"
+        );
     }
 
     #[tokio::test]
     async fn policy_root_default_denies_execution() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spec = CommandSpec::new(
-            "cargo",
-            std::iter::empty::<&str>(),
-            std::env::current_dir().expect("cwd"),
-        )
-        .with_policy_root(dir.path())
-        .with_authorization(Authorization::empty());
+        let spec = CommandSpec::new("cargo", std::iter::empty::<&str>(), dir.path())
+            .with_policy_root(dir.path())
+            .with_authorization(Authorization::empty());
         let error = match VerificationPipeline.run_command(spec).await {
             Err(VerificationError::Denied { code, .. }) => code,
             other => panic!("expected denied, got {other:?}"),
@@ -731,6 +810,88 @@ mod tests {
         );
     }
 
+    /// ADR-0014 decision 1: a spec that never declared a policy root is refused
+    /// outright rather than run with the policy engine skipped. The program name
+    /// is deliberately one that cannot start, so a leaked `None`-root branch would
+    /// surface as a spawn/`Unavailable` error instead of the distinct refusal code.
+    #[tokio::test]
+    async fn missing_policy_root_is_refused_not_unchecked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = CommandSpec::new(
+            "codeforge-executable-that-does-not-exist",
+            std::iter::empty::<&str>(),
+            dir.path(),
+        )
+        .with_authorization(Authorization::for_workspace(
+            GrantSource::HostSession,
+            dir.path(),
+            [PermissionLevel::Execute],
+            ["codeforge-executable-that-does-not-exist"],
+        ));
+        let error = match VerificationPipeline.run_command(spec).await {
+            Err(VerificationError::Denied { code, .. }) => code,
+            other => panic!("expected a root-missing refusal, got {other:?}"),
+        };
+        assert_eq!(
+            error, "CF_POLICY_ROOT_MISSING",
+            "an unbound spec must be refused with its own code, not run unchecked"
+        );
+    }
+
+    /// ADR-0014 decision 2: the working directory is checked against the resolved
+    /// policy root, and a root spelled plainly still admits a canonicalized cwd.
+    #[tokio::test]
+    async fn cwd_outside_the_policy_root_is_refused() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let root = parent.path().join("ws");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+
+        // cwd = the parent directory, which exists but is outside the root.
+        let escaping = CommandSpec::new(
+            "codeforge-executable-that-does-not-exist",
+            std::iter::empty::<&str>(),
+            parent.path(),
+        )
+        .with_policy_root(&root)
+        .with_authorization(Authorization::for_workspace(
+            GrantSource::HostSession,
+            &root,
+            [PermissionLevel::Execute],
+            ["*"],
+        ));
+        let error = match VerificationPipeline.run_command(escaping).await {
+            Err(VerificationError::Denied { code, .. }) => code,
+            other => panic!("expected a path-escape refusal, got {other:?}"),
+        };
+        assert_eq!(
+            error, "CF_PATH_ESCAPE",
+            "a cwd outside the policy root must never reach spawn"
+        );
+
+        // A cwd genuinely inside the root still runs, even though the caller
+        // holds the plain spelling while canonicalize yields the verbatim form.
+        let inside = CommandSpec::new(
+            std::env::current_exe().expect("test exe"),
+            [
+                "--exact",
+                "tests::environment_fixture",
+                "--ignored",
+                "--nocapture",
+            ],
+            root.canonicalize().expect("canonical root"),
+        )
+        .with_policy_root(&root)
+        .with_authorization(host_grant(
+            &root,
+            &std::env::current_exe().expect("test exe").to_string_lossy(),
+        ));
+        let result = VerificationPipeline
+            .run_command(inside)
+            .await
+            .expect("a canonical cwd inside a plainly-spelled root is allowed");
+        assert!(result.success(), "{}", result.stderr);
+    }
+
     /// Criterion A-1: a repository config that grants itself `Execute` and lists
     /// a program must still be refused, because repository policy is a
     /// restriction layer only.
@@ -743,13 +904,9 @@ mod tests {
             "allowed_programs = [\"cargo\"]\n\n[permissions]\nexecute = true\n",
         )
         .expect("policy");
-        let spec = CommandSpec::new(
-            "cargo",
-            std::iter::empty::<&str>(),
-            std::env::current_dir().expect("cwd"),
-        )
-        .with_policy_root(dir.path())
-        .with_authorization(Authorization::empty());
+        let spec = CommandSpec::new("cargo", std::iter::empty::<&str>(), dir.path())
+            .with_policy_root(dir.path())
+            .with_authorization(Authorization::empty());
         let error = match VerificationPipeline.run_command(spec).await {
             Err(VerificationError::Denied { code, .. }) => code,
             other => panic!("expected self-grant refusal, got {other:?}"),
@@ -820,6 +977,8 @@ mod tests {
     async fn pre_cancelled_token_short_circuits_spawn() {
         let token = CancellationToken::new();
         token.cancel();
+        // Deliberately an unbound spec: the token must win before the ADR-0014
+        // root refusal, otherwise "cancelled" is indistinguishable from "denied".
         let spec = CommandSpec::new(
             "rustc",
             ["--version"],
@@ -831,14 +990,13 @@ mod tests {
             Ok(result) => panic!("expected cancellation before spawn, got {result:?}"),
         };
         assert!(matches!(error, VerificationError::Cancelled { .. }));
+        let dir = tempfile::tempdir().expect("tempdir");
         let check = VerificationPipeline
             .run_optional(Some(
-                CommandSpec::new(
-                    "rustc",
-                    ["--version"],
-                    std::env::current_dir().expect("cwd"),
-                )
-                .with_cancellation(CancellationToken::new()),
+                CommandSpec::new("rustc", ["--version"], dir.path())
+                    .with_policy_root(dir.path())
+                    .with_authorization(host_grant(dir.path(), "rustc"))
+                    .with_cancellation(CancellationToken::new()),
             ))
             .await;
         assert_eq!(check.reason, None, "an uncancelled token is a normal run");
@@ -846,25 +1004,26 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_kills_child_and_marks_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let token = CancellationToken::new();
         #[cfg(windows)]
         let spec = CommandSpec::new(
             "powershell",
             ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
-            std::env::current_dir().expect("cwd"),
+            dir.path(),
         )
         .label("sleepy-child")
         .timeout(Duration::from_secs(60))
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(dir.path(), "powershell"))
         .with_cancellation(token.clone());
         #[cfg(unix)]
-        let spec = CommandSpec::new(
-            "sh",
-            ["-c", "sleep 30"],
-            std::env::current_dir().expect("cwd"),
-        )
-        .label("sleepy-child")
-        .timeout(Duration::from_secs(60))
-        .with_cancellation(token.clone());
+        let spec = CommandSpec::new("sh", ["-c", "sleep 30"], dir.path())
+            .label("sleepy-child")
+            .timeout(Duration::from_secs(60))
+            .with_policy_root(dir.path())
+            .with_authorization(host_grant(dir.path(), "sh"))
+            .with_cancellation(token.clone());
 
         let killer = {
             let token = token.clone();
@@ -888,13 +1047,11 @@ mod tests {
 
         let check = VerificationPipeline
             .run_optional(Some(
-                CommandSpec::new(
-                    "rustc",
-                    ["--version"],
-                    std::env::current_dir().expect("cwd"),
-                )
-                .timeout(Duration::from_secs(60))
-                .with_cancellation(token),
+                CommandSpec::new("rustc", ["--version"], dir.path())
+                    .timeout(Duration::from_secs(60))
+                    .with_policy_root(dir.path())
+                    .with_authorization(host_grant(dir.path(), "rustc"))
+                    .with_cancellation(token),
             ))
             .await;
         assert_eq!(check.status, VerificationStatus::Failed);
@@ -905,16 +1062,22 @@ mod tests {
     async fn timeout_terminates_descendant_process_tree() {
         let temp = tempfile::tempdir().expect("tempdir");
         let pidfile = temp.path().join("grandchild.pid");
+        let exe = std::env::current_exe()
+            .expect("test exe")
+            .to_string_lossy()
+            .into_owned();
         let spec = CommandSpec::new(
-            std::env::current_exe().expect("test exe"),
+            &exe,
             [
                 "--exact",
                 "tests::tree_kill_fixture",
                 "--ignored",
                 "--nocapture",
             ],
-            std::env::current_dir().expect("cwd"),
+            temp.path(),
         )
+        .with_policy_root(temp.path())
+        .with_authorization(host_grant(temp.path(), &exe))
         .env("CODEFORGE_TREE_ROLE", "leaf")
         .env("CODEFORGE_PIDFILE", pidfile.to_string_lossy().into_owned())
         .timeout(Duration::from_millis(800));

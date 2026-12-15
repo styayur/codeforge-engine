@@ -316,6 +316,7 @@ fn source_path(uri: &str, root: &Path) -> Result<PathBuf, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codeforge_verification::{Authorization, GrantSource};
 
     fn fixture(uri: &str) -> Value {
         let location = serde_json::json!({"physicalLocation":{"artifactLocation":{"uri":uri},"region":{"startLine":2}}});
@@ -448,6 +449,15 @@ fn main() {
             ],
             root.path(),
         )
+        // ADR-0014 decision 1: an unbound spec is refused, so the helper compile
+        // declares its root and a host grant like any other real execution.
+        .with_policy_root(root.path())
+        .with_authorization(Authorization::for_workspace(
+            GrantSource::HostSession,
+            root.path(),
+            [PermissionLevel::Execute],
+            ["rustc"],
+        ))
         .timeout(Duration::from_secs(60));
         assert!(
             VerificationPipeline

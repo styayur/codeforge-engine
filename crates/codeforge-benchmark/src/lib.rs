@@ -157,16 +157,24 @@ fn command_output(root: &Path, program: &str, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codeforge_verification::{Authorization, GrantSource, PermissionLevel};
     use std::time::Duration;
 
     #[tokio::test]
     async fn measures_real_process_samples() {
-        let spec = CommandSpec::new(
-            "rustc",
-            ["--version"],
-            std::env::current_dir().expect("cwd"),
-        )
-        .timeout(Duration::from_secs(10));
+        // ADR-0014 decision 1 removed the "no policy root means no policy check"
+        // path, so a sample that really spawns has to declare its root and a host
+        // grant instead of relying on the omitted binding.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = CommandSpec::new("rustc", ["--version"], dir.path())
+            .timeout(Duration::from_secs(10))
+            .with_policy_root(dir.path())
+            .with_authorization(Authorization::for_workspace(
+                GrantSource::HostSession,
+                dir.path(),
+                [PermissionLevel::Execute],
+                ["rustc"],
+            ));
         let runner = BenchmarkRunner::new(0, 2).expect("runner");
         let summary = runner.measure(spec).await.expect("measure");
         assert_eq!(summary.samples.len(), 2);

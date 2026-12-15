@@ -230,11 +230,26 @@ impl ToolRegistry {
 #[derive(Debug, Clone, Default)]
 pub struct ToolRunner {
     pipeline: VerificationPipeline,
+    policy_root: Option<PathBuf>,
 }
 
 impl ToolRunner {
+    /// Runs adapter commands as executions inside `root`.
+    ///
+    /// `run_command` refuses a spec that carries no policy root (ADR-0014
+    /// decision 1), so a runner built with `ToolRunner::default()` reports every
+    /// adapter command as denied rather than running it unchecked.
+    pub fn with_policy_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.policy_root = Some(root.into());
+        self
+    }
+
     pub async fn execute(&self, plan: ToolPlan) -> Result<ToolExecution, FleetError> {
-        let process = self.pipeline.run_command(plan.command_spec()).await?;
+        let spec = match &self.policy_root {
+            Some(root) => plan.command_spec().with_policy_root(root.clone()),
+            None => plan.command_spec(),
+        };
+        let process = self.pipeline.run_command(spec).await?;
         let diagnostics = parse_tool_output(&plan, &process);
         Ok(ToolExecution {
             plan,
@@ -245,12 +260,17 @@ impl ToolRunner {
 
     pub async fn version(&self, adapter: &ToolAdapter) -> Option<String> {
         let executable = adapter.executable.as_ref()?;
-        let spec = CommandSpec::new(
-            executable,
-            ["--version"],
-            executable.parent().unwrap_or_else(|| Path::new(".")),
-        )
-        .timeout(Duration::from_secs(10));
+        // A version probe reads nothing from the workspace, so its policy root is
+        // the toolchain directory the executable actually lives in and the level is
+        // the open-by-default `Analyze`; an omitted root would now be refused.
+        let probe_root = executable
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let spec = CommandSpec::new(executable, ["--version"], probe_root)
+            .timeout(Duration::from_secs(10))
+            .with_policy_root(probe_root)
+            .with_policy_level(codeforge_verification::PermissionLevel::Analyze);
         let result = self.pipeline.run_command(spec).await.ok()?;
         result.success().then(|| {
             result

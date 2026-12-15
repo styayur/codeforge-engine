@@ -85,24 +85,41 @@ impl Doctor {
     }
 }
 
+/// A read-only toolchain probe: the policy root is the directory the executable
+/// lives in, because a probe reads nothing from the workspace. `run_command`
+/// refuses an unbound spec (ADR-0014 decision 1) and requires the working
+/// directory to sit inside that root (decision 2), and `Analyze` stays open by
+/// default so detecting a tool never needs an execution grant.
+fn probe_command<I: IntoIterator<Item = S>, S: Into<String>>(
+    executable: &Path,
+    args: I,
+    timeout: Duration,
+) -> CommandSpec {
+    let probe_root = executable
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    CommandSpec::new(executable, args, probe_root)
+        .timeout(timeout)
+        .with_policy_root(probe_root)
+        .with_policy_level(codeforge_verification::PermissionLevel::Analyze)
+}
+
 async fn psscriptanalyzer_module(
     pipeline: &VerificationPipeline,
     executable: &Path,
 ) -> Option<String> {
     let result = pipeline
-        .run_command(
-            CommandSpec::new(
-                executable,
-                [
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Get-Module -ListAvailable PSScriptAnalyzer | Select-Object -First 1 | ConvertTo-Json -Compress",
-                ],
-                executable.parent().unwrap_or(Path::new(".")),
-            )
-            .timeout(Duration::from_secs(10)),
-        )
+        .run_command(probe_command(
+            executable,
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-Module -ListAvailable PSScriptAnalyzer | Select-Object -First 1 | ConvertTo-Json -Compress",
+            ],
+            Duration::from_secs(10),
+        ))
         .await
         .ok()?;
     if !result.success() {
@@ -118,14 +135,11 @@ async fn psscriptanalyzer_module(
 
 async fn version_of(pipeline: &VerificationPipeline, executable: &Path) -> Option<String> {
     let result = pipeline
-        .run_command(
-            CommandSpec::new(
-                executable,
-                ["--version"],
-                executable.parent().unwrap_or(Path::new(".")),
-            )
-            .timeout(Duration::from_secs(5)),
-        )
+        .run_command(probe_command(
+            executable,
+            ["--version"],
+            Duration::from_secs(5),
+        ))
         .await
         .ok()?;
     result.success().then(|| {

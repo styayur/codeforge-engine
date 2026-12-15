@@ -997,7 +997,20 @@ impl CodeForgeEngine {
         plan
     }
 
+    /// The benchmark command for `root`, always bound to that root.
+    ///
+    /// `run_command` refuses an unbound spec (ADR-0014 decision 1), and a
+    /// benchmark runs project build tooling, so it needs the same workspace
+    /// binding and trusted grant set that `verify` gives the plan slots. The
+    /// binding is applied once here instead of at each detector branch.
     fn benchmark_command(&self, root: &Path) -> Option<CommandSpec> {
+        self.detect_benchmark_command(root).map(|spec| {
+            spec.with_policy_root(root.to_path_buf())
+                .with_authorization(self.authorization.clone())
+        })
+    }
+
+    fn detect_benchmark_command(&self, root: &Path) -> Option<CommandSpec> {
         if let Some(command) = self.config.command(root, "benchmark") {
             return Some(command);
         }
