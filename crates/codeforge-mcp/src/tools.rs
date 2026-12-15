@@ -1835,7 +1835,25 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> (Option<String>, Vec<Value>
         let Some(expected) = artifact.get("sha256").and_then(Value::as_str) else {
             continue;
         };
-        match std::fs::read(evidence_dir.join(name)) {
+        // The recorded name comes from a manifest **on disk**, which is repository
+        // content rather than a caller argument, so it cannot be trusted to stay
+        // inside the evidence directory: joined unchecked, it turns this recheck into
+        // a hash-and-existence oracle for any path the process can reach. Binding
+        // first means `..`, an absolute spelling, a reserved device name and a
+        // symlink pointing elsewhere all surface as a mismatch instead of a read.
+        let target =
+            match codeforge_protocol::path::WorkspacePath::bind(evidence_dir, Path::new(name)) {
+                Ok(target) => target,
+                Err(error) => {
+                    mismatches.push(json!({
+                        "artifact": name,
+                        "expected": expected,
+                        "error": format!("unusable artifact name: {error}"),
+                    }));
+                    continue;
+                }
+            };
+        match std::fs::read(target.absolute()) {
             Ok(bytes) => {
                 let found = hash_bytes(&bytes);
                 if found != expected {
@@ -3400,6 +3418,69 @@ mod tests {
             "the export rewrites the artifact from the content it was given"
         );
         assert_eq!(third["signature"], "absent");
+    }
+
+    /// PB-07b: the recheck reads artifact names from a manifest **on disk**. Disk
+    /// content is repository content, not a caller grant, so a name is not allowed to
+    /// select which file gets hashed. Joined unchecked, `../secret.txt` turns this
+    /// integrity pass into a hash-and-existence oracle for anywhere the process can
+    /// reach; binding first makes both spellings of the escape a refusal.
+    #[test]
+    fn manifest_artifact_names_cannot_reach_outside_the_evidence_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let evidence_dir = dir.path().join("evidence");
+        std::fs::create_dir_all(&evidence_dir).expect("create evidence dir");
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"outside").expect("write secret");
+        std::fs::write(evidence_dir.join("evidence-aaaaaaaaaaaa.json"), b"inside")
+            .expect("write artifact");
+
+        let manifest = json!({
+            "schema_version": 2,
+            "generated_at": 1,
+            "bundle_hash": "b1",
+            "artifacts": [
+                { "name": "evidence-aaaaaaaaaaaa.json", "sha256": hash_bytes(b"inside") },
+                { "name": "../secret.txt", "sha256": hash_bytes(b"outside") },
+                {
+                    "name": secret.canonicalize().expect("canonical secret")
+                        .to_string_lossy()
+                        .into_owned(),
+                    "sha256": hash_bytes(b"outside"),
+                },
+            ],
+        });
+        std::fs::write(
+            evidence_dir.join("manifest-000000000001.json"),
+            serde_json::to_string_pretty(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        let (prev_hash, mismatches, has_manifest) = recheck_previous_manifest(&evidence_dir);
+        assert_eq!(prev_hash.as_deref(), Some("b1"));
+        assert!(has_manifest, "a readable manifest means a prior export");
+        assert_eq!(
+            mismatches.len(),
+            2,
+            "both escape spellings are refused and the contained artifact stays clean: {mismatches:?}"
+        );
+        for mismatch in &mismatches {
+            let error = mismatch["error"].as_str().expect("error");
+            assert!(
+                error.starts_with("unusable artifact name"),
+                "the refusal names the boundary, not a failed read: {error}"
+            );
+            assert!(
+                mismatch.get("found").is_none(),
+                "nothing outside the evidence directory is read or hashed: {mismatch}"
+            );
+        }
+        assert!(
+            mismatches
+                .iter()
+                .any(|mismatch| mismatch["artifact"] == "../secret.txt"),
+            "the escaping name is still reported, so the record stays traceable"
+        );
     }
 
     /// ADR-0010 decision 5: content-addressed names make a repeat export idempotent,

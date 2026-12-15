@@ -366,13 +366,27 @@ impl WorkspacePath {
     /// Resolves `candidate` against `root` and proves it is inside.
     ///
     /// Order matters and is the order `WorkspaceManager::resolve_checked` already
-    /// used: reject a reserved device name, join relative input onto the root,
-    /// canonicalize (so symlinks and `..` are settled by the OS rather than by us),
-    /// then re-check containment on the resolved value. A path that cannot be
-    /// resolved is reported as [`PathBoundary::Unresolvable`] rather than as
-    /// inside or outside — containment is unknowable without it.
+    /// used: reject a reserved device name, resolve the root, join relative input onto
+    /// it, canonicalize the target (so symlinks and `..` are settled by the OS rather
+    /// than by us), then re-check containment on the resolved value. Both sides of that
+    /// comparison are resolved spellings; [`WorkspacePath::root`] returns the resolved
+    /// root, not the spelling the caller passed. A path that cannot be resolved is
+    /// reported as [`PathBoundary::Unresolvable`] rather than as inside or outside —
+    /// containment is unknowable without it.
     pub fn bind(root: &Path, candidate: &Path) -> Result<Self, PathBoundary> {
         enforce_reserved_names(candidate)?;
+        // The root has to be resolved too, not just the candidate. Containment below
+        // compares two spellings, and on Windows `canonicalize` yields the verbatim
+        // form (`\\?\D:\ws\f`) while a caller typically holds the plain one (`D:\ws`);
+        // leaving the root unresolved would report *every* ordinary path as escaping and
+        // only accidentally reject the real escapes. Resolving it also means a root
+        // reached through a symlink is judged as the directory the OS resolves it to.
+        let root = root
+            .canonicalize()
+            .map_err(|error| PathBoundary::Unresolvable {
+                path: root.to_path_buf(),
+                reason: format!("workspace root: {error}"),
+            })?;
         let joined = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else {
@@ -384,12 +398,12 @@ impl WorkspacePath {
                 path: candidate.to_path_buf(),
                 reason: error.to_string(),
             })?;
-        if !path_within(root, &absolute) {
+        if !path_within(&root, &absolute) {
             return Err(PathBoundary::Outside(candidate.to_path_buf()));
         }
-        let relative = relative_within(root, &absolute);
+        let relative = relative_within(&root, &absolute);
         Ok(Self {
-            root: root.to_path_buf(),
+            root,
             absolute,
             relative,
         })
@@ -747,6 +761,41 @@ mod tests {
             ),
             "an unresolvable target cannot be judged for containment"
         );
+    }
+
+    /// The root reaches `bind` uncanonicalized from CLI and MCP arguments, so the
+    /// containment check cannot assume the caller spelled it the way `canonicalize`
+    /// would. On Windows those two spellings differ by a verbatim prefix, and comparing
+    /// a plain root against a resolved target reports **every** ordinary path as
+    /// escaping — a boundary that refuses everything still looks green in a log.
+    #[test]
+    fn binding_resolves_a_root_the_caller_spelled_plainly() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("inside.txt"), "inside").expect("write");
+        std::fs::write(temp.path().join("outside.txt"), "outside").expect("write");
+        let canonical = root.canonicalize().expect("canonical root");
+
+        let plain = WorkspacePath::bind(&root, Path::new("inside.txt")).expect("plain root binds");
+        assert_eq!(
+            plain,
+            WorkspacePath::bind(&canonical, Path::new("inside.txt")).expect("canonical root binds"),
+            "the caller's spelling of the root is not part of the bound identity"
+        );
+        assert_eq!(plain.root(), &canonical);
+        assert_eq!(
+            plain.relative().expect("relative").to_pathbuf(),
+            PathBuf::from("inside.txt")
+        );
+        assert!(
+            plain.absolute().exists(),
+            "the bound path is the resolved location, not the joined guess"
+        );
+        assert!(matches!(
+            WorkspacePath::bind(&root, Path::new("../outside.txt")),
+            Err(PathBoundary::Outside(_))
+        ));
     }
 
     #[test]
