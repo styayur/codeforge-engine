@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use codeforge_git::{head_sync, worktree_dirty};
 use codeforge_protocol::{BenchmarkResult, TimingSummary};
 use codeforge_verification::{CommandSpec, VerificationError, VerificationPipeline};
 
@@ -123,13 +124,13 @@ pub fn environment_at(root: &Path) -> BTreeMap<String, String> {
     if let Ok(cpus) = std::thread::available_parallelism() {
         values.insert("logical_cpus".to_owned(), cpus.get().to_string());
     }
-    if let Some(commit) = command_output(root, "git", &["rev-parse", "HEAD"]) {
+    if let Some(commit) = head_sync(root) {
         values.insert("git_commit".to_owned(), commit);
     }
-    if let Some(status) = command_output(root, "git", &["status", "--porcelain"]) {
+    if let Some(dirty) = worktree_dirty(root) {
         values.insert(
             "git_worktree".to_owned(),
-            if status.is_empty() { "clean" } else { "dirty" }.to_owned(),
+            if dirty { "dirty" } else { "clean" }.to_owned(),
         );
     }
     if let Some(rustc) = command_output(root, "rustc", &["--version"]) {

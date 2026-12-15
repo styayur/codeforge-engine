@@ -526,6 +526,7 @@ name = "codeforge-benchmark"
 version = "2.0.0-rc.4"
 dependencies = [
  "chrono",
+ "codeforge-git",
  "codeforge-protocol",
  "codeforge-verification",
  "serde",
@@ -659,6 +660,7 @@ dependencies = [
 name = "codeforge-git"
 version = "2.0.0-rc.4"
 dependencies = [
+ "codeforge-protocol",
  "serde",
  "tempfile",
  "thiserror 2.0.21",

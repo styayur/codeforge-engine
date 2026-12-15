@@ -12,6 +12,7 @@ use codeforge_protocol::policy::PolicyEngine;
 pub use codeforge_protocol::policy::{
     Authorization, GrantSource, PermissionLevel, RepositoryPolicy,
 };
+use codeforge_protocol::spawn::inherited_environment_allowlist;
 use codeforge_protocol::{
     CancellationToken, VerificationCheck, VerificationResult, VerificationStatus,
 };
@@ -589,41 +590,6 @@ fn kill_tree(pid: u32) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::last_os_error())
     }
-}
-
-fn inherited_environment_allowlist() -> BTreeMap<String, String> {
-    let keys: &[&str] = if cfg!(windows) {
-        &[
-            "PATH",
-            "SystemRoot",
-            "SystemDrive",
-            "windir",
-            "USERPROFILE",
-            "TEMP",
-            "TMP",
-            "RUSTUP_HOME",
-            "RUSTUP_TOOLCHAIN",
-            "CARGO_HOME",
-        ]
-    } else {
-        &[
-            "PATH",
-            "HOME",
-            "USER",
-            "LANG",
-            "TMPDIR",
-            "RUSTUP_HOME",
-            "RUSTUP_TOOLCHAIN",
-            "CARGO_HOME",
-        ]
-    };
-    keys.iter()
-        .filter_map(|key| {
-            std::env::var_os(key)
-                .and_then(|value| value.into_string().ok())
-                .map(|value| ((*key).to_owned(), value))
-        })
-        .collect()
 }
 
 fn summarize_process(result: &ProcessResult) -> String {

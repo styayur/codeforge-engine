@@ -16,6 +16,7 @@ pub type Result<T, E = ProtocolError> = std::result::Result<T, E>;
 
 pub mod path;
 pub mod policy;
+pub mod spawn;
 
 pub use cancellation::CancellationToken;
 

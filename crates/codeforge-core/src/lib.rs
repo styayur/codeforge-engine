@@ -229,7 +229,7 @@ impl CodeForgeEngine {
     pub fn summary(&self) -> WorkspaceSummary {
         let mut summary = self.workspace.summary();
         if summary.git_repository {
-            summary.git_branch = git_branch_sync(&self.root);
+            summary.git_branch = codeforge_git::branch_sync(&self.root);
         }
         summary
     }
@@ -1456,19 +1456,6 @@ trait Tap: Sized {
 }
 
 impl<T> Tap for T {}
-
-fn git_branch_sync(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
 
 #[cfg(test)]
 mod tests {

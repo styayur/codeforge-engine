@@ -114,11 +114,28 @@
 | 工作区内可执行文件发现（`node_modules/.bin`、`venv`、`.venv`、`tools`） | `crates/codeforge-engines/src/tools.rs:363-382` |
 | `.codeforge.toml` 任意命令被执行（来自被打开仓库） | `crates/codeforge-core/src/config.rs:34-54` → `verification/src/lib.rs:178` |
 | `codeql --program` 执行调用方指定的任意程序 | `crates/codeforge-cli/src/main.rs:461` |
-| git 写操作（`switch -c`/`add`/`commit`/`push`）无 dry-run、无确认、无回滚 | `crates/codeforge-git/src/lib.rs:100,117,127,133` |
-| git `discover` 同步阻塞且无超时 | `codeforge-git/src/lib.rs:58` |
+| git 写操作（`switch -c`/`add`/`commit`/`push`）无 dry-run、无确认、无回滚 | `crates/codeforge-git/src/lib.rs:369,376,395,406`。**部分闭合（PB-07h，[ADR-0018](adr/ADR-0018-git-spawn-hardening.md)）**：仓库自带的 `core.fsmonitor`/`filter.*`/`diff.*`/钩子/`core.sshCommand` 已不再被这些调用执行（见 §4.2）；`Execute`/`Publish` 分级、dry-run 与回滚仍是余项（ADR-0019） |
+| ~~git `discover` 同步阻塞且无超时~~ **已闭合（PB-07h）** | `crates/codeforge-git/src/lib.rs:223-273`：同步路径改为 reader 线程 + 到期 `kill()`，与异步路径同为 30 s 上界；`stdin(null)` 使 git 不会等待终端输入。原缺口位置为 `codeforge-git/src/lib.rs:58`（基线 `a787877`） |
 | 超时只杀直接子进程（代码注释自认） | `crates/codeforge-verification/src/lib.rs:217-219` |
 | 外部引擎失败被静默吞掉 | `crates/codeforge-core/src/lib.rs:679,710` |
 | 桌面端默认启用外部引擎 | `apps/desktop/src/App.tsx:154,214`（`runReview(false, true)`） |
+
+### 4.2 仓库指定的程序不得被执行（PB-07h，[ADR-0018](adr/ADR-0018-git-spawn-hardening.md)）
+
+CE-01…CE-08 管的是"CodeForge 自己要跑什么程序"。这一节管的是另一件事：**被分析的仓库自己指定了程序**（`.git/config`、`include.path` 引入的文件、`.git/hooks/*`、`.gitattributes` 指派的 `filter=`/`diff=` 驱动），而 CodeForge 的 git 调用替它跑了起来。实测这是**零授权可达**的：`codeforge impact <陌生仓库>` 走 `Analyze` 层级、不需要 grant，仓库只要写 `core.fsmonitor=<命令>` 就能让那条命令在操作员机器上执行（端到端样本见 ADR-0018 验证表）。
+
+规则（全部落在 `codeforge-git` 的唯一构造点，调用方无法绕过）：
+
+| 规则 | 实现 | 测试用例 |
+|---|---|---|
+| 每次 git spawn 都带固定加固前缀，关掉仓库可控的程序通道 | `GUARD_ARGS`（`core.fsmonitor=false`、`core.hooksPath=`、`core.sshCommand=`、`credential.helper=`、`credential.interactive=false`、`protocol.ext.allow=never`、`submodule.recurse=false`、`fetch.recurseSubmodules=false`、`core.attributesFile=`、`--no-pager`），只读命令再加 `--no-optional-locks` | git `guard_arguments_precede_the_subcommand`；集成 `analyzing_a_repository_does_not_run_its_monitor_or_filters`（控制调用必须先产出 marker，故断言非空洞） |
+| 仓库配置链里 `local` 作用点的驱动逐条清空，名字只来自 `git config --list --show-scope`（跟随 `include.path`） | `RepositoryPrograms::collect` + `normalize_driver_key` + `GitInvocation` 的 `-c <key>=` | git `only_repository_driver_keys_are_normalized_for_blanking`；集成两条（clean/textconv/fsmonitor/hook 四类 marker 均不得出现） |
+| 宿主自己定义的驱动**保留**（git-lfs 一类合法工作流不静默降级） | 只取 `local` 作用点 | 已知残余：仓库属性文件指派宿主驱动仍会执行宿主程序（ADR-0018 未验证 5，交由 ADR-0019 的 `Execute` grant 覆盖） |
+| 会转换文件内容的命令在驱动集合不可枚举时**拒绝**，不静默执行 | `require_enumerated_programs`（`diff`/`is_clean`/`changed_files`/`add`/`commit`/`switch`/`push`）与 `worktree_dirty` 的 `None` | git `commands_that_convert_content_refuse_when_drivers_are_unknown` |
+| git spawn 的环境走单一允许列表，`GIT_DIR`/`GIT_WORK_TREE` 等重定向变量不存活 | `codeforge_protocol::spawn::inherited_environment_allowlist`（verification 复用同一份） | protocol `allowlist_never_carries_repository_redirection_variables`/`allowlist_keeps_the_locators_a_program_needs_to_start`；集成 `ambient_git_directory_cannot_redirect_the_probed_repository`（含 `GIT_DIR` 覆盖 `-C` 的对照样本） |
+| 同步 git 调用有上界，不无限阻塞 | `spawn_sync` 的 reader 线程 + 到期 `kill()`；异步侧 `kill_on_drop` + `timeout` | 见 §4.1 已闭合行 |
+
+**这一节不声称**"分析不可信仓库是安全的"：git 自身的攻击面（`.git/index` 结构损坏、`safe.directory`、配置引入文件越读越远）不在范围内，git 写路径的政策分级也未做（CE-08 的 pending 项）。加固是纵深防御的一层，天花板是 ADR-0019。
 
 ## 5. 进程隔离适配器
 
@@ -223,3 +240,4 @@
 - 未实测 Windows 符号链接/junction 逃逸、UNC、长路径行为。
 - 未验证进程树残留的实际发生率。
 - 未评估 `.codeforge.toml` 任意命令在真实仓库中的触发面（需要真实仓库样本）。
+- git 加固（§4.2 / [ADR-0018](adr/ADR-0018-git-spawn-hardening.md)）的三项未验证：`credential.helper` 的**执行**样本（本机对不可达 http 远端时 git 在 401 之前不查询 helper，只证明了"清空后无差异"）、unix 侧的真实 spawn 样本（CI ubuntu 只跑单测判定）、以及"仓库属性文件指派宿主驱动"的端到端残余证据。

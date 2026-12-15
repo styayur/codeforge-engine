@@ -370,8 +370,8 @@ async fn audit(
         })
         .await?;
     let diagnostics = filter_unavailable_heuristic_diagnostics(review.diagnostics, &context);
-    let branch = git_branch(&context.repository.path);
-    let commit = git_commit(&context.repository.path);
+    let branch = codeforge_git::branch_sync(&context.repository.path);
+    let commit = codeforge_git::head_sync(&context.repository.path);
     let verification = VerificationResult::default();
     let snapshot = EvidenceSnapshot {
         repository: context.repository.path.clone(),
@@ -1414,8 +1414,8 @@ fn write_evidence(
     EvidenceWriter::new(context.report_dir.clone()).write(EvidenceInput {
         id: format!("{}-{}", context.run_id, context.repository.name),
         repository: context.repository.path.clone(),
-        commit: git_commit(&context.repository.path),
-        branch: git_branch(&context.repository.path),
+        commit: codeforge_git::head_sync(&context.repository.path),
+        branch: codeforge_git::branch_sync(&context.repository.path),
         risk: classes
             .iter()
             .map(|class| class.default_risk())
@@ -1439,32 +1439,6 @@ fn append_messages(base: &str, messages: Vec<String>) -> String {
     } else {
         format!("{base}; tools: {}", messages.join(" | "))
     }
-}
-
-fn git_branch(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["-C"])
-        .arg(root)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-fn git_commit(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["-C"])
-        .arg(root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn write_run_summary(
