@@ -1,6 +1,6 @@
 # ADR-0016：程序允许列表按"同一可执行文件的拼写"比对（PB-07f）
 
-- 状态：**已批准并实施**（本机 GNU 单测 + 本机 Windows 真实 spawn 双向核对，含环境 grant 与 `.codeforge/policy.toml` 两条配置路径；runner 复验与 unix 侧待取，见"未验证"）
+- 状态：**已批准并实施**（本机 GNU 单测 + 本机 Windows 真实 spawn 双向核对，含环境 grant 与 `.codeforge/policy.toml` 两条配置路径；**runner 双侧已于 2026-12-15 复验**，unix 侧的真实 spawn 演示与下述遗留项仍未做，见"未验证"）
 - 日期：2026-12-15
 - 审计基线：分支 `genesis/g1-implementation` @ `6f28604`（ADR-0015 文档提交之后）
 - 关联：[ADR-0014](ADR-0014-spawn-policy-root.md)（补跑端到端两次撞上本判定）、[ADR-0006](ADR-0006-trusted-authorization-sources.md)（grant 快照语义）、[ADR-0013](ADR-0013-workspace-path-type.md)（路径拼写规则统一在 `protocol::path`）、[ADR-0015](ADR-0015-fleet-sandbox-verification.md)（本判定是其补跑端到端时撞上的第二条）、[SECURITY_MODEL.md](../SECURITY_MODEL.md) 未闭合清单、[ACCEPTANCE_MATRIX.md](../ACCEPTANCE_MATRIX.md) PB-07 行
@@ -60,7 +60,7 @@
 
 ## 验证
 
-本机基线 = 分支 `genesis/g1-implementation` @ `6f28604` 之上的未切版工作树；命令口径同 ADR-0014 最后一行，真实运行的工作目录 `D:\temp\cf-pb07c`。**runner 复验待取**。
+本机基线 = 分支 `genesis/g1-implementation` @ `6f28604` 之上的未切版工作树；命令口径同 ADR-0014 最后一行，真实运行的工作目录 `D:\temp\cf-pb07c`。**runner 复验已于 2026-12-15 取到**（`b773dd5`，见验证表末两行）。
 
 | 条件 | 证据 | 状态 |
 |---|---|---|
@@ -77,11 +77,13 @@
 | 配置层仍保留两种指定方式 | 同一目录把条目换成裸名 `'cargo'` 或无关的 `'sh'` ⇒ 均 `CF_POLICY_COMMAND_DENIED … authorized by the host but excluded by the repository allow-list`，exit 1（决策 6 末句） | 本机 GNU 实测；**裸名那一例的结论已被 [ADR-0017](ADR-0017-repository-policy-inheritance.md) 决策 3 取代**（现改为放行，无关条目仍拒，见该 ADR 验证表 5/6） |
 | 相邻缺陷有实测（本轮不整改，只留证据） | 仓库 `allowed_programs = ['sh']` + 宿主 grant `*` 的 `fleet format --apply` ⇒ `repoA Success`（`PartialSuccess` 口径见"实施中发现"第 7 条），`rustfmt` 输出落盘且 `cargo check` / `cargo test` 在沙箱内 `passed`，事务文件 `.codeforge/history/525491f6-e168-4982-a40e-3a9538709c46.json`；对照组同一策略文件在 `codeforge benchmark`（非沙箱根）上直接 `CF_POLICY_COMMAND_DENIED … excluded by the repository allow-list`，exit 1 | 本机 GNU 实测 |
 | 既有断言未删未改 | 允许列表与仓库收窄侧既有测原样保留并通过：`generic_execute_gate_is_not_rejected_by_the_program_list`（`policy.rs:1059`，`curl` 反例在 `:1069-1072` 仍 `CF_POLICY_COMMAND_DENIED`）、`execute_without_a_trusted_grant_denies_by_level_not_by_list`（`:1081`）、`repository_policy_only_restricts`（`:1123`，裸名 `cargo` 放行 / `sh` 仍 `ProgramDeniedByRepository`）、`program_scope_unions_across_grants`（`:1343`）、`program_list_is_level_scoped`（`:1385`）；`git diff` 显示除两处比较与文档串外全为新增 | 本机 GNU 通过 |
-| 三门（本机 GNU，最终态） | `cargo +stable-x86_64-pc-windows-gnu fmt --all -- --check` exit 0；`clippy --workspace --exclude codeforge-desktop --all-targets --offline -- -D warnings` exit 0（**0 warning**）；`test --workspace --exclude codeforge-desktop --offline` exit 0 = **35 个 phase，249 passed / 0 failed / 3 ignored**（基线 245 + 本轮 4 条生效新测；`codeforge-protocol` lib 38 → **42**，第 5 条 `same_program_keeps_unix_case_and_extension_meaningful` 只在 unix 侧编译）。**不隐瞒一次非绿结果**：首跑 `test` exit 1，fleet 的 doctest 报 `extern location for codeforge_core does not exist`——是我在同棵 `target` 上插跑 `cargo build -p codeforge-cli` 打断了构建缓存，不是断言失败；清跑后 35 阶段全绿。日志：`D:/temp/cf-pb07c/gates/adr16-{fmt,clippy,test2}.log`（`adr16-test.log` 保留那次 exit 1 原文） | 本机 GNU 全绿（runner 待取） |
+| 三门（本机 GNU，最终态） | `cargo +stable-x86_64-pc-windows-gnu fmt --all -- --check` exit 0；`clippy --workspace --exclude codeforge-desktop --all-targets --offline -- -D warnings` exit 0（**0 warning**）；`test --workspace --exclude codeforge-desktop --offline` exit 0 = **35 个 phase，249 passed / 0 failed / 3 ignored**（基线 245 + 本轮 4 条生效新测；`codeforge-protocol` lib 38 → **42**，第 5 条 `same_program_keeps_unix_case_and_extension_meaningful` 只在 unix 侧编译）。**不隐瞒一次非绿结果**：首跑 `test` exit 1，fleet 的 doctest 报 `extern location for codeforge_core does not exist`——是我在同棵 `target` 上插跑 `cargo build -p codeforge-cli` 打断了构建缓存，不是断言失败；清跑后 35 阶段全绿。日志：`D:/temp/cf-pb07c/gates/adr16-{fmt,clippy,test2}.log`（`adr16-test.log` 保留那次 exit 1 原文） | 本机 GNU 全绿；**runner 已复验**（紧接的两行） |
+| runner 复验（CI run `49507615690` @ `b773dd5`，2026-12-15 取） | windows-latest 作业 `152413738878`：**24 个测试阶段 249 passed / 0 failed / 3 ignored**，与本机 GNU 的 249 完全一致（本机 35 阶段 vs runner 24 阶段是本分支既有口径差，不是计数差）；`path::tests::same_program_ignores_windows_spelling_variants`、`policy::tests::bare_and_absolute_programs_are_different_authorities`、`policy::tests::listed_program_grant_follows_one_executable_across_spellings`、`policy::tests::repository_narrowing_follows_one_executable_across_spellings` 四条均 `... ok` | 真机 runner 通过（Windows 侧） |
+| runner 复验（同一 run 的 unix 侧） | ubuntu-latest 作业 `152413738239`：**24 阶段 246 passed / 0 failed / 3 ignored**，本机不编译的 `path::tests::same_program_keeps_unix_case_and_extension_meaningful` 在此 `... ok`——unix 侧「大小写与 `.exe` 有意义」那一支是真被执行过的，不是只写在源码里；`bare_and_absolute_programs_are_different_authorities` 与两条 grant/narrowing 测在**两侧均** `... ok`；两侧计数差 3 与本分支既有 `#[cfg]` 口径一致。同 run 的 Rust 1.90 MSRV 作业 `152413738799` success；同提交 Security `49507615771`、CodeQL `49507607513`、GLib source backport `49507615558` 全 success，`Native auto-merge` `49507615726` 对非 merge ref 正常 skipped | 真机 runner 通过（unix 侧 + 四流全绿） |
 
 ## 未验证
 
-- **runner 未复验**：本判定含 `#[cfg(windows)]` / `#[cfg(unix)]` 两套规则，unix 侧的大小写与扩展名敏感只能靠 Linux runner 关闭（本机 GNU 不执行 `same_program_keeps_unix_case_and_extension_meaningful`，也不执行 windows 分支的 `#[cfg(windows)]` 断言集）。
+- ~~**runner 未复验**~~ **已闭合（2026-12-15，CI run `49507615690` @ `b773dd5`）**：本判定含 `#[cfg(windows)]` / `#[cfg(unix)]` 两套规则，unix 侧的大小写与扩展名敏感此前只有源码可读。现在两侧真机都有结果——windows-latest 作业 `152413738878` 249 passed / 0 failed / 3 ignored（跑 `same_program_ignores_windows_spelling_variants`），ubuntu-latest 作业 `152413738239` 246 passed / 0 failed / 3 ignored 且本机不编译的 `same_program_keeps_unix_case_and_extension_meaningful` `... ok`（逐条见验证表末两行）。**仍未取到**的是 unix 侧的真实 spawn 演示：那一侧只有单测，没有 `codeforge verify` / `fleet format --apply` 的实跑样本。
 - **未构造真实 PATH 攻击样本**：决策 2 的"裸名不覆盖绝对路径"有单测、语义论证和两条真实拒绝（裸名 `cargo` 的 benchmark 与 fleet 运行），但没有做一次"PATH 前置 planted binary 后裸名 grant 指向攻击体"的实机演示——那需要改写系统 `PATH` 并投放伪 `cargo.exe`，本机不宜留痕。
 - **8.3 短路径名拼写未实测**：本机 D: 卷不生成短名（`dir /x` 名称列为空，`fsutil 8dot3name query` 需管理员），所以"短路径名仍是不同 grant"目前只有组件比较层面的推定；已用同族的目录联接拼写取得一条真实 fail-closed 样本替代（见验证表倒数第 3 行）。
 - **`.codeforge/policy.toml` 只在本机非沙箱路径上端到端核对过**：配置层的正向（异形同物放行）与反向（裸名、无关条目仍拒）都用 `codeforge benchmark` 真跑过，`codeforge format` / `verify` / `fix` 与 MCP `tools/call` 携带的 `command` 字符串尚未同样核对；`allowed_programs` 经 MCP 的 `tools/list` 暴露口径也未复核。（其中"`codeforge verify` + 裸名条目"一条已在 ADR-0017 核对，结论改为放行，见该 ADR 验证表 5。）
