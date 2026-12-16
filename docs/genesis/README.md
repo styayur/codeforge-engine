@@ -58,6 +58,7 @@
 - [adr/ADR-0023-cli-inflight-cancellation.md](adr/ADR-0023-cli-inflight-cancellation.md) — CLI Ctrl-C 为何只接线已具备取消变体的 `verify`/`apply`（不谎称 `review`/`refactor`/`optimize`/`benchmark` 可取消）、取消为何映射为独立退出码 7 且置于 `verification`（2）分支之前、信号源为何抽象成可单测的 `cancel_token_on`、空工作区为何不触发取消（取消只在 `run_command` 子进程 spawn 前查 token）
 - [adr/ADR-0024-require-verification-contract.md](adr/ADR-0024-require-verification-contract.md) — `change_apply.require_verification` 的契约处置为何是**保留为约束门、非控制**（不删除——删除会把"请求不可用验证"从显式 `CF_VERIFY_UNAVAILABLE` 变成静默忽略；不实现为控制——`apply_preview` 只有无条件语法验证）、为何只补一条 schema `description` 而不改 wire 行为、`allow_review_required` 完全惰性为何另案
 - [adr/ADR-0025-sarif-relative-source-uri-link-ancestor.md](adr/ADR-0025-sarif-relative-source-uri-link-ancestor.md) — SARIF 相对源 URI 为何必须在导入点收口链接祖先逃逸（`source_path` 相对支此前只过词法 `Component::Normal`、不解析符号链接）、为何收口方式是「最深存在祖先 `canonicalize` + `strip_prefix(root)`」而非返回 canonical 绝对路径（会破坏相对标识契约与空 tempdir 下 `src/a b.rs` 的容忍）、为何本项是潜在/纵深防御而非在飞可利用（唯一磁盘读者 `read_source_within` 已被 PB-07c 加固）、以及导入门与下游读取之间残留的 TOCTOU 归 ADR-0010/0013
+- [adr/ADR-0026-policy-root-typing.md](adr/ADR-0026-policy-root-typing.md) — `policy_root` 类型化的评估与处置：为何**保留**运行期 `CF_POLICY_ROOT_MISSING` fail-closed 拒绝而**不做**编译期必绑迁移（必绑会删除 `missing_policy_root_is_refused_not_unchecked`/`unbound_policy_root_binds_root_missing_reason` 两条刻意构造未绑 spec 的纵深防御测试、git 的 `Option` 是只读/写两相承重结构不可必绑、`PolicyRoot` newtype 只带来与运行期重复的提前校验并引入存在性误拒）、~27 生产调用点的破坏性代价与边际收益不成比例，与 ADR-0022/0024 同属「经评估决定不做」的处置记录
 
 ## 3. 文档约定
 
