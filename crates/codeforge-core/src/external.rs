@@ -298,6 +298,29 @@ fn source_path(uri: &str, root: &Path) -> Result<PathBuf, CoreError> {
             .map_err(|_| invalid("source URI escapes repository"))?
             .to_path_buf()
     } else {
+        // ADR-0025: the lexical `Component::Normal` check below already rejects
+        // `..`, absolute, empty and `:`/`\0` components, so the only way a
+        // relative URI escapes the repository is a symlinked/junction directory
+        // inside it. Resolve the deepest EXISTING ancestor of the joined
+        // candidate and require it to stay within `root`: `canonicalize`
+        // resolves any planted link and `strip_prefix` rejects a target outside
+        // the repository, while the walk-up stops at `root` (which always
+        // exists) so a non-existent leaf or intermediate directory is still
+        // tolerated as an identifier. The returned value stays the original
+        // relative `path`, not the canonical absolute form.
+        let mut candidate = root.join(&path);
+        let ancestor = loop {
+            if let Ok(canonical) = candidate.canonicalize() {
+                break canonical;
+            }
+            match candidate.parent() {
+                Some(parent) if parent != candidate => candidate = parent.to_path_buf(),
+                _ => break candidate,
+            }
+        };
+        ancestor
+            .strip_prefix(root)
+            .map_err(|_| invalid("source URI escapes repository through a linked ancestor"))?;
         path
     };
     if path.as_os_str().is_empty()
@@ -397,6 +420,79 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// ADR-0025: a relative SARIF source URI is only lexical-checked, so a
+    /// symlinked/junction directory inside the analyzed repository can redirect
+    /// it outside the root. `source_path` must resolve the deepest existing
+    /// ancestor and refuse the escape, while still tolerating a non-existent
+    /// leaf and an intra-root link.
+    #[test]
+    fn relative_source_uri_cannot_escape_through_a_linked_ancestor() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+
+        // A non-existent relative leaf must still import as an identifier.
+        assert!(
+            import_bytes(
+                &serde_json::to_vec(&fixture("src/a b.rs")).expect("json"),
+                root.path(),
+                Language::Rust
+            )
+            .is_ok(),
+            "a non-existent relative leaf must still import"
+        );
+
+        // An intra-root directory link must NOT be over-rejected.
+        let real = root.path().join("realdir");
+        std::fs::create_dir(&real).expect("realdir");
+        create_directory_link(&root.path().join("innklink"), &real);
+        assert!(
+            import_bytes(
+                &serde_json::to_vec(&fixture("innklink/file.rs")).expect("json"),
+                root.path(),
+                Language::Rust
+            )
+            .is_ok(),
+            "an intra-root linked ancestor must still import"
+        );
+
+        // A directory link that points outside the repository must be refused,
+        // whether or not the leaf exists (the deepest existing ancestor is the
+        // link target, which resolves outside root).
+        create_directory_link(&root.path().join("linkdir"), outside.path());
+        for uri in ["linkdir/secret.rs", "linkdir/nonexistent.rs", "linkdir"] {
+            assert!(
+                import_bytes(
+                    &serde_json::to_vec(&fixture(uri)).expect("json"),
+                    root.path(),
+                    Language::Rust
+                )
+                .is_err(),
+                "{uri} must not escape through a linked ancestor"
+            );
+        }
+    }
+
+    fn create_directory_link(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("mklink /J");
+            assert!(
+                status.success(),
+                "junction creation failed for {}; the test cannot pass vacuously",
+                link.display()
+            );
+        }
     }
 
     #[tokio::test]

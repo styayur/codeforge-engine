@@ -57,6 +57,7 @@
 - [adr/ADR-0022-publish-level-grading.md](adr/ADR-0022-publish-level-grading.md) — 网络发布动作为何须单独授权（`gh pr create`/`gh pr list` 由 `Execute` 提到 `Publish`）、收紧的落点为何是**次序**而不只是级别（`push_branch` 在 `gh pr create` 之前）、为何拒绝给 `CommandSpec` 加 `policy_level()` getter
 - [adr/ADR-0023-cli-inflight-cancellation.md](adr/ADR-0023-cli-inflight-cancellation.md) — CLI Ctrl-C 为何只接线已具备取消变体的 `verify`/`apply`（不谎称 `review`/`refactor`/`optimize`/`benchmark` 可取消）、取消为何映射为独立退出码 7 且置于 `verification`（2）分支之前、信号源为何抽象成可单测的 `cancel_token_on`、空工作区为何不触发取消（取消只在 `run_command` 子进程 spawn 前查 token）
 - [adr/ADR-0024-require-verification-contract.md](adr/ADR-0024-require-verification-contract.md) — `change_apply.require_verification` 的契约处置为何是**保留为约束门、非控制**（不删除——删除会把"请求不可用验证"从显式 `CF_VERIFY_UNAVAILABLE` 变成静默忽略；不实现为控制——`apply_preview` 只有无条件语法验证）、为何只补一条 schema `description` 而不改 wire 行为、`allow_review_required` 完全惰性为何另案
+- [adr/ADR-0025-sarif-relative-source-uri-link-ancestor.md](adr/ADR-0025-sarif-relative-source-uri-link-ancestor.md) — SARIF 相对源 URI 为何必须在导入点收口链接祖先逃逸（`source_path` 相对支此前只过词法 `Component::Normal`、不解析符号链接）、为何收口方式是「最深存在祖先 `canonicalize` + `strip_prefix(root)`」而非返回 canonical 绝对路径（会破坏相对标识契约与空 tempdir 下 `src/a b.rs` 的容忍）、为何本项是潜在/纵深防御而非在飞可利用（唯一磁盘读者 `read_source_within` 已被 PB-07c 加固）、以及导入门与下游读取之间残留的 TOCTOU 归 ADR-0010/0013
 
 ## 3. 文档约定
 
