@@ -55,6 +55,7 @@
 - [adr/ADR-0020-mcp-transaction-error-codes.md](adr/ADR-0020-mcp-transaction-error-codes.md) — 事务与并发路径的错误码分类为何不能让客户端分不清"按设计拒绝竞争"与"内部故障"、preview 与 apply 两入口为何共用同一映射、`CF_STALE_PREVIEW` 与 `CF_CHANGE_STALE_PREVIEW` 为何刻意不同码
 - [adr/ADR-0021-server-side-success-flow-acceptance.md](adr/ADR-0021-server-side-success-flow-acceptance.md) — 第一类程序化服务端成功路径验收为何不依赖真实大模型客户端、八场景与拒绝/恢复/取消路径的线级断言、`require_verification` 经实测为空操作而非"advertised 验证没跑"
 - [adr/ADR-0022-publish-level-grading.md](adr/ADR-0022-publish-level-grading.md) — 网络发布动作为何须单独授权（`gh pr create`/`gh pr list` 由 `Execute` 提到 `Publish`）、收紧的落点为何是**次序**而不只是级别（`push_branch` 在 `gh pr create` 之前）、为何拒绝给 `CommandSpec` 加 `policy_level()` getter
+- [adr/ADR-0023-cli-inflight-cancellation.md](adr/ADR-0023-cli-inflight-cancellation.md) — CLI Ctrl-C 为何只接线已具备取消变体的 `verify`/`apply`（不谎称 `review`/`refactor`/`optimize`/`benchmark` 可取消）、取消为何映射为独立退出码 7 且置于 `verification`（2）分支之前、信号源为何抽象成可单测的 `cancel_token_on`、空工作区为何不触发取消（取消只在 `run_command` 子进程 spawn 前查 token）
 
 ## 3. 文档约定
 
