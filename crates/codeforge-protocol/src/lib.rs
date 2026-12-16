@@ -2135,6 +2135,170 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timestamp_json_keeps_utc_and_grouped_fractional_precision() {
+        for (input, expected) in [
+            ("2026-12-16T12:34:56Z", "2026-12-16T12:34:56Z"),
+            ("2026-12-16T12:34:56.000000000Z", "2026-12-16T12:34:56Z"),
+            ("2026-12-16T12:34:56.1Z", "2026-12-16T12:34:56.100Z"),
+            ("2026-12-16T12:34:56.120000Z", "2026-12-16T12:34:56.120Z"),
+            ("2026-12-16T12:34:56.1234Z", "2026-12-16T12:34:56.123400Z"),
+            ("2026-12-16T12:34:56.123456Z", "2026-12-16T12:34:56.123456Z"),
+            (
+                "2026-12-16T12:34:56.1234567Z",
+                "2026-12-16T12:34:56.123456700Z",
+            ),
+            (
+                "2026-12-16T12:34:56.123456789Z",
+                "2026-12-16T12:34:56.123456789Z",
+            ),
+            (
+                "2026-12-16T12:34:56.000000001Z",
+                "2026-12-16T12:34:56.000000001Z",
+            ),
+            ("2026-12-16T12:34:56+00:00", "2026-12-16T12:34:56Z"),
+            ("2026-12-16T20:34:56+08:00", "2026-12-16T12:34:56Z"),
+            ("2026-12-16T07:34:56-05:00", "2026-12-16T12:34:56Z"),
+            ("2026-12-17T00:34:56+12:00", "2026-12-16T12:34:56Z"),
+            ("2016-12-31T23:59:60Z", "2016-12-31T23:59:60Z"),
+            ("2016-12-31T23:59:60.123000Z", "2016-12-31T23:59:60.123Z"),
+            ("-0001-01-01T00:00:00Z", "-0001-01-01T00:00:00Z"),
+            ("+10000-01-01T00:00:00Z", "+10000-01-01T00:00:00Z"),
+        ] {
+            let snapshot: ToolchainSnapshot = serde_json::from_value(serde_json::json!({
+                "captured_at": input, "entries": [],
+            }))
+            .expect("timestamp");
+            let value = serde_json::to_value(snapshot).expect("serialize");
+            assert_eq!(value["captured_at"], expected, "input: {input}");
+        }
+        for input in [
+            "not-a-date",
+            "2026-13-16T12:34:56Z",
+            "2026-12-16T12:34:56",
+            "2026-12-16T12:34:56+25:00",
+        ] {
+            assert!(
+                serde_json::from_value::<ToolchainSnapshot>(serde_json::json!({
+                    "captured_at": input, "entries": [],
+                }))
+                .is_err(),
+                "input: {input}"
+            );
+        }
+        for value in [
+            serde_json::json!({"entries": []}),
+            serde_json::json!({"captured_at": null, "entries": []}),
+        ] {
+            assert!(serde_json::from_value::<ToolchainSnapshot>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn baseline_timestamp_options_and_utc_normalization_are_stable() {
+        let mut value = serde_json::json!({
+            "fingerprint": "fixed", "rule_id": "TEST", "path": "src/main.rs",
+            "disposition": "accepted", "first_seen": "2026-12-16T20:34:56.12+08:00",
+        });
+        for last_reviewed in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("2026-12-16T07:34:56.1234-05:00")),
+        ] {
+            if let Some(timestamp) = last_reviewed {
+                value["last_reviewed"] = timestamp;
+            } else {
+                value
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("last_reviewed");
+            }
+            let entry: BaselineEntry = serde_json::from_value(value.clone()).expect("entry");
+            let baseline = BaselineFile {
+                schema_version: 1,
+                codeforge_version: "2.0.0-rc.4".to_owned(),
+                entries: vec![entry.clone()],
+            };
+            let wire = serde_json::to_value(baseline).expect("serialize");
+            assert_eq!(wire["entries"][0]["first_seen"], "2026-12-16T12:34:56.120Z");
+            if entry.last_reviewed.is_some() {
+                assert_eq!(
+                    wire["entries"][0]["last_reviewed"],
+                    "2026-12-16T12:34:56.123400Z"
+                );
+            } else {
+                assert!(wire["entries"][0].get("last_reviewed").is_none());
+            }
+        }
+        for field in ["first_seen", "last_reviewed"] {
+            let mut invalid = value.clone();
+            invalid[field] = serde_json::json!("invalid timestamp");
+            assert!(serde_json::from_value::<BaselineEntry>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn benchmark_timestamp_default_is_for_absence_not_null() {
+        let timing = TimingSummary::from_samples("ms", vec![1.0]);
+        let mut value = serde_json::json!({
+            "metric": "elapsed", "before": timing, "after": timing,
+            "delta_percent": 0.0, "environment": {},
+        });
+        let before = Utc::now();
+        let result: BenchmarkResult = serde_json::from_value(value.clone()).expect("default");
+        let after = Utc::now();
+        assert!((before..=after).contains(&result.timestamp));
+        value["timestamp"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<BenchmarkResult>(value.clone()).is_err());
+        value["timestamp"] = serde_json::json!("2026-12-16T20:34:56.1234567+08:00");
+        let result: BenchmarkResult = serde_json::from_value(value).expect("timestamp");
+        assert_eq!(
+            serde_json::to_value(result).expect("serialize")["timestamp"],
+            "2026-12-16T12:34:56.123456700Z"
+        );
+    }
+
+    #[test]
+    fn diagnostic_and_fleet_timestamps_share_json_but_not_cli_utc_spelling() {
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-12-16T20:34:56.1234+08:00")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        let diagnostic = Diagnostic::new(
+            "test",
+            Language::Rust,
+            "TEST",
+            Severity::Warning,
+            DiagnosticCategory::Correctness,
+            Confidence::High,
+            PathBuf::from("src/main.rs"),
+            SourceRange::new(0, 1, 1, 1, 1, 2).expect("range"),
+            "fixture",
+        );
+        let mut value = serde_json::to_value(diagnostic).expect("serialize");
+        assert!(value.get("reviewed_at").is_none());
+        value["reviewed_at"] = serde_json::Value::Null;
+        let diagnostic: Diagnostic = serde_json::from_value(value.clone()).expect("null review");
+        assert!(diagnostic.reviewed_at.is_none());
+        value["reviewed_at"] = serde_json::json!("2026-12-16T20:34:56.1234+08:00");
+        let diagnostic: Diagnostic = serde_json::from_value(value).expect("reviewed");
+        assert_eq!(
+            serde_json::to_value(diagnostic).expect("serialize")["reviewed_at"],
+            "2026-12-16T12:34:56.123400Z"
+        );
+        let mut fleet = FleetRunSummary::from_repositories(
+            "fixed",
+            "fixture",
+            timestamp,
+            PathBuf::from("report"),
+            Vec::new(),
+        );
+        fleet.finished_at = timestamp;
+        let value = serde_json::to_value(fleet).expect("serialize");
+        assert_eq!(value["started_at"], "2026-12-16T12:34:56.123400Z");
+        assert_eq!(value["finished_at"], "2026-12-16T12:34:56.123400Z");
+        assert_eq!(timestamp.to_rfc3339(), "2026-12-16T12:34:56.123400+00:00");
+    }
+
+    #[test]
     fn verification_categories_list_every_category_with_status() {
         let categories = VerificationResult::default().categories();
         for expected in EvidenceCategory::ALL {

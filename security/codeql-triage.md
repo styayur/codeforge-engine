@@ -105,22 +105,28 @@ consequences worth stating plainly:
 
 1. The query set, build mode and any path filter are **not reviewable** in a diff and
    can change without appearing in any PR.
-2. `build-mode: none` means CodeQL analysed Rust **without building it**. Pointer
-   provenance across the `glib`/`glib-sys` FFI boundary is exactly what a build-less
-   analysis resolves worst, which is consistent with all six pointer alerts landing in
-   vendored FFI wrappers and none in first-party code.
+2. `build-mode: none` does not invoke a full Rust build. It does not establish that
+   macros or build scripts were ignored: the current Rust extractor uses `rust-analyzer`
+   to compile and run `build.rs` and compile macro code. The old claim that this mode
+   explains the six pointer findings was an untested causal inference and is withdrawn.
 
-The remedy is a configuration change, not an ignore list. Options, in order of
-preference:
+**Documentation correction, 2026-12-16:** the [official build-mode reference](https://docs.github.com/en/code-security/reference/code-scanning/codeql/build-options-for-compiled-languages#building-rust)
+only supports `none` for Rust. The previous recommendation of `build-mode: default`
+was invalid; neither `manual` nor `autobuild` is a supported Rust replacement.
 
-- Add a version-controlled CodeQL workflow that builds the Rust workspace for real
-  (`build-mode: default`) and records, in the workflow file, an explicit decision about
-  whether `vendor/**` is in scope.
-- If `vendor/**` is excluded, the exclusion must be justified **in the workflow** by the
-  reachability fact in §2 plus the existing `glib-security.yml` provenance checks — not
-  by a bare path filter added to make the run green.
+The repository-side engineering path is to make the query scope and extractor setup
+reviewable, not to add an ignore list:
+
+- Use supported `build-mode: none` in any future version-controlled Rust CodeQL
+  workflow. Record the toolchain, target platform and an explicit `vendor/**` scope.
+  Keep the real Cargo build/tests as separate verification; a green build does not
+  turn CodeQL extraction into a traced manual-build database.
+- Include the Linux desktop dependency environment when evaluating the vendored GLib
+  path. Windows-only reachability does not establish Linux extraction coverage.
+- Do not add `vendor/**` exclusions merely to make the run green; any scope change
+  requires a documented reachability and provenance justification.
 - Do **not** add CodeQL ignores, and do not re-open or re-dismiss the seven alerts to
-  change a status colour.
+  change a status colour. Changing GitHub default setup remains a separate remote action.
 
 ## 6. Decision items (need the repository owner)
 

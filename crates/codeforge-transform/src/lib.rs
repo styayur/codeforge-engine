@@ -533,6 +533,132 @@ mod tests {
         Confidence, DiagnosticCategory, FileEdit, Language, Severity, SourceRange,
     };
 
+    const TIMESTAMP_HISTORY_JSON: &str = concat!(
+        r#"{"id":"00000000-0000-4000-8000-000000000001","created_at":"2026-12-16T12:34:56.123456789Z","title":"timestamp fixture","#,
+        r#""patch":{"id":"patch-fixed","transformation_ids":[],"files":[],"additions":0,"deletions":0},"#,
+        r#""verification":{"syntax":{"status":"not_run"},"typecheck":{"status":"not_run"},"build":{"status":"not_run"},"#,
+        r#""tests":{"status":"not_run"},"fuzz":{"status":"not_run"},"differential":{"status":"not_run"},"#,
+        r#""equivalence":{"status":"not_run"},"benchmark":{"status":"not_run"}},"benchmarks":[{"metric":"elapsed","#,
+        r#""before":{"unit":"ms","samples":[1.0],"mean":1.0,"median":1.0,"variance":0.0,"stddev":0.0,"p95":1.0,"min":1.0,"max":1.0},"#,
+        r#""after":{"unit":"ms","samples":[1.0],"mean":1.0,"median":1.0,"variance":0.0,"stddev":0.0,"p95":1.0,"min":1.0,"max":1.0},"#,
+        r#""delta_percent":0.0,"warmup":1,"samples":5,"command":null,"environment":{},"timestamp":"2026-12-16T12:34:56.120Z"}],"files":[]}"#,
+    );
+    const TIMESTAMP_HISTORY_SHA256: &str =
+        "23f13b88b6b615c7365f986de95b80d98844104c53376897a10e6afe43150b70";
+
+    #[test]
+    fn history_timestamp_canonical_bytes_and_integrity_are_stable() {
+        let mut record: TransactionRecord =
+            serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
+        assert_eq!(
+            serde_json::to_string(&record).expect("canonical"),
+            TIMESTAMP_HISTORY_JSON
+        );
+        assert_eq!(
+            integrity_of(&record).expect("integrity"),
+            TIMESTAMP_HISTORY_SHA256
+        );
+        record.integrity = Some(TIMESTAMP_HISTORY_SHA256.to_owned());
+        assert_eq!(
+            integrity_of(&record).expect("integrity"),
+            TIMESTAMP_HISTORY_SHA256
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        manager.write_history(&record).expect("write");
+        let loaded = manager.load_history(&record.id).expect("load");
+        assert_eq!(loaded.integrity, record.integrity);
+        assert_eq!(loaded.created_at, record.created_at);
+        assert_eq!(
+            loaded.benchmarks[0].timestamp,
+            record.benchmarks[0].timestamp
+        );
+    }
+
+    #[test]
+    fn history_timestamp_equivalent_spellings_preserve_integrity() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        fs::create_dir_all(manager.history_dir()).expect("history");
+        let mut value: serde_json::Value =
+            serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
+        value["integrity"] = serde_json::json!(TIMESTAMP_HISTORY_SHA256);
+        let id = value["id"].as_str().expect("id").to_owned();
+        for timestamp in [
+            "2026-12-16T12:34:56.123456789+00:00",
+            "2026-12-16T20:34:56.123456789+08:00",
+            "2026-12-16T07:34:56.123456789-05:00",
+        ] {
+            value["created_at"] = serde_json::json!(timestamp);
+            value["benchmarks"][0]["timestamp"] = serde_json::json!("2026-12-16T12:34:56.12Z");
+            fs::write(
+                manager.history_path(&id),
+                serde_json::to_vec(&value).expect("json"),
+            )
+            .expect("write");
+            let record = manager.load_history(&id).expect("equivalent instant");
+            assert_eq!(
+                integrity_of(&record).expect("integrity"),
+                TIMESTAMP_HISTORY_SHA256
+            );
+            assert_eq!(manager.history().expect("history").len(), 1);
+        }
+        let sentinel = temp.path().join("untouched.txt");
+        fs::write(&sentinel, b"unchanged").expect("sentinel");
+        for field in ["created_at", "benchmark"] {
+            let mut tampered = value.clone();
+            if field == "created_at" {
+                tampered["created_at"] = serde_json::json!("2026-12-16T12:34:56.123456790Z");
+            } else {
+                tampered["benchmarks"][0]["timestamp"] =
+                    serde_json::json!("2026-12-16T12:34:56.120000001Z");
+            }
+            fs::write(
+                manager.history_path(&id),
+                serde_json::to_vec(&tampered).expect("json"),
+            )
+            .expect("tamper");
+            assert!(matches!(
+                manager.load_history(&id),
+                Err(TransformError::CorruptTransaction(_))
+            ));
+            assert!(matches!(
+                manager.undo(&id),
+                Err(TransformError::CorruptTransaction(_))
+            ));
+            assert!(manager.history().expect("history").is_empty());
+            assert_eq!(fs::read(&sentinel).expect("sentinel"), b"unchanged");
+            assert!(manager.history_path(&id).exists());
+        }
+    }
+
+    #[test]
+    fn legacy_history_timestamps_remain_unverified_and_sort_by_nanoseconds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let earlier: TransactionRecord =
+            serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
+        let mut later = earlier.clone();
+        later.id = "00000000-0000-4000-8000-000000000002".to_owned();
+        later.created_at = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:34:56.123456790Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        manager.write_history(&later).expect("later");
+        manager.write_history(&earlier).expect("earlier");
+        assert!(
+            manager
+                .load_history(&earlier.id)
+                .expect("legacy")
+                .integrity
+                .is_none()
+        );
+        let history = manager.history().expect("history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].id, later.id);
+        assert_eq!(history[1].id, earlier.id);
+        assert!(history.iter().all(|record| record.integrity.is_none()));
+    }
+
     #[test]
     fn apply_and_undo_restore_original() {
         let temp = tempfile::tempdir().expect("tempdir");

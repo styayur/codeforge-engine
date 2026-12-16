@@ -968,6 +968,116 @@ mod tests {
     }
 
     #[test]
+    fn baseline_timestamp_load_save_preserves_precision_and_entry_order() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let input = temp.path().join("input.json");
+        let output = temp.path().join("output.json");
+        let entries = [
+            (
+                "later",
+                "2026-12-16T20:34:56.123456789+08:00",
+                Some("2026-12-16T07:34:56.1234-05:00"),
+            ),
+            ("earlier", "2026-12-16T12:34:56.12Z", None),
+            ("middle", "2026-12-16T12:34:56.123456Z", None),
+        ]
+        .map(|(fingerprint, first_seen, last_reviewed)| {
+            serde_json::json!({
+                "fingerprint": fingerprint, "rule_id": "TEST", "path": "src/main.rs",
+                "disposition": "accepted", "reason": "reviewed fixture",
+                "first_seen": first_seen, "last_reviewed": last_reviewed,
+            })
+        });
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1, "codeforge_version": "1.1.1", "entries": entries,
+        }))
+        .expect("json");
+        std::fs::write(&input, &bytes).expect("input");
+        let store = BaselineStore::load(&input).expect("load");
+        store.save(&output).expect("save");
+        assert_eq!(std::fs::read(&input).expect("original"), bytes);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&output).expect("output")).expect("json");
+        assert_eq!(saved["codeforge_version"], "1.1.1");
+        assert_eq!(
+            saved["entries"][0]["first_seen"],
+            "2026-12-16T12:34:56.123456789Z"
+        );
+        assert_eq!(
+            saved["entries"][0]["last_reviewed"],
+            "2026-12-16T12:34:56.123400Z"
+        );
+        assert_eq!(
+            saved["entries"][1]["first_seen"],
+            "2026-12-16T12:34:56.120Z"
+        );
+        assert_eq!(
+            saved["entries"][2]["first_seen"],
+            "2026-12-16T12:34:56.123456Z"
+        );
+        assert!(saved["entries"][1].get("last_reviewed").is_none());
+        assert!(saved["entries"][2].get("last_reviewed").is_none());
+        let reloaded = BaselineStore::load(&output).expect("reload");
+        assert_eq!(reloaded.file(), store.file());
+        assert_eq!(
+            reloaded
+                .entries()
+                .iter()
+                .map(|entry| entry.fingerprint.as_str())
+                .collect::<Vec<_>>(),
+            ["later", "earlier", "middle"]
+        );
+    }
+
+    #[test]
+    fn legacy_baseline_timestamps_normalize_or_use_a_bounded_default() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (position, (input, expected)) in [
+            (None, None),
+            (Some(serde_json::Value::Null), None),
+            (Some(serde_json::json!("invalid timestamp")), None),
+            (
+                Some(serde_json::json!("2026-12-16T20:34:56.1234567+08:00")),
+                Some("2026-12-16T12:34:56.123456700Z"),
+            ),
+            (
+                Some(serde_json::json!("2016-12-31T23:59:60.12Z")),
+                Some("2016-12-31T23:59:60.120Z"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = temp.path().join(format!("legacy-{position}.json"));
+            let mut entry = serde_json::json!({
+                "rule_id": "TEST", "file": "src/main.rs", "fingerprint": "fixed",
+                "classification": "accepted", "reason": "reviewed fixture",
+            });
+            if let Some(timestamp) = input {
+                entry["accepted_at"] = timestamp;
+            }
+            let bytes = serde_json::to_vec(&vec![entry]).expect("json");
+            std::fs::write(&path, &bytes).expect("legacy");
+            let before = Utc::now();
+            let (store, report) = BaselineStore::migrate_legacy(&path).expect("migrate");
+            let after = Utc::now();
+            assert_eq!(report.imported, 1);
+            assert!(report.errors.is_empty());
+            let entry = &store.entries()[0];
+            assert!(entry.last_reviewed.is_none());
+            if let Some(timestamp) = expected {
+                assert_eq!(
+                    serde_json::to_value(entry).expect("serialize")["first_seen"],
+                    timestamp
+                );
+            } else {
+                assert!((before..=after).contains(&entry.first_seen));
+            }
+            assert_eq!(std::fs::read(&path).expect("original"), bytes);
+        }
+    }
+
+    #[test]
     fn migration_skips_tool_gaps_and_requires_reasons() {
         let temp = tempfile::tempdir().expect("tempdir");
         let legacy = temp.path().join("legacy.json");
