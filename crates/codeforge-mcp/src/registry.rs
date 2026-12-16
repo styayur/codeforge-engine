@@ -54,6 +54,52 @@ fn root_property() -> Value {
     json!({ "type": "string", "description": "Workspace root directory (absolute path); re-validated on every call." })
 }
 
+/// The two preview sources `change_preview` accepts, mirroring the dispatch in
+/// `tools.rs::change_preview`. An empty schema here leaves a client to guess the
+/// discriminator and its payload, so the variants are spelled out instead.
+fn preview_source_property() -> Value {
+    json!({
+        "type": "object",
+        "description": "The change to preview. Either a rule fix produced by an analyzer, or explicit text edits.",
+        "oneOf": [
+            {
+                "type": "object",
+                "required": ["kind", "rule_id", "path", "fix_index"],
+                "properties": {
+                    "kind": { "const": "rule_fix" },
+                    "rule_id": { "type": "string", "description": "Analyzer rule identifier." },
+                    "path": { "type": "string", "description": "Repository-relative path to the file the rule fixes." },
+                    "fix_index": { "type": "integer", "minimum": 0, "description": "Index into the rule's fix list." },
+                },
+                "additionalProperties": false,
+            },
+            {
+                "type": "object",
+                "required": ["kind", "edits"],
+                "properties": {
+                    "kind": { "const": "edits" },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "replacement"],
+                            "properties": {
+                                "path": { "type": "string", "description": "Repository-relative path to the file." },
+                                "replacement": { "type": "string", "description": "Text that replaces the range." },
+                                "start_byte": { "type": "integer", "minimum": 0, "description": "Byte offset where the range starts; omit with end_byte to replace the whole file." },
+                                "end_byte": { "type": "integer", "minimum": 0, "description": "Byte offset where the range ends." },
+                            },
+                            "additionalProperties": false,
+                        },
+                    },
+                },
+                "additionalProperties": false,
+            },
+        ],
+    })
+}
+
 fn strings_property(description: &str) -> Value {
     json!({ "type": "array", "items": { "type": "string" }, "description": description })
 }
@@ -179,7 +225,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
-                    "source": {},
+                    "source": preview_source_property(),
                     "max_diff_bytes": { "type": "integer", "minimum": 1 },
                 }),
                 &["root", "source"],
@@ -192,9 +238,24 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
-                    "preview_id": { "type": "string" },
-                    "patch": {},
-                    "expected_before_hashes": { "type": "array", "items": { "type": "object" } },
+                    "preview_id": { "type": "string", "description": "Handle returned by change_preview; preferred over patch." },
+                    "patch": {
+                        "type": "string",
+                        "description": "Unified diff text. Accepted only when preview_id is absent, so a caller cannot apply a patch it never previewed.",
+                    },
+                    "expected_before_hashes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "hash"],
+                            "properties": {
+                                "path": { "type": "string" },
+                                "hash": { "type": "string" },
+                            },
+                            "additionalProperties": false,
+                        },
+                        "description": "Before-hashes the caller expects; a mismatch rejects the change instead of overwriting.",
+                    },
                     "allow_review_required": { "type": "boolean" },
                     "require_verification": { "type": "array", "items": { "type": "string" } },
                 }),
@@ -235,7 +296,14 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                 json!({
                     "root": root_property(),
                     "format": { "type": "string", "enum": ["json", "sarif", "markdown"] },
-                    "destination": {},
+                    "destination": {
+                        "type": "object",
+                        "description": "Where the bundle goes. `inline` (the default) returns it in the response and needs Read; `path` writes under `.codeforge/evidence/` and needs Write.",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["inline", "path"] },
+                        },
+                        "additionalProperties": false,
+                    },
                     "correlation": {
                         "type": "object",
                         "description": "Optional self-reported ids (preview_id, transaction_id, plan_hash). Checked against the server-side ledger for this request; anything the ledger cannot back is rejected with CF_EVIDENCE_CORRELATION.",
@@ -297,5 +365,108 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    /// Every advertised property must carry a type or a combinator. An empty
+    /// schema object passes JSON Schema but tells a client nothing, and a real
+    /// agent then guesses the discriminator: against Codex CLI 0.174.0 a single
+    /// `change_preview` call cost 20 rejected `source.kind` values before one
+    /// landed, because `source` was advertised as `{}`.
+    #[test]
+    fn no_advertised_property_is_an_empty_schema() {
+        fn describes_a_schema(value: &Value) -> bool {
+            value.get("type").is_some()
+                || value.get("const").is_some()
+                || value.get("enum").is_some()
+                || value.get("oneOf").is_some()
+                || value.get("anyOf").is_some()
+                || value.get("allOf").is_some()
+        }
+
+        fn walk(path: &str, value: &Value) {
+            match value {
+                Value::Object(map) => {
+                    assert!(
+                        describes_a_schema(value),
+                        "{path} is an empty schema object and carries no contract"
+                    );
+                    for (key, entry) in map {
+                        // `properties`, `items` and `additionalProperties` are
+                        // containers whose children are schemas, so the container
+                        // itself is not checked -- only what it holds.
+                        match key.as_str() {
+                            "properties" | "definitions" | "$defs" => {
+                                if let Some(entries) = entry.as_object() {
+                                    for (name, child) in entries {
+                                        walk(&format!("{path}.{key}.{name}"), child);
+                                    }
+                                }
+                            }
+                            "items" | "additionalProperties" => {
+                                walk(&format!("{path}.{key}"), entry)
+                            }
+                            _ => walk(&format!("{path}.{key}"), entry),
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        walk(&format!("{path}[{index}]"), item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for tool in tool_definitions() {
+            let properties = tool.input_schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{} must advertise properties", tool.name));
+            for (name, property) in properties {
+                walk(&format!("{}.properties.{name}", tool.name), property);
+            }
+            let variants = tool.input_schema["properties"]["source"]["oneOf"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for (index, variant) in variants.iter().enumerate() {
+                walk(&format!("{}.source.oneOf[{index}]", tool.name), variant);
+            }
+        }
+    }
+
+    /// Pins the discriminator a client must discover on its own: the two preview
+    /// sources the dispatcher in `tools.rs::change_preview` actually accepts.
+    #[test]
+    fn change_preview_advertises_both_source_variants() {
+        let preview = tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "change_preview")
+            .expect("change_preview");
+        let variants = preview.input_schema["properties"]["source"]["oneOf"]
+            .as_array()
+            .expect("source must be a oneOf of the two accepted shapes");
+        assert_eq!(
+            variants.len(),
+            2,
+            "exactly two preview sources are accepted"
+        );
+        let kinds = variants
+            .iter()
+            .map(|variant| {
+                variant["properties"]["kind"]
+                    .get("const")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, vec!["rule_fix".to_owned(), "edits".to_owned()]);
+        assert!(
+            variants[1]["properties"]["edits"]["items"]["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|entry| entry == "path")
+                    && required.iter().any(|entry| entry == "replacement")),
+            "an edit must declare path and replacement as required"
+        );
     }
 }

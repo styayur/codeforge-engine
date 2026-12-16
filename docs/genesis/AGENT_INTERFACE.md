@@ -96,7 +96,9 @@
 
 ## 4. 首批 12 个工具
 
-> Schema 使用 JSON Schema 2020-12，由 Rust 类型经 `schemars` 生成；下表为设计约束，非最终字段全集。
+> Schema 使用 JSON Schema 2020-12；下表为设计约束，非最终字段全集。
+>
+> **广告面必须自足**：`tools/list` 里每个工具的 `inputSchema` 是客户端唯一能看到的契约，因此其中**不允许出现空 schema 对象**（`{}`）。空对象在 JSON Schema 下合法，却不对客户端传达任何字段，真实 Agent 只能靠猜判别符：对 Codex CLI 0.174.0 实测一次 `change_preview` 调用花了 20 次被拒的 `source.kind` 猜测才命中，因为 `source` 当时广告为 `{}`。该约束由 `registry::tests::no_advertised_property_is_an_empty_schema` 钉住；已修正的三处是 `change_preview.source`（`rule_fix` / `edits` 两个变体）、`change_apply.patch`、`evidence_export.destination`（`inline` / `path`）。
 
 ### 4.1 `project_inspect`
 
@@ -392,7 +394,7 @@ MCP 约束（已验证，见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md)）：
 
 ## 8. 未验证事项
 
-- 所有 Schema 尚未实现，未做往返校验。
+- 输入 Schema 已按工具手写并随 `tools/list` 广告（`registry.rs::tool_definitions`），但**未做往返校验**：没有客户端把广告 Schema 与真实调用做对照测试，也没有 Schema 与解析代码的一致性测试（`source.kind` 的判别符在 `tools.rs::change_preview` 与 Schema 里各写一份）。
 - 未验证 MCP 客户端对 12 个工具的 `outputSchema` 校验行为。
 - 未验证 MRTR 审批流在主流宿主上的可用性。
 - 未验证 `deadline_ms` 与 MCP 客户端超时的交互。
