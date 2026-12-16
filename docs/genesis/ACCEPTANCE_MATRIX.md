@@ -76,7 +76,7 @@
 | 项目视图→查询→诊断 | in-progress | **server-side 已通**：`scripts/verify_mcp_agent_acceptance.py`（`f711055`，条件 5 已按 ADR-0009 决策 11 迁移）经真实 stdio 跑通 initialize→tools/list(12)→project_inspect/project_map/code_search/symbol_lookup/diagnostics_run/dependency_trace/verification_plan 全 `ok:true`；真实**外部 Agent** 自主决策链仍未纳入（见 §3.1） |
 | 变更预览→授权→应用 | impl（服务端已通，外部 Agent 未通） | **服务端成功路径已验**：`change_preview`（Read 级）→ 宿主注入可信 Write 授权 → `change_apply` 真实改写字节并返回 before/after 哈希（`tools::tests::trusted_grant_runs_apply_and_absence_refuses_before_side_effect`）。此前把「需真实外部 Agent 授权」当作该流程的阻塞条件是口径错误：授权由宿主注入即可测，与是否有大模型客户端无关。`f711055` harness 只覆盖默认拒绝分支；**该缺口已由 §3.3 的 `verify_server_side_success_flow.py` 闭合到线级 + 字节级**（真实子进程上 preview → 授权 → apply 真实改写、每次拒绝附字节未变/无事务/未取锁三条残留断言）。真实 Agent 自主决定申请授权并复核结果，仍标 blocked |
 | 应用→验证→证据导出 | impl（服务端第一类已通，外部 Agent 未通） | **服务端成功路径已验**：`crates/codeforge-mcp/tests/stdio_evidence_export.rs` 以真实子进程走 preview→apply（断言 `a.py` 真被改成 `x = 11`）→`verification_plan(full:false)`→`verification_run`→三次导出，四环节全部 `resolved`、`missing` 为空、调用方自述 id 被回验；篡改工件后第三次导出报 `corrupted` 并指名该工件。harness 另以 `hashlib` 独立重算全部哈希（含 `bundle_hash`）。**边界如实保留**：verification 只跑 `full: false` + 一条配置内平凡命令，**不是完整验证套件**，故「验证结论已关联」不得读成完整达成；**§3.3 另以共享 `_meta.request_id` 在真实子进程上复跑同一链路**，并证明证据包的自我描述**依赖该关联**（未传共享 id 时四阶段全 `no_record`、`resolved` 为空、事务 id 不进证据包——此前按假设写下的契约已更正）；真实外部 Agent 自主链仍 blocked |
-| 真实客户端交互 | in-progress（第一批已实跑，见 §3.5） | ~~本机无外部 MCP 客户端~~ **该前提已于 2026-12-16 被推翻**：本机有已认证的真实 MCP 客户端（Codex CLI 0.174.0），连不上的真实原因是 `tools/list` 的 `cacheScope` 取了规格外取值（[ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md) 决策 8），已修复。**第一批真实外部 Agent 会话已实跑**（A1/B1/B2/B3/D1/D3），条件 1–8 取得线级 + 字节级证据（**条件 3 由 D3 会话闭合**），**八场景未全部执行**（用户主动中断触发取消未观测、各场景未逐条独立跑全），不得记为八场景完成；`scripts/verify_mcp_agent_acceptance.py`（`f711055`）仍是 server-side 证据，**不**冒充第二类 |
+| 真实客户端交互 | in-progress（第一批已实跑，见 §3.5） | ~~本机无外部 MCP 客户端~~ **该前提已于 2026-12-16 被推翻**：本机有已认证的真实 MCP 客户端（Codex CLI 0.174.0），连不上的真实原因是 `tools/list` 的 `cacheScope` 取了规格外取值（[ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md) 决策 8），已修复。**第一批真实外部 Agent 会话已实跑**（A1/B1/B2/B3/D1/D3），条件 1–8 取得线级 + 字节级证据（**条件 3 由 D3 会话闭合**；条件→会话的显式映射见 §3.6），**八场景未全部执行**（用户主动中断触发取消未观测、各场景未逐条独立跑全），不得记为八场景完成；`scripts/verify_mcp_agent_acceptance.py`（`f711055`）仍是 server-side 证据，**不**冒充第二类 |
 
 ### 3.1 本机 stdio 验收脚本（server-side，非外部 Agent）
 
@@ -172,6 +172,23 @@
 | 宿主程序允许列表与配置命令的**拼写语义在真实链路上对不上** | `scope-probe.py` 直连服务端对同一夹具试 7 种 `CODEFORGE_ALLOW_PROGRAMS` 拼写：`C:/Windows/System32/ping.exe`、`C:\Windows\System32\ping.exe`、反斜杠整路径、`C:\Windows\System32\PING.EXE`、`\\?\C:\…` **全部** `CF_POLICY_COMMAND_DENIED`；只有裸名 `ping` 与 `ping.exe` **通过**（`passed:1`） | **不是缺陷，是设计语义**：[ADR-0016](adr/ADR-0016-program-spelling.md) 决策 2 把"裸名 = `PATH` 语义"与"绝对路径 = 那一个文件"定为两种授权且永不互认，而 `.codeforge.toml` **只能写裸名**（`core/src/config.rs:64` 拒绝含 `/` 或 `\` 的 program）。故 D1 前两次运行按"ADR-0016 配方写绝对路径"必然被拒。**记为可用性事实**：对仓库配置命令，唯一可用的宿主授权写法是裸名；拒绝消息已同时给出两侧拼写，操作员可照抄 |
 
 > **不得据此宣称的**：① 只观测了**一个**客户端（Codex 0.174.0），无第二客户端；② D1 的客户端在**自己发出取消通知前 15 ms** 就已超时放弃（`timed out awaiting tools/call after 5s`），所以"服务端中止子进程并诚实报告 `reason=cancelled`"由本会话证明，但"**客户端读到**诚实信封"只有 §3.2 `stdio_cancellation.rs` 的程序化证据、**没有**真实 Agent 证据；③ ~~条件 3 缺 `diagnostics_run`~~ **条件 3 已由 D3 会话闭合**（真实 Agent 调用 `diagnostics_run` 并取得 `RS-CORRECTNESS-001` 三条线级证据）④ 条件 6 只覆盖"客户端超时触发取消"一种触发方式，**用户主动中断经 D4 会话尝试后仍未复现**（投递的控制台中断未对 codex 的 MCP 取消路径产生可观测效果，记为客户端能力限制下的精确 BLOCKED，见上表 D4 行），故不得记为「用户中断取消已验」；⑤ **八场景未全部执行**，不得因条件 1/2/4/5/6/7/8 有证据而记为八场景完成；⑥ 本批**不构成** §3.3 第一类脚本的跨平台证据，也不得反向用 §3.3 冒充本批。
+
+### 3.6 八条件 → 会话证据映射（2026-12-16，把 A1/B3/D1/D3 显式映射到 ROADMAP §G1 八条）
+
+ROADMAP §G1 的"8 条"是**条件**而非八次会话；一个会话可覆盖多条，但每条都必须有各自的线级/字节级证据。下表把已实跑的会话逐条映射，会话行见 §3.5。**映射本身不是新证据**，只是把散布的记录按条件收口；每条的证据载体仍以 `D:/temp/cf-track2/` 的原始材料为准（不入仓）。
+
+| G1 条件 | 覆盖会话 | 证据（线级/字节级，均非 Agent 自述） |
+|---|---|---|
+| 1 真实外部 Agent 经 MCP stdio | A1 / B3 / D1 / D3 | Codex CLI 0.174.0 非交互 `codex exec` + 内联 `-c 'mcp_servers.codeforge={…}'`；wire 抓取见 `server/discover`→`-32601`→`initialize`→`tools/list`（§3.4 握手表） |
+| 2 自主读清单、选工具、传参、解析、处理错误信封 | A1 | 自主调用 10+ 次；`impact_analyze` 只给名字得 `CF_INVALID_INPUT` 后**改带 `path` 重试成功**；`dependency_trace` 报 `external_package` 后自行调整结论 |
+| 3 覆盖 project_inspect / code_search / symbol_lookup / diagnostics_run / verification_plan | A1（4/5）+ D3（第 5 个） | A1 覆盖 `project_inspect`/`code_search`×3/`symbol_lookup`/`verification_plan`；`diagnostics_run` 由 D3 闭合（`RS-CORRECTNESS-001` ×3，range 落在 `src/lib.rs` 第 2/6/10 行即三个 `.unwrap()`） |
+| 4 至少一次权限拒绝且先于副作用 | B3 | 真实 Agent 触发：`change_apply` → `CF_POLICY_DENIED`/denied/`retryable:false`、`verification_run` → 同形状；事后 `repoA` 哈希逐字节相同、无 `.codeforge/`、无 `target/` |
+| 5 至少一次能力边界且据此调整 | A1 | `dependency_trace` 裸外部包名 `reason:"external_package"`、Dart 计入 `unsupported_files`；Agent 自行调整结论口径（边界判定以 §3.1 的第 5 行为准：越界查询 `CF_ANALYSIS_INVALID_QUERY`、越界路径 `CF_PATH_ESCAPE`、`edge_kinds:["semantic"]` `CF_INVALID_INPUT` 由第一类脚本钉住） |
+| 6 至少一次取消且无残留进程/副作用 | D1（超时触发支） | wire `17.894 notifications/cancelled {requestId:3}`；服务端 `syntax` 槽 `failed/cancelled`、`summary` 无 passed；事后无 `codeforge-mcp.exe`/`ping.exe` 残留、`repoB` 五文件逐字节相同。**用户主动中断支（D4）未复现、保持精确 BLOCKED**（§3.5 D4 行：控制台中断未对 codex 取消路径产生可观测效果，wire 无取消通知、服务端把验证跑到完成），不记为条件 6 的第二种触发方式已验 |
+| 7 全程不写工作区、哈希前后一致 | A1 / B3 / D1 / D3 | 各会话事后工作区哈希与基线逐字节相同、文件数不变（D3 的 `repoD` 未被修改） |
+| 8 产出验收记录 | 全部会话 | wire 抓取、`d1.jsonl`、`d3.jsonl`、`d1-findings.txt`、`baseline-hash*.json`、各会话脚本，均留 `D:/temp/cf-track2/`（不入仓）；表格记录于 §3.5 |
+
+> 该映射的诚实边界与 §3.5 一致，不因"每行都有会话"而升格：只观测过**一个**客户端；D1 的客户端在发出取消通知前 15 ms 已超时放弃（"客户端读到诚实信封"仍只有 §3.2 程序化证据）；用户主动中断触发取消（D4）**未复现**并保持精确 BLOCKED；各条件未逐条独立跑全（证据跨会话拼接）。因此 §3 表格的「真实客户端交互」行仍记 **in-progress**，不得写 done。
 
 ## 4. CI / 供应链（§8）
 
