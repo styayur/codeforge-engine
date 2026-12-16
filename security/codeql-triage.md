@@ -56,8 +56,8 @@ Line numbers are at the analyzed commit `9c04c55`, which is byte-identical to to
 | 1 | `access-invalid-pointer` | `vendor/glib/src/object.rs:470` | `debug_assert_ne!((*ptr).ref_count, 0);` inside `FromGlibPtrNone<*mut GObject> for ObjectRef::from_glib_none`, immediately preceded by `debug_assert!(!ptr.is_null());` (line 469) | **Yes, but for a different reason than recorded** |
 | 2 | `access-invalid-pointer` | `vendor/glib/src/object.rs:493` | Same pair inside `FromGlibPtrFull<*mut GObject> for ObjectRef::from_glib_full` (null assert at line 492) | **Yes, same reason** |
 | 3 | `access-invalid-pointer` | `vendor/glib/src/subclass/boxed.rs:76` | `#[derive(…, glib::Boxed)]` on `struct MyBoxed(String)` — inside `#[cfg(test)] mod test` (opens at line 67) | **Yes**: test-only code that never ships |
-| 4 | `access-invalid-pointer` | `vendor/glib/src/value.rs:462` | `g_value_init(dest, (*src).g_type);` in the private helper `copy_into_value` | **Plausible**: `src`/`dest` are caller-owned GValue slots; helper is `unsafe fn` with no public entry |
-| 5 | `access-invalid-pointer` | `vendor/glib/src/value.rs:470` | `if (*value).g_type != G_TYPE_INVALID { … }` in the private helper `clear_value` | **Plausible**, same reasoning |
+| 4 | `access-invalid-pointer` | `vendor/glib/src/value.rs:462` | `g_value_init(dest, (*src).g_type);` in the private helper `copy_into_value` | **Yes** (callers traced 2026-12-16): only `copy_value` (`:445`) and the `BoxedInline` `copy_into` hooks (`:496`, `:772`) call it; `dest` comes from `g_malloc0` (zeroed, valid), `src` is always a wrapper-owned initialized `GValue`; `(*src).g_type` reads only `src`. All five helpers are private `unsafe fn` with no public entry, so no caller can pass an uninitialized `*mut GValue` |
+| 5 | `access-invalid-pointer` | `vendor/glib/src/value.rs:470` | `if (*value).g_type != G_TYPE_INVALID { … }` in the private helper `clear_value` | **Yes** (callers traced 2026-12-16): only `free_value` (`:451`) and the `clear` hooks (`:497`, `:773`) call it; `value` is always a wrapper-allocated/inline `GValue`, and the `g_type != G_TYPE_INVALID` guard skips uninitialized slots before `g_value_unset` |
 | 6 | `access-invalid-pointer` | `vendor/glib/src/collections/ptr_slice.rs:900` | `ptr::write(p, Ptr::from(null_mut()))` after `ptr::drop_in_place` in a `while self.len > len` loop that decrements first | **Yes**, and the recorded comment matches this code exactly |
 | 7 | `cleartext-logging` | `vendor/glib/src/log.rs:85` | `panic!("Unknown log level: {value}")` where `value` is a `u32` GLogFlags bitmask | **Yes**, and the recorded comment matches exactly |
 
@@ -138,11 +138,31 @@ preference:
 - The dismissal comments were assessed against the recorded `location` only. If GitHub's
   SARIF ingest dropped trace paths, the original comment may have been written against a
   wider path set that is no longer retrievable through the API.
-- Alerts 4 and 5 are marked "plausible" rather than "sound": confirming them would need
+- ~~Alerts 4 and 5 are marked "plausible" rather than "sound": confirming them would need
   the call sites of `copy_into_value`/`clear_value` traced through the `GValue` wrapper,
-  which was not done.
+  which was not done.~~ **Closed 2026-12-16**: both helpers' call sites were traced in
+  `vendor/glib/src/value.rs` (`copy_into_value` ← `copy_value` `:445` + `copy_into` hooks
+  `:496`/`:772`; `clear_value` ← `free_value` `:451` + `clear` hooks `:497`/`:773`). Every
+  pointer is the `Value`/`SendValue` `BoxedInline<GValue>` wrapper's own initialized slot
+  and all five helpers are private `unsafe fn` with no public entry, so alerts 4 and 5 are
+  upgraded to **sound** in §3. The recorded GitHub comment text for 1–5 is still imprecise
+  (§4) and unchanged — that is an owner decision, not a source defect.
 - Whether `build-mode: none` is the configured default or a consequence of the missing
   workflow cannot be determined from the API alone; only the per-instance `environment`
   field is observable.
 - No local CodeQL run was performed; every statement above comes from the GitHub API,
   `cargo tree` and reading the vendored source.
+
+## 8. Live re-verification (2026-12-16, HEAD `c4dd234`)
+
+Re-pulled read-only from the same API endpoints after the branch advanced to `c4dd234`:
+
+- `git diff 9c04c55 c4dd234 -- vendor/glib` is **empty** — the vendored tree the alerts
+  were filed against is still byte-identical.
+- Alerts: **0 open, 7 dismissed** — unchanged; none re-opened by the new analyses.
+- Latest CodeQL analyses ran **2026-12-16T07:33:58Z–07:34:19Z** on the PR head and still
+  report **0 open**, i.e. the 13 commits between `feae335` and `c4dd234` produced no new
+  code-scanning findings.
+- `grep -rln -i codeql .github/` returns **nothing** — the §5 finding still holds: CodeQL
+  runs from GitHub default setup, outside version control, so "扫描配置可评审" remains
+  blocked on decision item §6.2 (bring the config into the repo), not on any source change.
