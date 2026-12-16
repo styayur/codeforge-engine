@@ -274,7 +274,7 @@
 | `change_apply` | `change_apply` | `destructiveHint: true`, `idempotentHint: false` |
 | `verification_plan` | `verification_plan` | `readOnlyHint: true` |
 | `verification_run` | `verification_run` | `openWorldHint: true` |
-| `evidence_export` | `evidence_export` | `readOnlyHint: true`（写路径时为 false） |
+| `evidence_export` | `evidence_export` | `readOnlyHint: false`（`destination.kind == "path"` 会写 `.codeforge/evidence/`；静态注解不能随调用变化，故恒 false） |
 
 MCP 约束（已验证，见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md)）：
 

@@ -294,7 +294,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "evidence_export",
             description: "Export an evidence bundle inline or to a workspace path. The conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
-            annotations: read_only.clone(),
+            // path mode writes under .codeforge/evidence/, so readOnlyHint must not be true
+            annotations: json!({ "readOnlyHint": false }),
             input_schema: schema(
                 json!({
                     "root": root_property(),
@@ -470,6 +471,25 @@ mod tests {
                 .is_some_and(|required| required.iter().any(|entry| entry == "path")
                     && required.iter().any(|entry| entry == "replacement")),
             "an edit must declare path and replacement as required"
+        );
+    }
+
+    /// `evidence_export` writes under `.codeforge/evidence/` in `destination.kind == "path"`
+    /// mode and a static annotation cannot vary per call, so it must not advertise `readOnlyHint: true`.
+    #[test]
+    fn evidence_export_is_not_annotated_read_only() {
+        let evidence = tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "evidence_export")
+            .expect("evidence_export");
+        let read_only_hint = evidence
+            .annotations
+            .get("readOnlyHint")
+            .and_then(Value::as_bool);
+        assert_ne!(
+            read_only_hint,
+            Some(true),
+            "evidence_export writes in path mode, so readOnlyHint must not be true"
         );
     }
 }
