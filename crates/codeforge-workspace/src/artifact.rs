@@ -93,6 +93,16 @@ impl WorkspaceManager {
         relative_path: &Path,
         bytes: &[u8],
     ) -> Result<WrittenArtifact, WorkspaceError> {
+        self.write_artifact_with_hooks(relative_path, bytes, |_| {}, |_| {})
+    }
+
+    fn write_artifact_with_hooks(
+        &self,
+        relative_path: &Path,
+        bytes: &[u8],
+        before_readback: impl FnOnce(&Path),
+        before_rename: impl FnOnce(&Path),
+    ) -> Result<WrittenArtifact, WorkspaceError> {
         // One validator for the target's syntax, reserved names and traversal, and
         // the same one `codeforge-protocol` uses everywhere else.
         let relative = RelativePath::parse(relative_path)
@@ -130,20 +140,23 @@ impl WorkspaceManager {
             fs::create_dir_all(parent)?;
         }
         let temporary = temporary_name(target);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let file = options.open(&temporary)?;
+        let _temporary_cleanup = TemporaryArtifact(temporary.clone());
         {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            let mut file = options.open(&temporary)?;
+            let mut file = file;
             file.write_all(bytes)?;
             file.sync_all()?;
         }
+        before_readback(&temporary);
         // Read the temporary file back before the rename so a truncated write, a
         // bad disk block or a stale page cannot silently become the artifact.
         let roundtrip = fs::read(&temporary)?;
         if roundtrip != bytes {
-            let _ = fs::remove_file(&temporary);
             return Err(WorkspaceError::ArtifactCorrupted(target.to_path_buf()));
         }
+        before_rename(target);
         fs::rename(&temporary, target)?;
         #[cfg(unix)]
         if let Some(parent) = target.parent()
@@ -191,10 +204,114 @@ impl WorkspaceManager {
     }
 }
 
+struct TemporaryArtifact(PathBuf);
+
+impl Drop for TemporaryArtifact {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn temporary_name(target: &Path) -> PathBuf {
     let name = target
         .file_name()
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "artifact".to_owned());
     target.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupted_readback_cleans_temporary_and_preserves_previous_artifact() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let relative = Path::new(".codeforge/evidence/bundle.json");
+        manager.write_artifact(relative, b"old").expect("initial");
+        let error = manager
+            .write_artifact_with_hooks(
+                relative,
+                b"new",
+                |temporary| fs::write(temporary, b"corrupted").expect("inject corruption"),
+                |_| {},
+            )
+            .expect_err("readback must reject corruption");
+        assert!(matches!(error, WorkspaceError::ArtifactCorrupted(_)));
+        assert_eq!(
+            fs::read(temp.path().join(relative)).expect("previous"),
+            b"old"
+        );
+        assert_eq!(
+            fs::read_dir(temp.path().join(".codeforge/evidence"))
+                .expect("evidence")
+                .count(),
+            1
+        );
+        assert!(!temp.path().join(".codeforge/workspace.lock").exists());
+        manager.write_artifact(relative, b"new").expect("retry");
+        assert_eq!(fs::read(temp.path().join(relative)).expect("new"), b"new");
+    }
+
+    #[test]
+    fn unreadable_temporary_preserves_previous_artifact_and_releases_lock() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let relative = Path::new(".codeforge/evidence/bundle.json");
+        manager.write_artifact(relative, b"old").expect("initial");
+        let error = manager
+            .write_artifact_with_hooks(
+                relative,
+                b"new",
+                |temporary| fs::remove_file(temporary).expect("remove temporary"),
+                |_| {},
+            )
+            .expect_err("readback must fail for a missing file");
+        assert!(matches!(error, WorkspaceError::Io(_)));
+        assert_eq!(
+            fs::read(temp.path().join(relative)).expect("previous"),
+            b"old"
+        );
+        assert_eq!(
+            fs::read_dir(temp.path().join(".codeforge/evidence"))
+                .expect("evidence")
+                .count(),
+            1
+        );
+        assert!(!temp.path().join(".codeforge/workspace.lock").exists());
+        manager.write_artifact(relative, b"new").expect("retry");
+        assert_eq!(fs::read(temp.path().join(relative)).expect("new"), b"new");
+    }
+
+    #[test]
+    fn failed_rename_cleans_temporary_and_releases_lock_for_retry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let relative = Path::new(".codeforge/evidence/bundle.json");
+        let error = manager
+            .write_artifact_with_hooks(
+                relative,
+                b"new",
+                |_| {},
+                |target| {
+                    fs::create_dir(target).expect("inject directory target");
+                },
+            )
+            .expect_err("file cannot replace a directory");
+        assert!(matches!(error, WorkspaceError::Io(_)));
+        let target = temp.path().join(relative);
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(&target).expect("target").count(), 0);
+        assert_eq!(
+            fs::read_dir(temp.path().join(".codeforge/evidence"))
+                .expect("evidence")
+                .count(),
+            1
+        );
+        assert!(!temp.path().join(".codeforge/workspace.lock").exists());
+        fs::remove_dir(&target).expect("remove injected directory");
+        manager.write_artifact(relative, b"new").expect("retry");
+        assert_eq!(fs::read(&target).expect("new"), b"new");
+    }
 }

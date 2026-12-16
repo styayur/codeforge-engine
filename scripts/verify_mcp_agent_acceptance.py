@@ -182,7 +182,7 @@ class McpClient:
 
 def resolve_binary(argv):
     if len(argv) > 1:
-        candidate = argv[1]
+        candidate = os.path.abspath(argv[1])
         if os.path.isfile(candidate):
             return candidate
         raise SystemExit("explicit binary not found: %s" % candidate)
@@ -400,6 +400,7 @@ def run_evidence_phase(binary, record):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             bufsize=1,
             cwd=root,
             env=granted_env(root, program),
@@ -690,6 +691,7 @@ def main():
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
                 bufsize=1,
                 cwd=root,
             )

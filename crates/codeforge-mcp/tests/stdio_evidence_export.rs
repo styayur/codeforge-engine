@@ -624,3 +624,143 @@ async fn an_export_under_an_unrelated_request_id_is_not_treated_as_correlated() 
 
     session.close_input().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_server_does_not_restore_correlation_from_workspace_history() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let root_argument = root.to_string_lossy().into_owned();
+    std::fs::write(root.join("a.py"), "x = 1\n").expect("write source");
+    write_fast_command(root);
+    let mut first = Session::spawn(root).await;
+    first.initialize().await;
+    let preview = first
+        .call_ok(
+            "change_preview",
+            json!({
+                "root": root_argument,
+                "source": {
+                    "kind": "edits",
+                    "edits": [{ "path": "a.py", "replacement": "x = 11\n" }]
+                },
+            }),
+            Some(REQUEST_ID),
+        )
+        .await;
+    let applied = first
+        .call_ok(
+            "change_apply",
+            json!({ "root": root_argument, "preview_id": preview["preview_id"] }),
+            Some(REQUEST_ID),
+        )
+        .await;
+    let plan = first
+        .call_ok(
+            "verification_plan",
+            json!({ "root": root_argument, "full": false }),
+            Some(REQUEST_ID),
+        )
+        .await;
+    first
+        .call_ok(
+            "verification_run",
+            json!({ "root": root_argument, "full": false, "plan_hash": plan["plan_hash"] }),
+            Some(REQUEST_ID),
+        )
+        .await;
+    let export_arguments = json!({
+        "root": root_argument,
+        "format": "json",
+        "destination": { "kind": "path" },
+    });
+    let exported = first
+        .call_ok(
+            "evidence_export",
+            export_arguments.clone(),
+            Some(REQUEST_ID),
+        )
+        .await;
+    assert_eq!(exported["correlation"]["missing"], json!([]));
+    first.close_input().await;
+    let original = manifests(root);
+    assert_eq!(original.len(), 1);
+    let original_bytes = std::fs::read(&original[0]).expect("original manifest");
+    let original_manifest = verify_manifest_against_disk(&original[0], root);
+    let original_count = std::fs::read_dir(evidence_dir(root))
+        .expect("evidence")
+        .count();
+
+    let mut second = Session::spawn(root).await;
+    second.initialize().await;
+    for claimed in [
+        json!({ "preview_id": preview["preview_id"] }),
+        json!({ "transaction_id": applied["transaction_id"] }),
+        json!({ "plan_hash": plan["plan_hash"] }),
+    ] {
+        let mut arguments = export_arguments.clone();
+        arguments["correlation"] = claimed;
+        let response = second
+            .call("evidence_export", arguments, Some(REQUEST_ID))
+            .await;
+        let envelope = payload(&response);
+        assert_eq!(envelope["ok"], json!(false));
+        assert_eq!(envelope["error"]["code"], json!("CF_EVIDENCE_CORRELATION"));
+        assert_eq!(
+            std::fs::read_dir(evidence_dir(root))
+                .expect("evidence")
+                .count(),
+            original_count
+        );
+        assert_eq!(
+            std::fs::read(&original[0]).expect("manifest"),
+            original_bytes
+        );
+    }
+
+    let next = second
+        .call_ok("evidence_export", export_arguments, Some(REQUEST_ID))
+        .await;
+    let correlation = &next["correlation"];
+    assert_eq!(correlation["scope"], json!("single_session"));
+    assert_eq!(correlation["resolved"], json!([]));
+    assert_eq!(correlation["previews"], json!([]));
+    assert_eq!(correlation["transactions"], json!([]));
+    assert_eq!(correlation["verification"], Value::Null);
+    for stage in ["workspace", "preview", "transaction", "verification"] {
+        assert!(
+            correlation["missing"]
+                .as_array()
+                .expect("missing")
+                .iter()
+                .any(|entry| entry["stage"] == stage && entry["reason"] == "no_record")
+        );
+    }
+    assert!(
+        next["categories"]
+            .as_array()
+            .expect("categories")
+            .iter()
+            .filter(|entry| entry["slot"].is_string())
+            .all(|entry| entry["status"] == "not_run")
+    );
+    assert_eq!(
+        next["manifest"]["prev_hash"],
+        original_manifest["bundle_hash"]
+    );
+    let written = manifests(root);
+    assert_eq!(written.len(), 2);
+    let new_path = written
+        .iter()
+        .find(|path| **path != original[0])
+        .expect("new manifest");
+    let new_manifest = verify_manifest_against_disk(new_path, root);
+    assert_eq!(new_manifest["prev_hash"], original_manifest["bundle_hash"]);
+    assert_eq!(new_manifest["correlation"], next["correlation"]);
+    assert_eq!(new_manifest["categories"], next["categories"]);
+    assert_eq!(
+        std::fs::read(&original[0]).expect("manifest"),
+        original_bytes
+    );
+    verify_manifest_against_disk(&original[0], root);
+    second.close_input().await;
+}

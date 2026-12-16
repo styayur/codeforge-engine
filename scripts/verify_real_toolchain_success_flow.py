@@ -39,6 +39,7 @@ Usage
   python scripts/verify_real_toolchain_success_flow.py [path/to/codeforge-mcp[.exe]]
 """
 
+import argparse
 import hashlib
 import json
 import os
@@ -46,6 +47,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -408,6 +410,26 @@ def scenario_success(binary, checker, record):
                 "; ".join(problems),
             )
 
+        bundle_output = record.get("bundle_output")
+        if bundle_output:
+            inventory = {}
+            with zipfile.ZipFile(bundle_output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
+                for manifest in manifests:
+                    value, problems = rehash_manifest(manifest, root)
+                    if problems:
+                        raise ValueError("cannot retain an invalid evidence bundle: %r" % problems)
+                    paths = [manifest] + [os.path.join(evidence_dir_of(root), item["name"]) for item in value["artifacts"]]
+                    for path in paths:
+                        name = os.path.relpath(path, root).replace(os.sep, "/")
+                        if name in inventory:
+                            continue
+                        blob = read_bytes(path)
+                        archive.writestr(name, blob)
+                        inventory[name] = {"sha256": sha256_hex(blob), "bytes": len(blob)}
+                archive.writestr("inventory.json", json.dumps(inventory, sort_keys=True))
+            checker.note(prefix + "_retained_bundle_contains_manifest", bool(manifests))
+            checker.observed(prefix + "_retained_bundle_sha256", sha256_hex(read_bytes(bundle_output)))
+
         checker.note(prefix + "_server_still_healthy", session.healthy())
     finally:
         session.close()
@@ -606,13 +628,18 @@ SCENARIOS = (
 
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
-    binary = resolve_binary(argv)
+    parser = argparse.ArgumentParser(description="Real Cargo success-flow acceptance")
+    parser.add_argument("binary", nargs="?")
+    parser.add_argument("--bundle-output", help="Retain the generated evidence bytes as a new ZIP")
+    args = parser.parse_args(argv[1:])
+    binary = resolve_binary([argv[0]] + ([args.binary] if args.binary else []))
     log("server binary: %s" % display_path(binary))
 
     record = {
         "harness": display_path(os.path.join(_HERE, "verify_real_toolchain_success_flow.py")),
         "binary": display_path(binary),
         "toolchain": TOOLCHAIN,
+        "bundle_output": os.path.abspath(args.bundle_output) if args.bundle_output else None,
         "platform": sys.platform,
         "checks": {},
         "observations": {},

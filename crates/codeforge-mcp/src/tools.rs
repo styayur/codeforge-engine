@@ -1142,10 +1142,17 @@ impl McpServer {
         } else {
             self.policy.require(&root, PermissionLevel::Read, None)?;
         }
-        // Checked before anything is produced, so a fabricated chain fails closed
-        // here instead of being written into an artifact that later looks
-        // authoritative. An export that claims nothing is not checked.
-        self.require_correlation_is_backed(arguments, request_id)?;
+        let (correlation, verification) = self
+            .ledger
+            .export_snapshot(request_id, &root)
+            .ok_or_else(|| {
+                ToolError::new(
+                    "CF_EVIDENCE_CORRELATION",
+                    ErrorKind::Conflict,
+                    "the recorded request spans a different workspace than this export",
+                )
+            })?;
+        self.require_correlation_is_backed(arguments, request_id, &correlation)?;
 
         let format = string_arg(arguments, "format").unwrap_or_else(|_| "json".to_owned());
         let engine = self.engine(&root)?;
@@ -1162,13 +1169,7 @@ impl McpServer {
             ToolError::invalid_input("CF_EVIDENCE_FORMAT", "unknown export format")
         })?;
 
-        let correlation = self.ledger.correlation(request_id);
-        // The categories come from the run this request actually recorded. With no
-        // recorded run every slot is `not_run`, which is the same shape the recorded
-        // case produces, so structure alone never implies a run happened; the
-        // `correlation.verification` field is what distinguishes the two.
-        let categories = request_id
-            .and_then(|id| self.ledger.recorded_verification(id))
+        let categories = verification
             .map(|result| result.categories())
             .unwrap_or_else(|| VerificationResult::default().categories());
 
@@ -1424,6 +1425,7 @@ impl McpServer {
         &self,
         arguments: &Value,
         request_id: Option<&str>,
+        correlation: &Value,
     ) -> Result<(), ToolError> {
         let Some(claimed) = arguments
             .get("correlation")
@@ -1451,17 +1453,27 @@ impl McpServer {
             )
         };
         if let Some(transaction_id) = claimed.get("transaction_id").and_then(Value::as_str)
-            && !self.ledger.has_transaction(id, transaction_id)
+            && !correlation["transactions"]
+                .as_array()
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry["transaction_id"].as_str() == Some(transaction_id))
+                })
         {
             return Err(unbacked(format!("transaction {transaction_id}")));
         }
         if let Some(preview_id) = claimed.get("preview_id").and_then(Value::as_str)
-            && !self.ledger.has_preview(id, preview_id)
+            && !correlation["previews"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.as_str() == Some(preview_id))
+            })
         {
             return Err(unbacked(format!("preview {preview_id}")));
         }
         if let Some(plan_hash) = claimed.get("plan_hash").and_then(Value::as_str)
-            && !self.ledger.has_verification_plan(id, plan_hash)
+            && correlation["verification"]["plan_hash"].as_str() != Some(plan_hash)
         {
             return Err(unbacked(format!("verification plan {plan_hash}")));
         }
@@ -3651,6 +3663,115 @@ mod tests {
             data["correlation"]["transactions"][0]["transaction_id"], transaction_id,
             "the backed claim must also appear as the server's own record"
         );
+    }
+
+    #[tokio::test]
+    async fn evidence_export_rejects_a_different_or_mixed_workspace_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        for root in [&first, &second] {
+            std::fs::create_dir(root).expect("workspace");
+            std::fs::write(root.join("a.py"), "x = 1\n").expect("source");
+        }
+        let server = McpServer::authorized_for(
+            dir.path(),
+            [
+                PermissionLevel::Read,
+                PermissionLevel::Prepare,
+                PermissionLevel::Write,
+            ],
+            std::iter::empty::<&str>(),
+        );
+        let request_id = "req-workspace-bound";
+        let preview_arguments = |root: &Path| {
+            json!({
+                "root": root,
+                "source": {
+                    "kind": "edits",
+                    "edits": [{ "path": "a.py", "replacement": "x = 11\n" }],
+                },
+            })
+        };
+        let (preview, ..) = server
+            .handle_tool_with_context(
+                "change_preview",
+                &preview_arguments(&first),
+                None,
+                Some(request_id),
+            )
+            .await
+            .expect("first preview");
+        for claim in [json!(null), json!({ "preview_id": preview["preview_id"] })] {
+            let error = server
+                .handle_tool_with_context(
+                    "evidence_export",
+                    &json!({
+                        "root": second,
+                        "format": "json",
+                        "destination": { "kind": "path" },
+                        "correlation": claim,
+                    }),
+                    None,
+                    Some(request_id),
+                )
+                .await
+                .expect_err("a different export root cannot inherit the chain");
+            assert_eq!(error.code, "CF_EVIDENCE_CORRELATION");
+            assert!(!second.join(".codeforge/evidence").exists());
+        }
+        server
+            .handle_tool_with_context(
+                "change_preview",
+                &preview_arguments(&second),
+                None,
+                Some(request_id),
+            )
+            .await
+            .expect("second preview");
+        for root in [&first, &second] {
+            let error = server
+                .handle_tool_with_context(
+                    "evidence_export",
+                    &json!({ "root": root, "format": "json", "destination": { "kind": "path" } }),
+                    None,
+                    Some(request_id),
+                )
+                .await
+                .expect_err("a mixed chain cannot describe either workspace");
+            assert_eq!(error.code, "CF_EVIDENCE_CORRELATION");
+            assert!(!root.join(".codeforge/evidence").exists());
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.py")).expect("source"),
+                "x = 1\n"
+            );
+        }
+        server
+            .handle_tool_with_context(
+                "change_preview",
+                &preview_arguments(&first),
+                None,
+                Some("req-single-root"),
+            )
+            .await
+            .expect("single-root preview");
+        let (exported, ..) = server
+            .handle_tool_with_context(
+                "evidence_export",
+                &json!({ "root": first, "format": "json", "destination": { "kind": "path" } }),
+                None,
+                Some("req-single-root"),
+            )
+            .await
+            .expect("a same-root chain remains exportable");
+        assert_eq!(
+            exported["correlation"]["previews"]
+                .as_array()
+                .expect("previews")
+                .len(),
+            1
+        );
+        assert!(first.join(".codeforge/evidence").exists());
     }
 
     /// ADR-0010 decisions 4 and 5: integrity, provenance and signature are separate

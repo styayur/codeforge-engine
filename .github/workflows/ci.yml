@@ -168,9 +168,9 @@ jobs:
           fi
           mkdir -p acceptance
           echo "verifying $archive -> $binary"
-          ${{ matrix.python }} scripts/verify_mcp_agent_acceptance.py "$binary" 2>&1 | tee acceptance/agent_acceptance.log
-          ${{ matrix.python }} scripts/verify_server_side_success_flow.py "$binary" 2>&1 | tee acceptance/server_side_success.log
-          ${{ matrix.python }} scripts/verify_real_toolchain_success_flow.py "$binary" 2>&1 | tee acceptance/real_toolchain_success.log
+          ${{ matrix.python }} -X utf8 scripts/verify_mcp_agent_acceptance.py "$binary" 2>&1 | tee acceptance/agent_acceptance.log
+          ${{ matrix.python }} -X utf8 scripts/verify_server_side_success_flow.py "$binary" 2>&1 | tee acceptance/server_side_success.log
+          ${{ matrix.python }} -X utf8 scripts/verify_real_toolchain_success_flow.py "$binary" --bundle-output acceptance/evidence-bundle.zip 2>&1 | tee acceptance/real_toolchain_success.log
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # originally v7, v7.0.2
         if: always()
@@ -180,6 +180,39 @@ jobs:
             artifacts/codeforge-mcp-*.zip
             artifacts/codeforge-mcp-*.tar.gz
             acceptance/*.log
+            acceptance/evidence-bundle.zip
+          if-no-files-found: error
+
+  evidence-transfer:
+    name: Evidence transfer ${{ matrix.os }}
+    needs: mcp-archive
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: mcp-archive-*
+          path: transferred
+      - name: Rehash both original evidence bundles without regeneration
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 scripts/verify_transferred_evidence.py \
+            transferred/mcp-archive-linux-x64/acceptance/evidence-bundle.zip \
+            transferred/mcp-archive-windows-x64/acceptance/evidence-bundle.zip \
+            | tee evidence-transfer.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: evidence-transfer-${{ runner.os }}
+          path: evidence-transfer.log
           if-no-files-found: error
 
   msrv:

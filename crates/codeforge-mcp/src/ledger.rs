@@ -40,6 +40,7 @@ struct LedgerState {
 struct TaskRecord {
     touched: Instant,
     root: Option<PathBuf>,
+    mixed_workspaces: bool,
     previews: Vec<String>,
     transactions: Vec<TransactionRecord>,
     plans: Vec<PlanRecord>,
@@ -88,7 +89,7 @@ impl TaskLedger {
     ///
     /// Eviction happens on write, not on a timer: the ledger is only read at export
     /// time, so a background task would spend the session's life finding nothing.
-    fn with_record(&self, request_id: &str, f: impl FnOnce(&mut TaskRecord)) {
+    fn with_record(&self, request_id: &str, root: &Path, f: impl FnOnce(&mut TaskRecord)) {
         let mut state = self.lock();
         let now = Instant::now();
         let before = state.records.len();
@@ -115,20 +116,21 @@ impl TaskLedger {
             .entry(request_id.to_owned())
             .or_insert_with(|| TaskRecord {
                 touched: now,
-                root: None,
+                root: Some(root.to_path_buf()),
+                mixed_workspaces: false,
                 previews: Vec::new(),
                 transactions: Vec::new(),
                 plans: Vec::new(),
                 verification: None,
             });
         record.touched = now;
+        record.mixed_workspaces |= record.root.as_deref() != Some(root);
         f(record)
     }
 
     /// Records that a preview was produced for this request and workspace.
     pub fn record_preview(&self, request_id: &str, root: &Path, preview_id: &str) {
-        self.with_record(request_id, |record| {
-            record.root = Some(root.to_path_buf());
+        self.with_record(request_id, root, |record| {
             if !record.previews.iter().any(|id| id == preview_id) {
                 record.previews.push(preview_id.to_owned());
             }
@@ -145,8 +147,7 @@ impl TaskLedger {
         transaction_id: &str,
         file_count: usize,
     ) {
-        self.with_record(request_id, |record| {
-            record.root = Some(root.to_path_buf());
+        self.with_record(request_id, root, |record| {
             record.transactions.push(TransactionRecord {
                 id: transaction_id.to_owned(),
                 root: root.to_path_buf(),
@@ -160,8 +161,7 @@ impl TaskLedger {
     /// Records a verification plan, so an export can show the plan the caller was
     /// handed rather than one rebuilt at export time.
     pub fn record_plan(&self, request_id: &str, root: &Path, plan_hash: &str, check_count: usize) {
-        self.with_record(request_id, |record| {
-            record.root = Some(root.to_path_buf());
+        self.with_record(request_id, root, |record| {
             record.plans.push(PlanRecord {
                 plan_hash: plan_hash.to_owned(),
                 root: root.to_path_buf(),
@@ -180,8 +180,7 @@ impl TaskLedger {
         plan_hash: &str,
         result: VerificationResult,
     ) {
-        self.with_record(request_id, |record| {
-            record.root = Some(root.to_path_buf());
+        self.with_record(request_id, root, |record| {
             record.verification = Some(VerificationRecord {
                 plan_hash: plan_hash.to_owned(),
                 root: root.to_path_buf(),
@@ -189,6 +188,26 @@ impl TaskLedger {
                 at: unix_seconds(),
             });
         });
+    }
+
+    pub(crate) fn export_snapshot(
+        &self,
+        request_id: Option<&str>,
+        root: &Path,
+    ) -> Option<(Value, Option<VerificationResult>)> {
+        let state = self.lock();
+        let record = request_id.and_then(|id| state.records.get(id));
+        if record
+            .is_some_and(|record| record.mixed_workspaces || record.root.as_deref() != Some(root))
+        {
+            return None;
+        }
+        Some((
+            Self::correlation_from_state(&state, request_id),
+            record
+                .and_then(|record| record.verification.as_ref())
+                .map(|entry| entry.result.clone()),
+        ))
     }
 
     /// Whether this request produced the preview carrying `preview_id`.
@@ -238,7 +257,10 @@ impl TaskLedger {
     /// placeholder. Reasons state what the ledger can see, not a reconstruction of
     /// why a record disappeared.
     pub fn correlation(&self, request_id: Option<&str>) -> Value {
-        let state = self.lock();
+        Self::correlation_from_state(&self.lock(), request_id)
+    }
+
+    fn correlation_from_state(state: &LedgerState, request_id: Option<&str>) -> Value {
         let Some(id) = request_id else {
             return correlation_value(
                 json!(null),
@@ -428,6 +450,36 @@ mod tests {
     }
 
     #[test]
+    fn export_snapshot_keeps_workspace_and_verification_consistent_after_new_records() {
+        let ledger = TaskLedger::default();
+        let root = Path::new("/first");
+        let other = Path::new("/second");
+        ledger.record_preview("request", root, "preview-first");
+        let mut first_result = VerificationResult::default();
+        first_result.build.status = codeforge_protocol::VerificationStatus::Passed;
+        ledger.record_verification("request", root, "plan-first", first_result.clone());
+        let (correlation, verification) = ledger
+            .export_snapshot(Some("request"), root)
+            .expect("snapshot");
+        assert!(ledger.export_snapshot(Some("request"), other).is_none());
+        ledger.record_preview("request", other, "preview-second");
+        ledger.record_verification(
+            "request",
+            other,
+            "plan-second",
+            VerificationResult::default(),
+        );
+        assert_eq!(correlation["workspace"], json!(root));
+        assert_eq!(correlation["previews"], json!(["preview-first"]));
+        assert_eq!(correlation["verification"]["plan_hash"], "plan-first");
+        assert_eq!(verification, Some(first_result));
+        assert!(ledger.export_snapshot(Some("request"), root).is_none());
+        assert!(ledger.export_snapshot(Some("request"), other).is_none());
+        assert!(ledger.export_snapshot(Some("unknown"), other).is_some());
+        assert!(ledger.export_snapshot(None, other).is_some());
+    }
+
+    #[test]
     fn an_unrecorded_request_reports_no_record_for_every_stage() {
         let ledger = TaskLedger::default();
         let correlation = ledger.correlation(Some("req-unknown"));
@@ -497,6 +549,48 @@ mod tests {
                 .contains(&json!("preview")),
             "the record still held must keep its resolved stage"
         );
+    }
+
+    #[test]
+    fn ttl_eviction_on_write_reports_expiry_without_waiting() {
+        let ledger = TaskLedger::default();
+        let root = Path::new("/workspace");
+        ledger.record_preview("expired", root, "preview-old");
+        ledger.record_preview("live", root, "preview-live");
+        ledger
+            .lock()
+            .records
+            .get_mut("expired")
+            .expect("record")
+            .touched = Instant::now() - RECORD_TTL - Duration::from_secs(1);
+
+        assert!(ledger.has_preview("expired", "preview-old"));
+        assert_eq!(ledger.lock().ttl_evictions, 0);
+        ledger.record_preview("new", root, "preview-new");
+
+        assert!(!ledger.has_preview("expired", "preview-old"));
+        assert!(ledger.has_preview("live", "preview-live"));
+        assert!(ledger.has_preview("new", "preview-new"));
+        assert_eq!(ledger.lock().ttl_evictions, 1);
+        let correlation = ledger.correlation(Some("expired"));
+        assert!(
+            correlation["resolved"]
+                .as_array()
+                .expect("resolved")
+                .is_empty()
+        );
+        for stage in STAGES {
+            assert!(
+                correlation["missing"]
+                    .as_array()
+                    .expect("missing")
+                    .iter()
+                    .any(|entry| entry["stage"] == stage && entry["reason"] == "no_record")
+            );
+        }
+        let reasons = reasons_of(&correlation);
+        assert!(reasons.iter().any(|reason| reason == "expired"));
+        assert!(!reasons.iter().any(|reason| reason == "ledger_overflow"));
     }
 
     #[test]
