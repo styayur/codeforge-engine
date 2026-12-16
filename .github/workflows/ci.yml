@@ -154,12 +154,14 @@ jobs:
       - name: Verify the unpacked MCP archive
         shell: bash
         run: |
-          set -eu
-          archive=$(ls artifacts/codeforge-mcp-*.zip artifacts/codeforge-mcp-*.tar.gz 2>/dev/null | head -1)
-          if [ -z "$archive" ]; then echo "no MCP archive under artifacts/"; exit 1; fi
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(artifacts/codeforge-mcp-*.zip artifacts/codeforge-mcp-*.tar.gz)
+          if [ "${#archives[@]}" -ne 1 ]; then echo "expected exactly one MCP archive under artifacts/"; exit 1; fi
+          archive=${archives[0]}
           rm -rf unpacked-mcp acceptance
           ${{ matrix.python }} scripts/extract_release_archive.py --archive "$archive" --destination unpacked-mcp
-          binary=$(find unpacked-mcp -type f -name 'codeforge-mcp*' | head -1)
+          binary=$(find unpacked-mcp -type f -name 'codeforge-mcp*' -print -quit)
           test -n "$binary"
           if [ "${{ matrix.platform }}" = linux ]; then
             test -x "$binary" || { echo "Linux MCP binary is not executable: $binary"; exit 1; }
