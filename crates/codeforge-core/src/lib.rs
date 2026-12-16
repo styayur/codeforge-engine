@@ -239,20 +239,42 @@ impl CodeForgeEngine {
     }
 
     pub async fn review(&self, options: ReviewOptions) -> Result<ReviewReport, CoreError> {
-        self.review_with_policy(options, false).await
+        self.review_with_policy(options, false, None).await
     }
 
     pub async fn review_including_non_production(
         &self,
         options: ReviewOptions,
     ) -> Result<ReviewReport, CoreError> {
-        self.review_with_policy(options, true).await
+        self.review_with_policy(options, true, None).await
+    }
+
+    /// Cancellable review. The token reaches only the external analyzers
+    /// (`run_external_review`); the in-process `registry.analyze` loop has no
+    /// spawn and is not interrupted mid-analysis (ADR-0028 decision 3).
+    pub async fn review_with_cancellation(
+        &self,
+        options: ReviewOptions,
+        cancellation: codeforge_protocol::CancellationToken,
+    ) -> Result<ReviewReport, CoreError> {
+        self.review_with_policy(options, false, Some(cancellation))
+            .await
+    }
+
+    pub async fn review_including_non_production_with_cancellation(
+        &self,
+        options: ReviewOptions,
+        cancellation: codeforge_protocol::CancellationToken,
+    ) -> Result<ReviewReport, CoreError> {
+        self.review_with_policy(options, true, Some(cancellation))
+            .await
     }
 
     async fn review_with_policy(
         &self,
         options: ReviewOptions,
         include_non_production: bool,
+        cancellation: Option<codeforge_protocol::CancellationToken>,
     ) -> Result<ReviewReport, CoreError> {
         let started = Instant::now();
         let selected_languages = if options.languages.is_empty() {
@@ -273,7 +295,7 @@ impl CodeForgeEngine {
         let mut output = self.registry.analyze(&request).await;
         if options.include_external {
             let external = self
-                .run_external_review(&files, &selected_languages)
+                .run_external_review(&files, &selected_languages, cancellation)
                 .await?;
             output.extend(external);
         }
@@ -485,10 +507,27 @@ impl CodeForgeEngine {
     }
 
     pub async fn benchmark(&self, samples: usize) -> Result<BenchmarkSnapshot, CoreError> {
+        self.benchmark_with_cancellation(samples, codeforge_protocol::CancellationToken::new())
+            .await
+    }
+
+    /// Cancellable benchmark. The token is attached to the benchmark command
+    /// spec, so `run_command` stops it before spawn (and kills it in flight)
+    /// instead of leaving Ctrl-C as an OS kill (ADR-0028 decision 1).
+    pub async fn benchmark_with_cancellation(
+        &self,
+        samples: usize,
+        cancellation: codeforge_protocol::CancellationToken,
+    ) -> Result<BenchmarkSnapshot, CoreError> {
         let samples = samples.max(1);
-        let command = self.benchmark_command(&self.root).ok_or_else(|| {
-            CoreError::InvalidProject("no benchmark command is configured or detectable".to_owned())
-        })?;
+        let command = self
+            .benchmark_command(&self.root)
+            .ok_or_else(|| {
+                CoreError::InvalidProject(
+                    "no benchmark command is configured or detectable".to_owned(),
+                )
+            })?
+            .with_cancellation(cancellation);
         let runner = BenchmarkRunner::new(1, samples)?;
         let summary = runner.measure(command.clone()).await?;
         Ok(BenchmarkSnapshot {
@@ -503,11 +542,28 @@ impl CodeForgeEngine {
     }
 
     pub async fn optimize(&self) -> Result<OptimizationReport, CoreError> {
+        self.optimize_with_cancellation(codeforge_protocol::CancellationToken::new())
+            .await
+    }
+
+    /// Cancellable optimize. The token reaches the external review analyzers,
+    /// the sandbox verification and the before/after benchmark spawns — the
+    /// long async points. The synchronous sandbox `apply` and the bounded
+    /// `environment_at` probes are deliberately not given a token (ADR-0028
+    /// decision 4).
+    pub async fn optimize_with_cancellation(
+        &self,
+        cancellation: codeforge_protocol::CancellationToken,
+    ) -> Result<OptimizationReport, CoreError> {
         let review = self
-            .review(ReviewOptions {
-                include_external: true,
-                ..ReviewOptions::default()
-            })
+            .review_with_policy(
+                ReviewOptions {
+                    include_external: true,
+                    ..ReviewOptions::default()
+                },
+                false,
+                Some(cancellation.clone()),
+            )
             .await?;
         let performance = review
             .diagnostics
@@ -575,12 +631,16 @@ impl CodeForgeEngine {
             ApplyOptions::default(),
         )?;
 
-        let verification = self.verify_root(sandbox.root(), true).await?;
+        let verification = self
+            .verify_root_with_cancellation(sandbox.root(), true, cancellation.clone())
+            .await?;
         let benchmark = match (
             self.benchmark_command(&self.root),
             self.benchmark_command(sandbox.root()),
         ) {
             (Some(before), Some(after)) => {
+                let before = before.with_cancellation(cancellation.clone());
+                let after = after.with_cancellation(cancellation.clone());
                 let runner = BenchmarkRunner::new(1, 3)?;
                 Some(
                     runner
@@ -763,6 +823,7 @@ impl CodeForgeEngine {
         &self,
         files: &[PathBuf],
         languages: &[Language],
+        cancellation: Option<codeforge_protocol::CancellationToken>,
     ) -> Result<codeforge_engines::EngineOutput, CoreError> {
         let mut output = codeforge_engines::EngineOutput::default();
         let pipeline = VerificationPipeline;
@@ -789,7 +850,7 @@ impl CodeForgeEngine {
                     "--no-fix".to_owned(),
                 ];
                 args.extend(python_files);
-                let spec = CommandSpec::new(ruff.clone(), args, &self.root)
+                let mut spec = CommandSpec::new(ruff.clone(), args, &self.root)
                     .label("ruff")
                     .with_policy_root(&self.root)
                     .with_policy_level(PermissionLevel::Analyze)
@@ -797,6 +858,9 @@ impl CodeForgeEngine {
                     .with_repository_policy(self.repository_policy.clone())
                     .timeout(std::time::Duration::from_secs(120))
                     .max_output_bytes(32 * 1024 * 1024);
+                if let Some(token) = cancellation.as_ref() {
+                    spec = spec.with_cancellation(token.clone());
+                }
                 if let Ok(result) = pipeline.run_command(spec).await
                     && matches!(result.exit_code, Some(0 | 1))
                 {
@@ -811,7 +875,7 @@ impl CodeForgeEngine {
             && self.root.join("Cargo.toml").exists()
             && let Some(cargo) = find_executable("cargo")
         {
-            let spec = CommandSpec::new(
+            let mut spec = CommandSpec::new(
                 cargo,
                 [
                     "clippy",
@@ -831,6 +895,9 @@ impl CodeForgeEngine {
             .with_repository_policy(self.repository_policy.clone())
             .timeout(std::time::Duration::from_secs(300))
             .max_output_bytes(64 * 1024 * 1024);
+            if let Some(token) = cancellation.as_ref() {
+                spec = spec.with_cancellation(token.clone());
+            }
             let allowed = files.iter().cloned().collect::<HashSet<_>>();
             if let Ok(result) = pipeline.run_command(spec).await {
                 output
@@ -1593,6 +1660,44 @@ program = "custom-lint"
         assert!(
             plan.typecheck.is_none(),
             "lint must not populate the typecheck slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn benchmark_with_cancellation_stops_a_pre_cancelled_token_before_spawn() {
+        // ADR-0028 decision 1: the token reaches the benchmark command spec, so
+        // `run_command`'s pre-spawn cancellation gate — which fires before the
+        // policy-root, cwd and authorization checks — stops it. A pre-cancelled
+        // token therefore proves the wiring without a grant or a real `rustc`
+        // run; mid-flight kill is proven at the `codeforge-verification` layer.
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("Cargo.toml"), "[workspace]\n").expect("cargo");
+        fs::write(
+            temp.path().join(".codeforge.toml"),
+            r#"
+[commands.benchmark]
+program = "rustc"
+args = ["--version"]
+cwd = "."
+timeout_secs = 10
+"#,
+        )
+        .expect("config");
+        let engine = CodeForgeEngine::open(temp.path()).expect("engine");
+        let token = codeforge_protocol::CancellationToken::new();
+        token.cancel();
+        let error = engine
+            .benchmark_with_cancellation(2, token)
+            .await
+            .expect_err("a pre-cancelled token must stop the benchmark before spawn");
+        assert!(
+            matches!(
+                &error,
+                CoreError::Benchmark(codeforge_benchmark::BenchmarkError::Verification(
+                    codeforge_verification::VerificationError::Cancelled { .. }
+                ))
+            ),
+            "unexpected error: {error}"
         );
     }
 }

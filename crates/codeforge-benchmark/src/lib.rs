@@ -233,6 +233,38 @@ mod tests {
         assert!(summary.p95 >= summary.median);
     }
 
+    /// ADR-0028 decision 1: a benchmark spec carrying a pre-cancelled token is
+    /// stopped by `run_command`'s pre-spawn cancellation gate before anything
+    /// spawns, so `measure` surfaces `Cancelled` without running `rustc`. This
+    /// proves the token reaches the benchmark executor; the in-flight kill of an
+    /// already-spawned child is proven at the `codeforge-verification` layer
+    /// (`cancellation_kills_child_and_marks_reason`), not re-proven here.
+    #[tokio::test]
+    async fn a_pre_cancelled_token_stops_measure_before_spawning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = codeforge_protocol::CancellationToken::new();
+        token.cancel();
+        let spec = CommandSpec::new("rustc", ["--version"], dir.path())
+            .timeout(Duration::from_secs(10))
+            .with_policy_root(dir.path())
+            .with_authorization(Authorization::for_workspace(
+                GrantSource::HostSession,
+                dir.path(),
+                [PermissionLevel::Execute],
+                ["rustc"],
+            ))
+            .with_cancellation(token);
+        let runner = BenchmarkRunner::new(0, 2).expect("runner");
+        let error = runner
+            .measure(spec)
+            .await
+            .expect_err("a pre-cancelled token must stop measure before spawning");
+        assert!(matches!(
+            error,
+            BenchmarkError::Verification(VerificationError::Cancelled { .. })
+        ));
+    }
+
     #[tokio::test]
     async fn environment_records_version_and_target_root() {
         let temp = tempfile::tempdir().expect("tempdir");

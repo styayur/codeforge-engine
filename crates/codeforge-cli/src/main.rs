@@ -414,15 +414,15 @@ async fn main() -> ExitCode {
     let cancellation = spawn_ctrl_c_cancellation();
     let result = match cli.command {
         Command::Scan(args) => scan(args).await,
-        Command::Lint(args) | Command::Review(args) => review(args).await,
+        Command::Lint(args) | Command::Review(args) => review(args, cancellation.clone()).await,
         Command::Beautify(args) => beautify(args).await,
-        Command::Refactor(args) => refactor(args).await,
+        Command::Refactor(args) => refactor(args, cancellation.clone()).await,
         Command::Apply(args) => apply(args, cancellation.clone()).await,
         Command::Undo(args) => undo(args).await,
         Command::History(args) => history(args).await,
-        Command::Optimize(args) => optimize(args).await,
+        Command::Optimize(args) => optimize(args, cancellation.clone()).await,
         Command::Verify(args) => verify(args, cancellation.clone()).await,
-        Command::Benchmark(args) => benchmark(args).await,
+        Command::Benchmark(args) => benchmark(args, cancellation.clone()).await,
         Command::Doctor(args) => doctor(args).await,
         Command::Baseline(args) => baseline(args).await,
         Command::Stats(args) => stats(args).await,
@@ -580,14 +580,19 @@ async fn scan(args: CommonArgs) -> Result<()> {
     Ok(())
 }
 
-async fn review(args: CommonArgs) -> Result<()> {
+async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
     let report = if args.include_fixtures {
         engine
-            .review_including_non_production(review_options(&args))
+            .review_including_non_production_with_cancellation(
+                review_options(&args),
+                cancellation.clone(),
+            )
             .await?
     } else {
-        engine.review(review_options(&args)).await?
+        engine
+            .review_with_cancellation(review_options(&args), cancellation.clone())
+            .await?
     };
     let diagnostics = filter_diagnostics(report.diagnostics, &args.engines);
     if args.queue {
@@ -721,9 +726,11 @@ fn review_queue(
     Ok(())
 }
 
-async fn refactor(args: CommonArgs) -> Result<()> {
+async fn refactor(args: CommonArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
-    let report = engine.review(review_options(&args)).await?;
+    let report = engine
+        .review_with_cancellation(review_options(&args), cancellation)
+        .await?;
     let diagnostics = filter_diagnostics(report.diagnostics, &args.engines)
         .into_iter()
         .filter(|diagnostic| !diagnostic.fixes.is_empty())
@@ -761,11 +768,14 @@ async fn apply(args: ApplyArgs, cancellation: CancellationToken) -> Result<()> {
     }
     let engine = open(&args.path)?;
     let report = engine
-        .review(ReviewOptions {
-            languages: Vec::new(),
-            changed_only: false,
-            include_external: args.external,
-        })
+        .review_with_cancellation(
+            ReviewOptions {
+                languages: Vec::new(),
+                changed_only: false,
+                include_external: args.external,
+            },
+            cancellation.clone(),
+        )
         .await?;
     let matches = report
         .diagnostics
@@ -933,9 +943,9 @@ fn print_patch(patch: &codeforge_protocol::Patch) {
     }
 }
 
-async fn optimize(args: CommonArgs) -> Result<()> {
+async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
-    let report = engine.optimize().await?;
+    let report = engine.optimize_with_cancellation(cancellation).await?;
     if args.json {
         print_json(&report)?;
     } else {
@@ -982,9 +992,11 @@ async fn verify(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
     Ok(())
 }
 
-async fn benchmark(args: BenchmarkArgs) -> Result<()> {
+async fn benchmark(args: BenchmarkArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
-    let snapshot = engine.benchmark(args.samples).await?;
+    let snapshot = engine
+        .benchmark_with_cancellation(args.samples, cancellation)
+        .await?;
     if args.json {
         print_json(&snapshot)?;
     } else {
