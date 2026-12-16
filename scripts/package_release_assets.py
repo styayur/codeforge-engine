@@ -35,7 +35,12 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--platform", required=True, choices=("windows", "linux"))
     parser.add_argument("--tag", required=True)
-    parser.add_argument("--cli", required=True, type=Path)
+    parser.add_argument(
+        "--cli",
+        type=Path,
+        default=None,
+        help="codeforge CLI binary; required unless --mcp-only (ADR-0011 decision 1)",
+    )
     parser.add_argument(
         "--mcp",
         type=Path,
@@ -43,7 +48,21 @@ def main() -> None:
         help="Optional codeforge-mcp binary; when given, a separate MCP archive "
         "is produced beside the CLI archive (ADR-0011 decision 1)",
     )
-    parser.add_argument("--bundle-dir", required=True, type=Path)
+    parser.add_argument(
+        "--bundle-dir",
+        type=Path,
+        default=None,
+        help="Desktop bundle directory carrying installer assets; required "
+        "unless --mcp-only",
+    )
+    parser.add_argument(
+        "--mcp-only",
+        action="store_true",
+        help="Package only the MCP server (no CLI, no desktop installers, no "
+        "release notes). This is the same MCP archive code path the release "
+        "pipeline uses, invoked from PR CI so the unpacked-archive acceptance "
+        "runs against the exact staging this repository ships.",
+    )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
 
@@ -51,16 +70,22 @@ def main() -> None:
     tag = args.tag.strip()
     if not tag.startswith("v"):
         fail(f"tag must start with v: {tag!r}")
-    cli = args.cli.resolve()
+    cli = args.cli.resolve() if args.cli is not None else None
     mcp = args.mcp.resolve() if args.mcp is not None else None
-    bundle = args.bundle_dir.resolve()
+    bundle = args.bundle_dir.resolve() if args.bundle_dir is not None else None
     output = args.output.resolve()
-    if not cli.is_file():
+    if args.mcp_only:
+        if mcp is None:
+            fail("--mcp-only requires --mcp")
+    else:
+        if cli is None:
+            fail("--cli is required unless --mcp-only")
+        if bundle is None or not bundle.is_dir():
+            fail(f"bundle directory does not exist: {bundle}")
+    if cli is not None and not cli.is_file():
         fail(f"CLI binary does not exist: {cli}")
     if mcp is not None and not mcp.is_file():
         fail(f"MCP binary does not exist: {mcp}")
-    if not bundle.is_dir():
-        fail(f"bundle directory does not exist: {bundle}")
     if output.name != "artifacts" or not output.is_relative_to(root):
         fail(f"output must be an artifacts directory inside the repository: {output}")
     if output.exists():
@@ -68,7 +93,7 @@ def main() -> None:
     output.mkdir(parents=True)
 
     release_notes = root / "docs" / "releases" / f"{tag}.md"
-    if not release_notes.is_file():
+    if not args.mcp_only and not release_notes.is_file():
         fail(f"release notes do not exist: {release_notes}")
     for required in (root / "README.md", root / "LICENSE"):
         if not required.is_file():
@@ -85,14 +110,16 @@ def main() -> None:
         target = "x86_64-unknown-linux-gnu"
         extension = ".tar.gz"
 
-    if cli.suffix.lower() != suffix:
+    if cli is not None and cli.suffix.lower() != suffix:
         fail(f"CLI binary suffix {cli.suffix!r} does not match platform {args.platform!r}")
     if mcp is not None and mcp.suffix.lower() != suffix:
         fail(f"MCP binary suffix {mcp.suffix!r} does not match platform {args.platform!r}")
 
     # One archive per binary. The CLI archive keeps its published identity byte for
     # byte; the MCP server ships beside it under its own name (ADR-0011 decision 1).
-    archives = [("cli", cli, f"codeforge-cli-{tag}-{target}")]
+    archives = []
+    if cli is not None:
+        archives.append(("cli", cli, f"codeforge-cli-{tag}-{target}"))
     if mcp is not None:
         archives.append(("mcp", mcp, f"codeforge-mcp-{tag}-{target}"))
 
@@ -103,7 +130,8 @@ def main() -> None:
             shutil.copy2(binary, staging / binary.name)
             shutil.copy2(root / "README.md", staging / "README.md")
             shutil.copy2(root / "LICENSE", staging / "LICENSE")
-            shutil.copy2(release_notes, staging / "RELEASE_NOTES.md")
+            if not args.mcp_only:
+                shutil.copy2(release_notes, staging / "RELEASE_NOTES.md")
 
             archive = output / f"{archive_root}{extension}"
             if args.platform == "windows":
@@ -122,10 +150,13 @@ def main() -> None:
                         with path.open("rb") as source:
                             bundle_file.addfile(info, source)
 
-    found = [path for path in bundle.rglob("*") if path.is_file()]
-    installers = [path for path in found if path.suffix.lower() in expected_installers]
-    if not installers:
-        fail(f"no {args.platform} installer assets found under {bundle}")
+    if args.mcp_only:
+        installers = []
+    else:
+        found = [path for path in bundle.rglob("*") if path.is_file()]
+        installers = [path for path in found if path.suffix.lower() in expected_installers]
+        if not installers:
+            fail(f"no {args.platform} installer assets found under {bundle}")
     seen: set[str] = set()
     for installer in installers:
         destination_name = normalized(installer.name)
