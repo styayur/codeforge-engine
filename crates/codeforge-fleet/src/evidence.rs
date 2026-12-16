@@ -160,7 +160,15 @@ impl EvidenceWriter {
         }
         let mut reports = std::fs::read_dir(&self.root)?
             .filter_map(Result::ok)
-            .map(|entry| entry.path())
+            // `DirEntry::file_type` reports the entry's own type without
+            // following, so a symlinked directory entry is rejected here. The
+            // later `report.json` probe and `metadata` call both follow symlinks,
+            // which would otherwise let a link inside the evidence root return a
+            // path the root does not really contain (PB-07b read-side).
+            .filter_map(|entry| match entry.file_type() {
+                Ok(file_type) if file_type.is_symlink() => None,
+                _ => Some(entry.path()),
+            })
             .filter(|path| path.join("report.json").is_file())
             .filter_map(|path| {
                 std::fs::metadata(&path)
