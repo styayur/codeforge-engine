@@ -257,7 +257,11 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                         "description": "Before-hashes the caller expects; a mismatch rejects the change instead of overwriting.",
                     },
                     "allow_review_required": { "type": "boolean" },
-                    "require_verification": { "type": "array", "items": { "type": "string" } },
+                    "require_verification": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Constraint, not a control: apply always enforces syntax verification and cannot be asked for more or less. Only [\"syntax\"] is accepted; any other slot is rejected as CF_VERIFY_UNAVAILABLE rather than silently downgraded.",
+                    },
                 }),
                 &["root"],
             ),
