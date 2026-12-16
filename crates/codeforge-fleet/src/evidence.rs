@@ -295,6 +295,17 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
         ))
     })?;
     std::fs::create_dir_all(parent)?;
+    // The write site must not follow a symlinked ancestor: a link planted in the
+    // target directory (or above it) would redirect the evidence write outside
+    // the report root. `bind_pending` only proves lexical containment, so the
+    // ancestor walk is this writer's own gate, matching the workspace writer's
+    // link-ancestor check (ADR-0013 decision 4, path.rs `bind_pending`).
+    if has_symlink_ancestor(parent) {
+        return Err(FleetError::Io(std::io::Error::other(format!(
+            "evidence path has a symlinked ancestor: {}",
+            path.display()
+        ))));
+    }
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -303,7 +314,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
         uuid::Uuid::new_v4()
     ));
     {
-        let mut file = std::fs::File::create(&temporary)?;
+        // `create_new` rather than `create`: the temp name carries a uuid, so a
+        // collision means something already planted this path, which must not be
+        // silently truncated.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
         std::io::Write::write_all(&mut file, bytes)?;
         file.sync_all()?;
     }
@@ -320,6 +337,24 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
     }
     std::fs::rename(&temporary, path)?;
     Ok(())
+}
+
+/// True if any ancestor directory of `path` (up to the filesystem root) is a
+/// symlink. `symlink_metadata` does not follow the link, so this catches a link
+/// planted in the target directory or above it before a write redirects outside
+/// the report root.
+fn has_symlink_ancestor(path: &Path) -> bool {
+    let mut current = path;
+    loop {
+        match std::fs::symlink_metadata(current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            _ => {}
+        }
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -428,5 +463,59 @@ mod tests {
             .parent()
             .expect("report parent")
             .to_path_buf()
+    }
+
+    /// PB-07b write-side: `bind_pending` is purely lexical, so it cannot see a
+    /// directory link planted at the report directory itself. The writer's own
+    /// link-ancestor walk is the only gate. A junction (Windows, no elevation) or
+    /// symlink (unix) at the report dir must redirect nothing outside. Mirrors
+    /// `workspace::tests::write_artifact_rejects_a_linked_directory_pointing_outside`.
+    #[test]
+    fn evidence_write_refuses_a_report_directory_that_is_a_link_to_outside() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("reports");
+        std::fs::create_dir_all(&root).expect("report root");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        let id = "run-linked";
+        create_directory_link(&root.join(id), &outside);
+
+        let writer = EvidenceWriter::new(root);
+        let error = writer
+            .write(input(id, temp.path()))
+            .expect_err("a linked report directory must not redirect the write outside");
+        assert!(
+            matches!(error, FleetError::Io(_)),
+            "the link-ancestor walk refuses with an Io error, got {error:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("outside")
+                .next()
+                .is_none(),
+            "nothing may be created at the link target"
+        );
+    }
+
+    fn create_directory_link(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("mklink /J");
+            assert!(
+                status.success(),
+                "junction creation failed for {}; the test cannot pass vacuously",
+                link.display()
+            );
+        }
     }
 }
