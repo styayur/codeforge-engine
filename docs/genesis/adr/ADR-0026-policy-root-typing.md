@@ -61,4 +61,4 @@
 
 - 本 ADR 是**设计评估**、零代码变更，故无测试可跑；其依据均来自对当前源码的直接阅读（`verification/src/lib.rs:47/:55-75/:99/:106-109/:174-176/:259-264/:394-432/:844-865`、`fleet/src/tools.rs:233/:240-266`、`git/src/lib.rs:321/:342-348/:364/:515-539`、`tests/failure_modes.rs:99`，以及 `CommandSpec::new` 生产调用点的 `grep` 枚举），非推断。
 - 「漏绑导致生产静默失效」的事故发生率未统计（属再议条件 1 的触发证据，当前无样本）。
-- 本决策不改变任何既有验证状态；§7 ③ 之外的余项（`root_arg` 类型化、`fleet.toml` 的 `workspace_root`、取消变体、`allow_review_required` 惰性属性）不受影响，仍各自待处置。
+- 本决策不改变任何既有验证状态；§7 ③ 之外的余项（`root_arg` 类型化、`fleet.toml` 的 `workspace_root`、取消变体、`allow_review_required` 惰性属性）不受影响。**〔2026-12-16 更新：上述四项已分别由 [ADR-0027](ADR-0027-root-arg-and-fleet-workspace-root.md)（`root_arg`/`workspace_root`）、[ADR-0028](ADR-0028-cancellation-variants-for-remaining-commands.md)（取消变体）、[ADR-0029](ADR-0029-allow-review-required-disposition.md)（`allow_review_required`）处置，不再待决。〕**

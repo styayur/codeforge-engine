@@ -256,7 +256,6 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                         },
                         "description": "Before-hashes the caller expects; a mismatch rejects the change instead of overwriting.",
                     },
-                    "allow_review_required": { "type": "boolean" },
                     "require_verification": {
                         "type": "array",
                         "items": { "type": "string" },

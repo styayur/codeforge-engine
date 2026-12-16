@@ -24,7 +24,7 @@
 - **能力**：`change_apply` 的 advertised schema 现在如实告诉客户端 `require_verification` 是约束而非控制；请求不可用验证会得到显式 `CF_VERIFY_UNAVAILABLE` 而非静默降级。
 - **未变**：拒绝行为、引擎调用、门禁语义、必填性、wire 结构全部逐字不变；`codeforge-mcp` 无代码逻辑改动。
 - **代价**：一条 schema `description`；ADR-0021 的余项 ⑧ 闭合。
-- **残留缺口（不因本单元闭合）**：`allow_review_required`（`registry.rs:259`）是**完全惰性**的 advertised 属性——全仓除 schema 外零读取，连拒绝门都没有。它与 `require_verification` 不同（后者至少拒绝不可用槽位），处置应同样单独决策（删除或实现），本 ADR 不顺手处置它，仅在此登记为下一余项。
+- **残留缺口（不因本单元闭合）**：`allow_review_required`（`registry.rs:259`）是**完全惰性**的 advertised 属性——全仓除 schema 外零读取，连拒绝门都没有。它与 `require_verification` 不同（后者至少拒绝不可用槽位），处置应同样单独决策（删除或实现），本 ADR 不顺手处置它，仅在此登记为下一余项。**〔2026-12-16 更新：已由 [ADR-0029](ADR-0029-allow-review-required-disposition.md) 决策为删除并实施（`registry.rs:259` 与 `AGENT_INTERFACE.md:200` 已移除该属性），本余项闭合。〕**
 
 ## 替代方案
 
@@ -41,5 +41,5 @@
 ## 未验证
 
 - **schema `description` 变化是否影响任何 registry 结构断言未在本机复核**：`no_advertised_property_is_an_empty_schema` 与 `change_preview_advertises_both_source_variants` 等断言的是 schema 结构而非 `description` 文本，加 `description` 不改变结构；但**未在 runner 复跑证明**，不得据本机推断 runner 全绿。
-- **`allow_review_required` 的处置未决**：它是完全惰性的 advertised 属性（零读取、无拒绝门），与 `require_verification` 的"约束门"不同；删除或实现都属 wire 契约变更，需单独 ADR，本单元不处置。
+- **`allow_review_required` 的处置未决**：它是完全惰性的 advertised 属性（零读取、无拒绝门），与 `require_verification` 的"约束门"不同；删除或实现都属 wire 契约变更，需单独 ADR，本单元不处置。**〔2026-12-16 更新：已由 [ADR-0029](ADR-0029-allow-review-required-disposition.md) 处置（决策为删除），不再未决。〕**
 - **第二类真实外部 Agent 对 `require_verification` 的消费未观测**：schema 描述澄清对真实客户端的可读性提升属第二类验收，未取证据。

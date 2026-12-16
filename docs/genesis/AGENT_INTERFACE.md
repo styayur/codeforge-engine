@@ -197,7 +197,7 @@
 
 - **用途**：在事务内应用变更。
 - **权限**：`Write`
-- **输入**：`{ root, preview_id | patch, expected_before_hashes: [{path, hash}], allow_review_required?: bool, verification?: {require: ["syntax"], plan_id?} }`
+- **输入**：`{ root, preview_id | patch, expected_before_hashes: [{path, hash}], verification?: {require: ["syntax"], plan_id?} }`
 - **输出**：`{ transaction_id, applied: [{path, before_hash, after_hash}], verification?: {...}, evidence: [...] }`
 - **错误**：`CF_CHANGE_STALE_PREVIEW`、`CF_CHANGE_UNDO_CONFLICT`、`CF_PATH_ESCAPE`、`CF_SYMLINK_ESCAPE`、`CF_POLICY_DENIED`、`CF_VERIFY_REJECTED`
 - **证据**：`transaction`（补丁、哈希、审批来源）+ 验证证据。
