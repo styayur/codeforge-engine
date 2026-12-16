@@ -114,7 +114,7 @@
 | 工作区内可执行文件发现（`node_modules/.bin`、`venv`、`.venv`、`tools`） | `crates/codeforge-engines/src/tools.rs:363-382` |
 | `.codeforge.toml` 任意命令被执行（来自被打开仓库） | `crates/codeforge-core/src/config.rs:34-54` → `verification/src/lib.rs:178` |
 | `codeql --program` 执行调用方指定的任意程序 | `crates/codeforge-cli/src/main.rs:461` |
-| git 写操作（`switch -c`/`add`/`commit`/`push`）无 dry-run、无确认、无回滚 | `crates/codeforge-git/src/lib.rs:369,376,395,406`。**部分闭合（PB-07h，[ADR-0018](adr/ADR-0018-git-spawn-hardening.md)）**：仓库自带的 `core.fsmonitor`/`filter.*`/`diff.*`/钩子/`core.sshCommand` 已不再被这些调用执行（见 §4.2）；`Execute`/`Publish` 分级、dry-run 与回滚仍是余项（ADR-0019） |
+| git 写操作（`switch -c`/`add`/`commit`/`push`）无 dry-run、无确认、无回滚 | `crates/codeforge-git/src/lib.rs:369,376,395,406`。**部分闭合（PB-07h，[ADR-0018](adr/ADR-0018-git-spawn-hardening.md)；分级，PB-07l，[ADR-0019](adr/ADR-0019-git-write-path-policy-grading.md)）**：仓库自带的 `core.fsmonitor`/`filter.*`/`diff.*`/钩子/`core.sshCommand` 已不再被这些调用执行（见 §4.2）；`Write`/`Publish` 分级**已落地**——`create_branch`/`stage_paths`/`commit` 按 `Write`、`push_branch` 按 `Publish` 经 `PolicyEngine`，未绑根/未授权即拒为 `GitError::PolicyDenied`（`CF_POLICY_ROOT_MISSING`/`CF_POLICY_DENIED`/`CF_POLICY_PUBLISH_DENIED`），只读方法不分级；dry-run 与回滚仍是余项 |
 | ~~git `discover` 同步阻塞且无超时~~ **已闭合（PB-07h）** | `crates/codeforge-git/src/lib.rs:223-273`：同步路径改为 reader 线程 + 到期 `kill()`，与异步路径同为 30 s 上界；`stdin(null)` 使 git 不会等待终端输入。原缺口位置为 `codeforge-git/src/lib.rs:58`（基线 `a787877`） |
 | 超时只杀直接子进程（代码注释自认） | `crates/codeforge-verification/src/lib.rs:217-219` |
 | 外部引擎失败被静默吞掉 | `crates/codeforge-core/src/lib.rs:679,710` |
@@ -135,7 +135,7 @@ CE-01…CE-08 管的是"CodeForge 自己要跑什么程序"。这一节管的是
 | git spawn 的环境走单一允许列表，`GIT_DIR`/`GIT_WORK_TREE` 等重定向变量不存活 | `codeforge_protocol::spawn::inherited_environment_allowlist`（verification 复用同一份） | protocol `allowlist_never_carries_repository_redirection_variables`/`allowlist_keeps_the_locators_a_program_needs_to_start`；集成 `ambient_git_directory_cannot_redirect_the_probed_repository`（含 `GIT_DIR` 覆盖 `-C` 的对照样本） |
 | 同步 git 调用有上界，不无限阻塞 | `spawn_sync` 的 reader 线程 + 到期 `kill()`；异步侧 `kill_on_drop` + `timeout` | 见 §4.1 已闭合行 |
 
-**这一节不声称**"分析不可信仓库是安全的"：git 自身的攻击面（`.git/index` 结构损坏、`safe.directory`、配置引入文件越读越远）不在范围内，git 写路径的政策分级也未做（CE-08 的 pending 项）。加固是纵深防御的一层，天花板是 ADR-0019。
+**这一节不声称**"分析不可信仓库是安全的"：git 自身的攻击面（`.git/index` 结构损坏、`safe.directory`、配置引入文件越读越远）不在范围内，git 写路径的政策分级**已落地**（[ADR-0019](adr/ADR-0019-git-write-path-policy-grading.md)，PB-07l：`Write`/`Publish` 经 `PolicyEngine`，未绑/未授权即拒）。加固是纵深防御的一层。
 
 ## 5. 进程隔离适配器
 
