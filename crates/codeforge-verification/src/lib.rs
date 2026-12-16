@@ -565,6 +565,13 @@ async fn poll_cancellation(token: Option<&CancellationToken>) {
     }
 }
 
+// Cleanup for a child this pipeline already spawned, on the cancel/timeout path.
+// It stays a raw spawn rather than going through `run_command` on purpose:
+// ADR-0014 decision 5 keeps process-group termination and `PATH` resolution out
+// of the policy engine, and routing the cleanup through policy would let a
+// refusal leave the child running — defeating the cancellation guarantee. The
+// program is fixed (`taskkill`, a Windows system tool) and the pid comes from
+// our own child, so neither is attacker-chosen.
 #[cfg(windows)]
 fn kill_tree(pid: u32) -> std::io::Result<()> {
     let output = std::process::Command::new("taskkill")

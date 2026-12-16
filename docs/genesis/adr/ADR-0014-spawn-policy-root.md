@@ -1,6 +1,6 @@
 # ADR-0014：子进程执行根必须显式（PB-07c）
 
-- 状态：**已批准并实施第 1–3 条决策**（验证表逐条给本机证据，三条判定测的 Linux/Windows runner 结果已在 `3463452` 回填，补跑取得的真实端到端结果见"未验证"第 2 条与 [ADR-0015](ADR-0015-fleet-sandbox-verification.md)；第 4–5 条明确留给下一批；决策 3 的构造点清单在实施中被复核并更正，见"背景"第 1 点与"实施中发现"）
+- 状态：**已批准并实施第 1–3 条决策**（验证表逐条给本机证据，三条判定测的 Linux/Windows runner 结果已在 `3463452` 回填，补跑取得的真实端到端结果见"未验证"第 2 条与 [ADR-0015](ADR-0015-fleet-sandbox-verification.md)）；**决策 4 已由 [ADR-0022](ADR-0022-publish-level-grading.md) 实施**（`gh pr` 提到 `Publish`）；**决策 5 的"独立重构"裸 spawn 收编已在本批收口 benchmark `command_output`**，`kill_tree`（进程终止）按决策 5 确认为刻意豁免，其余随 ADR-0018/0022 关闭或改走 `probe_command()`/`run_command`，详见"未验证"第 1 条；决策 3 的构造点清单在实施中被复核并更正，见"背景"第 1 点与"实施中发现"
 - 日期：2026-12-15
 - 审计基线：分支 `genesis/g1-implementation` @ `c9e1710`
 - 关联：[ADR-0004](ADR-0004-security-model.md)（默认拒绝）、[ADR-0006](ADR-0006-trusted-authorization-sources.md)（可信授权来源）、[ADR-0013](ADR-0013-workspace-path-type.md) 决策 8（本 ADR 兑现其中列为 PB-07c 的部分）、[SECURITY_MODEL.md](../SECURITY_MODEL.md)（"子进程执行边界依赖 PATH 解析与环境允许列表"行）、[ACCEPTANCE_MATRIX.md](../ACCEPTANCE_MATRIX.md) PB-07 行
@@ -69,7 +69,7 @@
 
 ## 未验证
 
-- 8 处裸 `Command::new`（git ×5、fleet doctor ×2、benchmark 内部 ×1、`gh pr` ×2）**仍在 verification 之外自行 spawn**，本 ADR 的两条判定对它们不适用。
+- ~~8 处裸 `Command::new`（git ×5、fleet doctor ×2、benchmark 内部 ×1、`gh pr` ×2）仍在 verification 之外自行 spawn~~ **该清单已被后续批次逐项关闭，本批再收编最后一处生产侧裸 spawn**：git ×5 随 [ADR-0018](ADR-0018-git-spawn-hardening.md) 收进 `GitInvocation`（三处 `Command::new("git")` 是刻意保留的加固出口，仍不受 `PolicyEngine` 管辖 = ADR-0019 缺口）、fleet doctor ×2 改走 `probe_command()`、`gh pr` ×2 走 `run_command` 并由 [ADR-0022](ADR-0022-publish-level-grading.md) 提到 `Publish`。**benchmark 内部 ×1（`command_output`，`rustc`/`cargo --version` 探测，经 `environment_at` 由 `core/src/lib.rs` 两条生产路径可达，旧实现继承全部宿主环境、无超时、无政策根、无程序允许列表 ⇒ CE-04/CE-06 在该路径不成立）已收编**：改为 `probe_version()` 经 `run_command` 执行，照本 ADR 决策 3 的探测口径（根＝可执行文件所在目录、级别＝`Analyze`、10 s 超时、**调用方自己的授权透传**而非读环境），解析复用 `codeforge-engines::find_executable`（不复制第二份 `PATH` 解析器）；三条新测钉住诚实口径——无 grant 下仍可记录版本（`Analyze` 默认开放）、缺失工具降级为 `None` 而非拖垮整个快照、绝对路径探测被"只点名另一程序的 `Analyze` 列表"拒绝（`CF_POLICY_COMMAND_DENIED`，[ADR-0016](ADR-0016-program-spelling.md) 决策 2 的裸名与绝对路径不互认）。**Windows `kill_tree`（进程树终止）按决策 5 确认为刻意豁免、不收编**：它是本流水线自家子进程在取消/超时路径上的清理，程序固定（`taskkill`）、pid 来自自家子进程，两者均非攻击者可操纵；若纳入政策引擎，一次拒绝就会让子进程继续运行，破坏第二类验收会话 D1 验证过的取消保证（`notifications/cancelled` → 在飞取消 → 无残留 `ping.exe`）。豁免理由已就地写入 `crates/codeforge-verification/src/lib.rs` 的注释。决策 5 的另两项（`env_clear` + 环境允许列表、`PATH` 解析）仍按"现有实现不动"。
 - `gh pr` 的 `Publish` 级授权未落（决策 4），当前它随适配器命令吃 `Execute` 口径。
 - 三条判定测试的 runner 结果已回填（见"验证"表上方段落），但**有 grant 会话下的成功路径本身只在**本机 GNU 验过；runner 只跑测试，不跑真实 `benchmark`/`fleet run`，macOS 无作业。**改绑后的端到端真实成功执行已在补跑中取得**：`codeforge benchmark` 以解析后的确切程序路径 grant 跑到 exit 0（3 样本，median 72.161 ms / p95 74.868 ms / variance 5.221550），`codeforge doctor` 在无任何 grant 下真实执行探针（`rustfmt 1.11.0-stable (20ddd01716 2026-11-25)`、`cargo 1.100.1 (3acc79c0c 2026-11-05)`、`gofmt` 可执行、缺失工具报 `missing` 而非拒绝，exit 0）——证实"可执行文件目录 + `Analyze`"这条探测口径可用，`fleet format --apply` 见下一行的交叉结果。本机 GNU 全绿不等于 runner 复验完成。
 - **补跑端到端时暴露了一个先于本 ADR 存在的 fleet 缺陷**：格式化流水线把仓库范围的 edit 重放到已经含有该改动的 sandbox，损坏后被验证状态，导致合法改动被判 `VerificationFailure`。该缺陷及其修复、两次真实成功运行（宽/窄两种 grant 口径）逐条记在 [ADR-0015](ADR-0015-fleet-sandbox-verification.md)；本 ADR 的"适配器绑 sandbox 根"结论在其中得到正面验证（拒绝消息里的根正是 `\\?\D:\temp\…\workspace`，不是仓库路径）。

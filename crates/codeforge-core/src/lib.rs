@@ -497,7 +497,8 @@ impl CodeForgeEngine {
             summary,
             warmup: 1,
             samples,
-            environment: codeforge_benchmark::environment_at(self.root()),
+            environment: codeforge_benchmark::environment_at(self.root(), &self.authorization)
+                .await,
         })
     }
 
@@ -583,7 +584,13 @@ impl CodeForgeEngine {
                 let runner = BenchmarkRunner::new(1, 3)?;
                 Some(
                     runner
-                        .compare_at(self.root(), "optimization", before, after)
+                        .compare_at(
+                            self.root(),
+                            "optimization",
+                            before,
+                            after,
+                            &self.authorization,
+                        )
                         .await?,
                 )
             }

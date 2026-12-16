@@ -2,10 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
+use codeforge_engines::find_executable;
 use codeforge_git::{head_sync, worktree_dirty};
 use codeforge_protocol::{BenchmarkResult, TimingSummary};
-use codeforge_verification::{CommandSpec, VerificationError, VerificationPipeline};
+use codeforge_verification::{
+    Authorization, CommandSpec, PermissionLevel, VerificationError, VerificationPipeline,
+};
+
+/// How long a version probe may take. A probe only asks a toolchain for its
+/// version, so anything slower means the tool is broken rather than busy.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum BenchmarkError {
@@ -75,8 +83,13 @@ impl BenchmarkRunner {
         metric: impl Into<String>,
         before_command: CommandSpec,
         after_command: CommandSpec,
+        authorization: &Authorization,
     ) -> Result<BenchmarkResult, BenchmarkError> {
-        self.compare_at(Path::new("."), metric, before_command, after_command)
+        let root = before_command
+            .policy_root()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| Path::new(".").to_path_buf());
+        self.compare_at(&root, metric, before_command, after_command, authorization)
             .await
     }
 
@@ -86,6 +99,7 @@ impl BenchmarkRunner {
         metric: impl Into<String>,
         before_command: CommandSpec,
         after_command: CommandSpec,
+        authorization: &Authorization,
     ) -> Result<BenchmarkResult, BenchmarkError> {
         let command = Some(before_command.command_line());
         let before = self.measure(before_command).await?;
@@ -102,17 +116,19 @@ impl BenchmarkRunner {
             warmup: self.warmup,
             samples: self.samples,
             command,
-            environment: environment_at(root),
+            environment: environment_at(root, authorization).await,
             timestamp: chrono::Utc::now(),
         })
     }
 }
 
-pub fn environment() -> BTreeMap<String, String> {
-    environment_at(Path::new("."))
-}
-
-pub fn environment_at(root: &Path) -> BTreeMap<String, String> {
+/// Records the toolchain the measurement ran under. The version probes go
+/// through the same executor as every other spawn and against the caller's own
+/// grant set, so recording them cannot silently widen what this process may run.
+pub async fn environment_at(
+    root: &Path,
+    authorization: &Authorization,
+) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert("os".to_owned(), std::env::consts::OS.to_owned());
     values.insert("arch".to_owned(), std::env::consts::ARCH.to_owned());
@@ -133,31 +149,65 @@ pub fn environment_at(root: &Path) -> BTreeMap<String, String> {
             if dirty { "dirty" } else { "clean" }.to_owned(),
         );
     }
-    if let Some(rustc) = command_output(root, "rustc", &["--version"]) {
-        values.insert("rustc".to_owned(), rustc);
-    }
-    if let Some(cargo) = command_output(root, "cargo", &["--version"]) {
-        values.insert("cargo".to_owned(), cargo);
+    for program in ["rustc", "cargo"] {
+        if let Some(version) = probe_version(authorization, program).await {
+            values.insert(program.to_owned(), version);
+        }
     }
     values
 }
 
-fn command_output(root: &Path, program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .current_dir(root)
-        .output()
-        .ok()?;
-    if !output.status.success() {
+/// Toolchain version probe, through the same executor as every other spawn.
+///
+/// It used to call `std::process::Command` directly, which bypassed all of the
+/// boundaries `run_command` enforces: no policy root, no timeout, and the whole
+/// ambient environment inherited. ADR-0014 decision 3 already settled this shape
+/// for probe sites, so the direct spawn was an omission rather than a different
+/// rule.
+///
+/// The root is the directory the executable lives in, not the analyzed workspace:
+/// a probe reads nothing from that workspace, and binding the workspace root would
+/// make decision 2's containment check refuse the probe because its `cwd` lies
+/// outside. This is the same root the `doctor` and fleet `version()` probes use.
+///
+/// `Analyze` needs no grant (`needs_grant()` is false), so toolchain detection
+/// keeps working under any grant set; a host that states an explicit program list
+/// *for the `Analyze` level* can still narrow it, and because the probe names the
+/// resolved absolute path, a bare-name list does not cover it (ADR-0016 decision
+/// 2 keeps the two as distinct authorities). The workspace's own `.codeforge`
+/// policy is deliberately **not** injected here: the probe runs in the toolchain
+/// directory and reads nothing from the repository, matching the other probe
+/// sites.
+///
+/// `authorization` is the caller's own grant set, threaded down rather than read
+/// from the ambient environment here, so a probe cannot consult a wider authority
+/// than the engine gave the command it is describing.
+///
+/// `None` means "no version recorded", which covers both a tool that is not on
+/// `PATH` and a probe the policy refused; the two are not distinguished here
+/// because this only feeds descriptive snapshot metadata.
+async fn probe_version(authorization: &Authorization, program: &str) -> Option<String> {
+    let executable = find_executable(program)?;
+    let probe_root = executable
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let spec = CommandSpec::new(&executable, ["--version"], probe_root)
+        .timeout(PROBE_TIMEOUT)
+        .with_policy_root(probe_root)
+        .with_policy_level(PermissionLevel::Analyze)
+        .with_authorization(authorization.clone());
+    let result = VerificationPipeline.run_command(spec).await.ok()?;
+    if !result.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    Some(text)
+    Some(result.stdout.trim().to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codeforge_protocol::policy::Grant;
     use codeforge_verification::{Authorization, GrantSource, PermissionLevel};
     use std::time::Duration;
 
@@ -183,13 +233,71 @@ mod tests {
         assert!(summary.p95 >= summary.median);
     }
 
-    #[test]
-    fn environment_records_version_and_target_root() {
+    #[tokio::test]
+    async fn environment_records_version_and_target_root() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let values = environment_at(temp.path());
+        let values = environment_at(temp.path(), &Authorization::empty()).await;
         assert_eq!(values["codeforge_version"], env!("CARGO_PKG_VERSION"));
         assert!(values.contains_key("os"));
         assert!(values.contains_key("arch"));
         assert!(!values.contains_key("git_commit"));
+    }
+
+    /// The probe that used to spawn unconditionally must still record a version
+    /// under *no* grant, because `Analyze` is open by default. This is the
+    /// behaviour the direct spawn had for free; going through the pipeline must
+    /// not regress it. `rustc` on `PATH` is already a dependency of
+    /// `measures_real_process_samples` above.
+    #[tokio::test]
+    async fn probe_records_a_version_under_no_grant() {
+        let version = probe_version(&Authorization::empty(), "rustc")
+            .await
+            .expect("Analyze is open by default, so the probe must run");
+        assert!(
+            version.contains("rustc"),
+            "unexpected probe output: {version}"
+        );
+    }
+
+    /// A tool that is not installed degrades to "no version recorded" rather than
+    /// failing the whole snapshot.
+    #[tokio::test]
+    async fn probe_returns_none_for_a_missing_program() {
+        assert!(
+            probe_version(&Authorization::empty(), "codeforge-no-such-tool")
+                .await
+                .is_none()
+        );
+    }
+
+    /// The probe names the resolved absolute path, so an `Analyze` list stated
+    /// under a bare name does not cover it (ADR-0016 decision 2). The refusal is
+    /// a policy denial at the executor, which `probe_version` collapses to `None`;
+    /// asserting it here at the `run_command` layer keeps the two causes
+    /// distinguishable.
+    #[tokio::test]
+    async fn probe_is_refused_when_an_analyze_list_names_only_another_program() {
+        let executable = find_executable("rustc").expect("rustc on PATH");
+        let probe_root = executable.parent().expect("parent directory");
+        // Any-workspace grant (empty list) stating programs for `Analyze` only.
+        let authorization = Authorization::with_grants([Grant::new(
+            GrantSource::HostSession,
+            [],
+            [PermissionLevel::Analyze],
+            ["cargo"],
+        )]);
+        let spec = CommandSpec::new(&executable, ["--version"], probe_root)
+            .timeout(PROBE_TIMEOUT)
+            .with_policy_root(probe_root)
+            .with_policy_level(PermissionLevel::Analyze)
+            .with_authorization(authorization);
+        let error = VerificationPipeline
+            .run_command(spec)
+            .await
+            .expect_err("an absolute-path probe is not covered by a bare-name list");
+        assert!(
+            error.to_string().contains("allow-list"),
+            "the refusal must be the command allow-list, not a start failure: {error}"
+        );
     }
 }

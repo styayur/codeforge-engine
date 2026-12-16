@@ -9,6 +9,7 @@ description.workspace = true
 repository.workspace = true
 
 [dependencies]
+codeforge-engines.workspace = true
 codeforge-git.workspace = true
 codeforge-protocol.workspace = true
 codeforge-verification.workspace = true
