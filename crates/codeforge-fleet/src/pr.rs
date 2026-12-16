@@ -1,4 +1,4 @@
-use codeforge_verification::{CommandSpec, PermissionLevel, VerificationPipeline};
+use codeforge_verification::{Authorization, CommandSpec, PermissionLevel, VerificationPipeline};
 use sha2::Digest;
 use std::path::{Path, PathBuf};
 
@@ -53,8 +53,11 @@ impl PrManager {
         repository_root: &Path,
         branch: &str,
         require_clean_tree: bool,
+        authorization: &Authorization,
     ) -> Result<(), FleetError> {
-        let repository = GitRepository::discover(repository_root)?;
+        let repository = GitRepository::discover(repository_root)?
+            .with_policy_root(repository_root)
+            .with_authorization(authorization.clone());
         if require_clean_tree && !repository.is_clean().await? {
             return Err(FleetError::SafetyRefusal {
                 repository: repository_root.display().to_string(),
@@ -79,6 +82,7 @@ impl PrManager {
         branch: &str,
         paths: &[PathBuf],
         mode: &PrMode,
+        authorization: &Authorization,
     ) -> Result<PrOutcome, FleetError> {
         if matches!(mode, PrMode::Disabled) {
             return Ok(PrOutcome::Disabled);
@@ -100,7 +104,9 @@ impl PrManager {
         } else {
             None
         };
-        let repository = GitRepository::discover(repository_root)?;
+        let repository = GitRepository::discover(repository_root)?
+            .with_policy_root(repository_root)
+            .with_authorization(authorization.clone());
         if repository.branch().await? != branch {
             return Err(FleetError::SafetyRefusal {
                 repository: repository_root.display().to_string(),

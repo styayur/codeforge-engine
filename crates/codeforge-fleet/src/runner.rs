@@ -12,7 +12,7 @@ use codeforge_protocol::{
     TransformationClass, VerificationResult, VerificationStatus,
 };
 use codeforge_transform::{ApplyOptions, PreparedChange, TransactionManager};
-use codeforge_verification::RepositoryPolicy;
+use codeforge_verification::{Authorization, RepositoryPolicy};
 use sha2::Digest;
 use tokio::sync::{Mutex, Semaphore};
 use tracing::Instrument;
@@ -64,6 +64,11 @@ pub struct FleetRunOptions {
     pub include_external: bool,
     pub benchmark_samples: usize,
     pub report_dir: Option<PathBuf>,
+    /// Trusted grant set consulted by graded write actions (ADR-0019). Defaults
+    /// to the ambient host authorization (`CODEFORGE_ALLOW_*` + trusted TOML),
+    /// matching `CodeForgeEngine` and the MCP surface; an embedding host that
+    /// holds its own grant set can override it with `with_authorization`.
+    pub authorization: Authorization,
 }
 
 impl FleetRunOptions {
@@ -80,6 +85,7 @@ impl FleetRunOptions {
             include_external: false,
             benchmark_samples: 5,
             report_dir: None,
+            authorization: Authorization::ambient(),
         }
     }
 
@@ -98,6 +104,7 @@ pub struct RepoExecutionContext {
     pub options: FleetRunOptions,
     pub tools: Arc<ToolRegistry>,
     pub toolchain: ToolchainSnapshot,
+    pub authorization: Authorization,
 }
 
 #[async_trait]
@@ -207,6 +214,7 @@ impl FleetRunner {
                 options: options.clone(),
                 tools: tools.clone(),
                 toolchain: toolchain.clone(),
+                authorization: options.authorization.clone(),
             };
             let executor = executor.clone();
             let semaphore = semaphore.clone();
@@ -745,6 +753,7 @@ async fn run_formatter_pipeline(
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
+                    &context.authorization,
                 )
                 .await?;
         }
@@ -777,6 +786,7 @@ async fn run_formatter_pipeline(
                             sandbox_verification.evidence_level()
                         ),
                     },
+                    &context.authorization,
                 )
                 .await?;
             message.push_str(&format!("; PR outcome: {outcome:?}"));
@@ -937,6 +947,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
+                    &context.authorization,
                 )
                 .await?;
         }
@@ -974,6 +985,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
                             sandbox_verification.evidence_level()
                         ),
                     },
+                    &context.authorization,
                 )
                 .await?;
             message.push_str(&format!("; PR outcome: {outcome:?}"));

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use codeforge_protocol::policy::{Authorization, PermissionLevel, PolicyEngine};
 use codeforge_protocol::spawn::inherited_environment_allowlist;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -72,6 +73,8 @@ pub enum GitError {
          that would execute them"
     )]
     RepositoryProgramsUnenumerable(PathBuf),
+    #[error("git write action refused by policy ({code}): {message}")]
+    PolicyDenied { code: String, message: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -314,6 +317,8 @@ pub struct GitRepository {
     root: PathBuf,
     timeout: Duration,
     programs: RepositoryPrograms,
+    authorization: Option<Authorization>,
+    policy_root: Option<PathBuf>,
 }
 
 impl GitRepository {
@@ -338,7 +343,27 @@ impl GitRepository {
             programs: RepositoryPrograms::collect(&root, DEFAULT_TIMEOUT),
             root,
             timeout: DEFAULT_TIMEOUT,
+            authorization: None,
+            policy_root: None,
         })
+    }
+
+    /// Pins the trusted grant set consulted by every write action on this
+    /// handle. Without it, write actions are refused rather than spawned
+    /// unchecked (ADR-0019 decision 2): `discover` leaves this `None`, matching
+    /// the "unbound means deny" semantics of [`codeforge_verification`]'s
+    /// `CommandSpec`.
+    pub fn with_authorization(mut self, authorization: Authorization) -> Self {
+        self.authorization = Some(authorization);
+        self
+    }
+
+    /// Pins the workspace the write actions are policy-bound to. The grant and
+    /// the path boundary both resolve against this root, because that is where
+    /// the git process runs.
+    pub fn with_policy_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.policy_root = Some(root.into());
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -369,6 +394,7 @@ impl GitRepository {
     pub async fn create_branch(&self, branch: &str) -> Result<(), GitError> {
         validate_branch(branch)?;
         self.require_enumerated_programs()?;
+        self.enforce_policy(PermissionLevel::Write)?;
         self.run(&["switch", "-c", branch], false).await?;
         Ok(())
     }
@@ -378,6 +404,7 @@ impl GitRepository {
         paths: impl IntoIterator<Item = &'a Path>,
     ) -> Result<(), GitError> {
         self.require_enumerated_programs()?;
+        self.enforce_policy(PermissionLevel::Write)?;
         let mut args = vec!["add".to_owned(), "--".to_owned()];
         args.extend(
             paths
@@ -399,6 +426,7 @@ impl GitRepository {
             ));
         }
         self.require_enumerated_programs()?;
+        self.enforce_policy(PermissionLevel::Write)?;
         self.run(&["commit", "-m", message], false).await?;
         Ok(())
     }
@@ -406,6 +434,7 @@ impl GitRepository {
     pub async fn push_branch(&self, branch: &str) -> Result<(), GitError> {
         validate_branch(branch)?;
         self.require_enumerated_programs()?;
+        self.enforce_policy(PermissionLevel::Publish)?;
         self.run(&["push", "-u", "origin", branch], false).await?;
         Ok(())
     }
@@ -476,6 +505,37 @@ impl GitRepository {
         } else {
             Err(GitError::RepositoryProgramsUnenumerable(self.root.clone()))
         }
+    }
+
+    /// Grading gate for write actions (ADR-0019). A write that is not bound to
+    /// both a policy root and a trusted grant is refused rather than spawned;
+    /// a bound write is checked against the policy engine, whose `Write`/`Publish`
+    /// levels are grant-required and default-deny. Read-only methods never call
+    /// this, so `Analyze`-level enrichment keeps working under any grant.
+    fn enforce_policy(&self, level: PermissionLevel) -> Result<(), GitError> {
+        let root = self
+            .policy_root
+            .as_deref()
+            .ok_or_else(|| GitError::PolicyDenied {
+                code: "CF_POLICY_ROOT_MISSING".to_owned(),
+                message: "a git write action requires a policy root; refusing to spawn".to_owned(),
+            })?;
+        let authorization = self
+            .authorization
+            .as_ref()
+            .ok_or_else(|| GitError::PolicyDenied {
+                code: "CF_POLICY_DENIED".to_owned(),
+                message: format!(
+                    "a {}-level git write action requires a trusted grant",
+                    level.label()
+                ),
+            })?;
+        PolicyEngine::with_authorization(authorization.clone())
+            .require(root, level, None)
+            .map_err(|error| GitError::PolicyDenied {
+                code: error.code.to_owned(),
+                message: error.message,
+            })
     }
 
     async fn run(&self, args: &[&str], read_only: bool) -> Result<String, GitError> {
@@ -616,6 +676,8 @@ mod tests {
                 keys: Vec::new(),
                 enumerated: false,
             },
+            authorization: None,
+            policy_root: None,
         };
         let error = repository
             .stage_paths([Path::new("file.txt")])

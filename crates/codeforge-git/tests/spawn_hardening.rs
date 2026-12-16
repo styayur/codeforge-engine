@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use codeforge_git::{DiffScope, GitRepository, head_sync, worktree_dirty};
+use codeforge_protocol::policy::{Authorization, GrantSource, PermissionLevel};
 
 const CHANNELS: [&str; 4] = ["fsmonitor", "clean", "smudge", "textconv"];
 
@@ -226,7 +227,19 @@ async fn a_pre_commit_hook_cannot_run_through_the_commit_path() {
     let repository = armed_repository(workspace.path(), &markers);
 
     let before = head_sync(&repository).expect("head before commit");
-    let handle = GitRepository::discover(&repository).expect("discover");
+    // ADR-0019: write actions are graded, so the handle must carry a trusted
+    // grant and policy root. The assertions below are unchanged — only the
+    // construction now supplies authorization, exactly as ADR-0014 decision 3
+    // did for the verification-side migration.
+    let handle = GitRepository::discover(&repository)
+        .expect("discover")
+        .with_policy_root(&repository)
+        .with_authorization(Authorization::for_workspace(
+            GrantSource::HostSession,
+            &repository,
+            [PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        ));
     handle
         .stage_paths([Path::new("w.flt"), Path::new("k.txt")])
         .await
@@ -252,5 +265,75 @@ async fn a_pre_commit_hook_cannot_run_through_the_commit_path() {
         present(&markers),
         Vec::<&'static str>::new(),
         "the post-commit worktree query ran a program the repository named"
+    );
+}
+
+/// ADR-0019 decision 2: an unbound handle refuses a write rather than spawning
+/// it. The refusal is a level/root denial, distinct from "the host withheld the
+/// grant" only by code — here nothing is bound, so the root-missing code lands.
+#[tokio::test]
+async fn an_unbound_handle_refuses_write_actions() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let markers = workspace.path().join("markers");
+    std::fs::create_dir_all(&markers).expect("markers directory");
+    let repository = armed_repository(workspace.path(), &markers);
+
+    let handle = GitRepository::discover(&repository).expect("discover");
+    let error = handle
+        .stage_paths([Path::new("w.flt")])
+        .await
+        .expect_err("an unbound handle must refuse staging");
+    assert!(
+        matches!(&error, codeforge_git::GitError::PolicyDenied { code, .. } if code == "CF_POLICY_ROOT_MISSING"),
+        "missing policy root must be refused as a root denial: {error:?}"
+    );
+    let error = handle
+        .commit("chore: refused")
+        .await
+        .expect_err("an unbound handle must refuse committing");
+    assert!(
+        matches!(&error, codeforge_git::GitError::PolicyDenied { code, .. } if code == "CF_POLICY_ROOT_MISSING"),
+        "missing policy root must be refused as a root denial: {error:?}"
+    );
+    // No mutation happened: the worktree is untouched and no program ran.
+    assert_eq!(worktree_dirty(&repository), Some(true));
+    assert_eq!(
+        present(&markers),
+        Vec::<&'static str>::new(),
+        "a refused write must not run any repository program"
+    );
+}
+
+/// ADR-0019 decision 2: a bound handle whose grant does not open the write level
+/// is refused as a level denial. `push` is graded `Publish`, so a `Write`-only
+/// grant still refuses it — local execution must not be mistaken for publishing.
+#[tokio::test]
+async fn a_write_only_grant_refuses_a_publish_level_push() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let markers = workspace.path().join("markers");
+    std::fs::create_dir_all(&markers).expect("markers directory");
+    let repository = armed_repository(workspace.path(), &markers);
+
+    let handle = GitRepository::discover(&repository)
+        .expect("discover")
+        .with_policy_root(&repository)
+        .with_authorization(Authorization::for_workspace(
+            GrantSource::HostSession,
+            &repository,
+            [PermissionLevel::Write],
+            std::iter::empty::<&str>(),
+        ));
+    let error = handle
+        .push_branch("codex/safe-pass")
+        .await
+        .expect_err("a Write-only grant must refuse a Publish-level push");
+    assert!(
+        matches!(&error, codeforge_git::GitError::PolicyDenied { code, .. } if code == "CF_POLICY_PUBLISH_DENIED"),
+        "an ungranted publish level must be refused as a publish denial: {error:?}"
+    );
+    assert_eq!(
+        present(&markers),
+        Vec::<&'static str>::new(),
+        "a refused push must not run any repository program"
     );
 }
