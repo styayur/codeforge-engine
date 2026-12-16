@@ -41,6 +41,6 @@
 
 ## 未验证
 
-- **删除属性后 registry 结构断言未在 runner 复跑**：`no_advertised_property_is_an_empty_schema` 与 `change_preview_advertises_both_source_variants` 断言 schema 结构而非该属性，删除一行不改变其余结构；但**未在 runner 复跑证明**，不得据本机推断 runner 全绿。
+- **删除属性后 registry 结构断言 ~~未在 runner 复跑~~ → 已闭合（2026-12-16，runner 复跑证明）**：CI run `49760582865` @ `4b05b49`（即删除 `allow_review_required` 所在提交；`git show 4b05b49:crates/codeforge-mcp/src/registry.rs` 复核该属性计数为 **0**，证明确实测的是删除后状态而非删除前）三作业全 success——windows-latest job `153294213210` **286 passed / 0 failed / 3 ignored**（26 阶段，与本机 GNU 逐字相同）、ubuntu-latest job `153294213289` **283 passed / 0 failed / 3 ignored**（26 阶段，3 条差额为既有 windows 专属测集合）、MSRV job `153294212584` success（只跑 `cargo check`，不构成测试证据）。`registry::tests::no_advertised_property_is_an_empty_schema` 与 `registry::tests::change_preview_advertises_both_source_variants` **两侧日志逐字 `... ok`**（非由总数推断），证明删除一行属性未破坏其余 schema 结构。两侧不得互推。
 - **真实外部 Agent 对 change_apply 输入面的消费未观测**：删除该属性对真实客户端可读性的提升属第二类验收，未取证据。
 - **`risk` 枚举与实现不符（`AGENT_INTERFACE.md:191`）未处置**：恒 review_required vs 文档 `"low"|"review_required"` 是另一处准确性项，本 ADR 不闭合。
