@@ -46,7 +46,7 @@
 
 ## 未验证
 
-- **unix 侧真实 symlink 样本待 runner**：本机 Windows 以 `mklink /J` 植联接可本地跑绿拒绝断言；unix 的 `symlink_dir` 分支与 runner 上的端到端拒绝**未在本地证明**，不得据本机推断 unix 全绿。
+- ~~**unix 侧真实 symlink 样本待 runner**~~ **已回填（2026-12-16，CI run `49749424298` @ `587effb`）**：ubuntu job `153256860712` 日志逐字含 `test external::tests::relative_source_uri_cannot_escape_through_a_linked_ancestor ... ok`（unix `symlink_dir` 真实植链、非 junction），同 run ubuntu **281/0/3**、windows job `153256860605` **284/0/3**（与本机 GNU 逐字相同），三 job 全 `success`。本机 Windows 以 `mklink /J` 的拒绝断言此前已跑绿；两侧各有真机证据、不互推。同 run 一并回填了 fleet `atomic_write`（`evidence_write_refuses_a_report_directory_that_is_a_link_to_outside`）与工作区写点/预览（`write_artifact_rejects_a_linked_directory_pointing_outside`、`preview_rejects_symlink_escape`、`rejects_symlink_escape_from_workspace`）的 unix 侧，见 EXECUTION_STATE §7 ⑤/⑦ 与 SECURITY_MODEL §3。
 - **TOCTOU 窗口未闭合**：导入门与下游读取之间的竞态归 ADR-0010/0013，本 ADR 不取证据。
 - **`AnalysisStep.file` 的完整读者面未穷尽**：本单元只确证 `diagnostic.file` 的唯一磁盘读者是 `read_source_within`；`AnalysisStep.file` 是否另有不经 canonicalize 的读者未逐面复核。
 - **性能影响未实测**：每条相对 URI 多一次（最坏上溯的）`canonicalize`，判断为可忽略但未在真实大规模 SARIF 上计时。
