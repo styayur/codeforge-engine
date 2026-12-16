@@ -4007,6 +4007,32 @@ mod tests {
         );
     }
 
+    /// ADR-0010 cross-platform `bundle_hash`: the manifest hashes the artifact index and
+    /// `portable_relative` collapses host separators to `/` first, so one location spelled
+    /// with `\` and the same spelled with `/` must hash identically. No `#[cfg]` gate, so it
+    /// runs on both runners. Pins the normalisation layer only — a real export's content
+    /// carries host-absolute paths (`render_artifacts`), so the full hash is host-specific.
+    #[test]
+    fn portable_relative_collapses_host_separators_before_hashing() {
+        let backslash = Path::new(".codeforge\\evidence\\main.rs");
+        let forward = Path::new(".codeforge/evidence/main.rs");
+
+        assert_eq!(
+            portable_relative(backslash),
+            portable_relative(forward),
+            "the two host spellings of one location must normalise identically"
+        );
+        assert_eq!(portable_relative(backslash), ".codeforge/evidence/main.rs");
+
+        let from_backslash =
+            bundle_hash(&[json!({ "relative_path": portable_relative(backslash) })]);
+        let from_forward = bundle_hash(&[json!({ "relative_path": portable_relative(forward) })]);
+        assert_eq!(
+            from_backslash, from_forward,
+            "an index whose only difference is host separator form must hash identically"
+        );
+    }
+
     /// ADR-0010 decision 6: with no redaction pipeline connected the export says so,
     /// and "scanned nothing" stays distinguishable from "scanned and found nothing".
     #[tokio::test]
