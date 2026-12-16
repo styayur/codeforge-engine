@@ -693,12 +693,7 @@ pub fn fingerprint_diagnostic(
     repository_root: &Path,
 ) -> FindingFingerprint {
     let path = relative_path(repository_root, &diagnostic.file);
-    let source = std::fs::read_to_string(if diagnostic.file.is_absolute() {
-        diagnostic.file.clone()
-    } else {
-        repository_root.join(&path)
-    })
-    .ok();
+    let source = read_source_within(repository_root, &diagnostic.file, &path);
     let source_context = source
         .as_deref()
         .map(|source| SourceContext::classify_at(&path, source, diagnostic.range.start_byte))
@@ -738,6 +733,21 @@ pub fn fingerprint_diagnostic(
 
 fn relative_path(root: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(root).unwrap_or(path).to_path_buf()
+}
+
+// `diagnostic.file` is untrusted tool output (ADR-0013 decision 11): read the source
+// only when it resolves inside `repository_root`, else it is a file-read oracle.
+fn read_source_within(repository_root: &Path, file: &Path, relative_tail: &Path) -> Option<String> {
+    let candidate = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        repository_root.join(relative_tail)
+    };
+    let root = repository_root.canonicalize().ok()?;
+    let resolved = candidate.canonicalize().ok()?;
+    codeforge_protocol::path::path_within(&root, &resolved)
+        .then(|| std::fs::read_to_string(&resolved).ok())
+        .flatten()
 }
 
 fn normalize_path(path: &Path) -> String {
@@ -890,6 +900,37 @@ mod tests {
         .expect("second");
         let after = fingerprint_diagnostic(&diagnostic(&path, 4, "example"), temp.path());
         assert_eq!(before.structural, after.structural);
+    }
+
+    #[test]
+    fn fingerprint_does_not_read_source_outside_the_repository_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        std::fs::create_dir_all(&root).expect("workspace");
+        let secret = temp.path().join("outside.txt");
+        std::fs::write(&secret, "fn secret() { let value = 1; }\n").expect("outside");
+
+        let absent = fingerprint_diagnostic(&diagnostic(&root.join("nope.txt"), 1, "leak"), &root);
+
+        // An absolute spelling outside the root must not be read: its context and
+        // structural hashes match the missing-file baseline (empty source context).
+        let absolute = fingerprint_diagnostic(&diagnostic(&secret, 1, "leak"), &root);
+        assert_eq!(absolute.context_hash, absent.context_hash);
+        assert_eq!(absolute.structural, absent.structural);
+
+        // A `..`-relative escape is gated the same way.
+        let escaped = fingerprint_diagnostic(
+            &diagnostic(&PathBuf::from("../outside.txt"), 1, "leak"),
+            &root,
+        );
+        assert_eq!(escaped.context_hash, absent.context_hash);
+
+        // Contrast: an in-root file with the same content IS still read, so its
+        // context hash differs from the empty-context baseline.
+        let inside = root.join("inside.txt");
+        std::fs::write(&inside, "fn secret() { let value = 1; }\n").expect("inside");
+        let read = fingerprint_diagnostic(&diagnostic(&inside, 1, "leak"), &root);
+        assert_ne!(read.context_hash, absent.context_hash);
     }
 
     #[test]
