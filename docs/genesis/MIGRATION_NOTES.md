@@ -85,6 +85,12 @@
 | `serde` 依赖 | `codeforge-workspace` | 移除 | 该 crate 无任何 serde derive（`Cargo.toml` 里是未使用依赖）；`Cargo.lock` 相应少一条边 |
 | `FleetError::EvidencePathRejected { id, reason }` | `codeforge-fleet` | 新增变体 | **非穷举 `match`** 的外部消费者会编译失败；CLI/桌面侧只取 `to_string()`，工作区内无结构化匹配依赖。旧行为是静默按内容拼路径写出去，没有对应错误 |
 
+### 3.2 Chrono 迁移第一批：工具链快照时间
+
+`ToolchainSnapshot.captured_at` 从 `chrono::DateTime<Utc>` 改为 `codeforge_protocol::Timestamp`，属于 **Rust 公共字段类型破坏性变更**；直接构造快照的消费者改用 `Timestamp::now()` 或字符串 `.parse::<Timestamp>()`。`Timestamp` 由已锁定的 `time 0.3.55` 提供 UTC 时钟与历法（MSRV 1.88，MIT/Apache-2.0，项目 MSRV 1.90 不变），自行保留旧 JSON 的 UTC `Z`、0/3/6/9 位精度、偏移归一、闰秒、扩展年份及宽松历史输入；`to_rfc3339()` 保留 CLI `+00:00` 拼写。不提供 Chrono 全 API 兼容层。
+
+本批仅切换快照默认时钟与 fleet doctor 的生产构造点；其它时间字段仍使用 Chrono，不能记为依赖已移除或 R-22 已闭合。旧历史摘要算法、CLI history 与 baseline 落盘实现未改；兼容基线预期不变，迁移后的本机及 runner 验证见 EXECUTION_STATE。现有 advisory ignore、到期日、阈值、版本和两份 generated Schema 均不修改。
+
 ## 4. 数据格式兼容性
 
 | 文件 | 变更 | 读旧/写新策略 | 状态 |

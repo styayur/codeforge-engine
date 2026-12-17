@@ -21,6 +21,9 @@ pub mod spawn;
 pub use cancellation::CancellationToken;
 
 mod cancellation;
+mod timestamp;
+
+pub use timestamp::{Timestamp, TimestampParseError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -1395,14 +1398,14 @@ pub struct ToolchainEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolchainSnapshot {
-    pub captured_at: DateTime<Utc>,
+    pub captured_at: Timestamp,
     pub entries: Vec<ToolchainEntry>,
 }
 
 impl Default for ToolchainSnapshot {
     fn default() -> Self {
         Self {
-            captured_at: Utc::now(),
+            captured_at: Timestamp::now(),
             entries: Vec::new(),
         }
     }
