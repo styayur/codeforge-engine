@@ -38,6 +38,7 @@ pnpm --dir apps/desktop run build
 - Rust workspace commands are only valid where the relevant targets exist.
 
 Authoritative CI entrypoints:
+
 - `.github/workflows/ci.yml` — CI
 - `.github/workflows/release.yml` — Release
 - `.github/workflows/security.yml` — Security
