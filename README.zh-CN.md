@@ -46,7 +46,7 @@ cargo install --locked --path crates/codeforge-cli
 codeforge --version
 ```
 
-workspace 声明 Rust 1.90 为最低版本，CI 对该 MSRV 有实际检查；其他平台前提见[开发说明](docs/DEVELOPMENT.md)。在待检查仓库中运行：
+workspace 声明 Rust 1.94 为最低版本，CI 对该 MSRV 有实际检查；其他平台前提见[开发说明](docs/DEVELOPMENT.md)。在待检查仓库中运行：
 
 ```bash
 codeforge scan .
@@ -82,7 +82,7 @@ SARIF 文件或 [Fleet 配置](docs/FLEET.md)需自行提供。Context 和 impac
 
 [![CI](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml)
 
-[开发说明](docs/DEVELOPMENT.md)列出当前测试和构建命令，现有 CI 检查 Windows、Ubuntu 与 Rust 1.90，安全工作流检查 Rust/前端依赖和秘密扫描。检查成功不等于所有桌面安装环境均通过验收。扩展规则应复用原生解析器、协议、进程运行器和事务边界；[插件说明](docs/PLUGINS.md)区分清单校验与进程隔离，任意清单安装不构成完整 SDK。
+[开发说明](docs/DEVELOPMENT.md)列出当前测试和构建命令，现有 CI 检查 Windows、Ubuntu 与 Rust 1.94，安全工作流检查 Rust/前端依赖和秘密扫描。检查成功不等于所有桌面安装环境均通过验收。扩展规则应复用原生解析器、协议、进程运行器和事务边界；[插件说明](docs/PLUGINS.md)区分清单校验与进程隔离，任意清单安装不构成完整 SDK。
 
 ## 已知限制
 

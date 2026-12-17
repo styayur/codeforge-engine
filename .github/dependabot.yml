@@ -10,6 +10,10 @@ updates:
       cronjob: 0 9 1,15 * *
       timezone: Asia/Singapore
     groups:
+      tauri-cargo:
+        applies-to: version-updates
+        patterns: ["tauri*"]
+        update-types: ["patch"]
       rust-compatible:
         patterns:
           - "*"
@@ -22,6 +26,9 @@ updates:
         update-types:
           - version-update:semver-minor
           - version-update:semver-patch
+    ignore:
+      - dependency-name: "tauri*"
+        update-types: ["version-update:semver-minor"]
   - package-ecosystem: npm
     directory: /apps/desktop
     schedule:
@@ -29,6 +36,10 @@ updates:
       cronjob: 0 9 1,15 * *
       timezone: Asia/Singapore
     groups:
+      tauri-npm:
+        applies-to: version-updates
+        patterns: ["@tauri-apps/*"]
+        update-types: ["patch"]
       desktop-compatible:
         patterns:
           - "*"
@@ -41,6 +52,9 @@ updates:
         update-types:
           - version-update:semver-minor
           - version-update:semver-patch
+    ignore:
+      - dependency-name: "@tauri-apps/*"
+        update-types: ["version-update:semver-minor"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

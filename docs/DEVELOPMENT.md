@@ -1,7 +1,7 @@
 # Development
 
 Use current stable Rust, Node.js 22 and pnpm 12, matching CI. Cargo declares Rust
-1.90, and CI runs a dedicated workspace check with that toolchain. Windows desktop builds
+1.94, and CI runs a dedicated workspace check with that toolchain. Windows desktop builds
 need Visual Studio C++ Build Tools and WebView2. Linux requires WebKitGTK 4.1,
 GTK 3, AppIndicator, librsvg and patchelf as listed in the CI workflow.
 

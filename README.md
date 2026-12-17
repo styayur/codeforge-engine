@@ -92,7 +92,7 @@ cargo install --locked --path crates/codeforge-cli
 codeforge --version
 ```
 
-The workspace declares Rust 1.90 as its minimum supported version and CI checks
+The workspace declares Rust 1.94 as its minimum supported version and CI checks
 that declared MSRV. See [Development](docs/DEVELOPMENT.md) for platform prerequisites.
 
 ## CLI examples

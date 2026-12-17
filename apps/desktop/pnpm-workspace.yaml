@@ -3,7 +3,7 @@ allowBuilds:
 
 # Keep dependency changes scoped to their affected consumers.
 overrides:
-  "@tauri-apps/plugin-dialog>@tauri-apps/api": 2.12.4
+  "@tauri-apps/plugin-dialog>@tauri-apps/api": 2.13.0
   monaco-editor>dompurify: 3.5.1
   "@typescript-eslint/typescript-estree>minimatch": 11.0.12
   "cross-spawn@>=7.0.0 <7.1.0": 7.1.2
