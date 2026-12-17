@@ -89,7 +89,25 @@
 
 `ToolchainSnapshot.captured_at` 从 `chrono::DateTime<Utc>` 改为 `codeforge_protocol::Timestamp`，属于 **Rust 公共字段类型破坏性变更**；直接构造快照的消费者改用 `Timestamp::now()` 或字符串 `.parse::<Timestamp>()`。`Timestamp` 由已锁定的 `time 0.3.55` 提供 UTC 时钟与历法（MSRV 1.88，MIT/Apache-2.0，项目 MSRV 1.90 不变），自行保留旧 JSON 的 UTC `Z`、0/3/6/9 位精度、偏移归一、闰秒、扩展年份及宽松历史输入；`to_rfc3339()` 保留 CLI `+00:00` 拼写。不提供 Chrono 全 API 兼容层。
 
-本批仅切换快照默认时钟与 fleet doctor 的生产构造点；其它时间字段仍使用 Chrono，不能记为依赖已移除或 R-22 已闭合。旧历史摘要算法、CLI history 与 baseline 落盘实现未改；兼容基线预期不变，迁移后的本机及 runner 验证见 EXECUTION_STATE。现有 advisory ignore、到期日、阈值、版本和两份 generated Schema 均不修改。
+本批仅切换快照默认时钟与 fleet doctor 的生产构造点；其它时间字段仍使用 Chrono，不能记为依赖已移除或 R-22 已闭合。旧历史摘要算法、CLI history 与 baseline 落盘实现未改。`doctor --json` 的输出只含 `root`/`entries`/`gaps`，不新增 `captured_at`；快照时间通过 fleet 数据与工件序列化。真实 `history` CLI 回归继续钉住 text `+00:00`、JSON `Z` 和旧历史字节，但当前 `TransactionRecord.created_at` 仍用 Chrono，不能用该子进程结果代替 `Timestamp` formatter 的测试。
+
+T1 补充验收新增不依赖 Chrono 预期的固定输入/输出测试：21 条有效拼写、5 类非字符串、12 条非法时间和 3 条有效偏移边界，另钉住闰秒排序及快照 JSON 整体字节。保留原 29 条命名样本与 3150 项循环对照（10 年份 × 3 日期 × 3 钟点 × 7 精度 × 5 偏移），共 3179 项；原记录的 2700/2729 为漏计一项精度。`dd02394` 的 Windows/Ubuntu 运行及 Rust 1.90.0 编译检查证据、补充测试的独立状态见 [验收矩阵 §4](ACCEPTANCE_MATRIX.md#4-ci--供应链8)。现有 advisory ignore、到期日、阈值、版本和两份 generated Schema 均不修改。
+
+### 3.3 Chrono 迁移第二批调查：剩余公共时间字段清单
+
+> 只读调查，不含实现。字段均位于 `crates/codeforge-protocol/src/lib.rs`（根模块 `codeforge_protocol`）。`DT`＝`chrono::DateTime<Utc>`。
+
+| 字段／签名（核实行号） | 当前类型 | 对外 API 影响 | 序列化 | 下游依赖 | 迁移风险 | 建议批次 |
+|---|---|---|---|---|---|---|
+| `Diagnostic.reviewed_at`（616） | `Option<DT>` | 公共字段改类型破坏构造/赋值；`with_disposition` 写 now（712） | 缺失/null→None，None 不输出 | evidence 完整 Diagnostic；MCP diagnostics_run 投影不含它 | Option 语义与缺省输出不变 | 3（与 Baseline 同行） |
+| `BenchmarkResult.timestamp`（1226，`default_timestamp` @1243 为私有 prompt） | `DT` | 公共字段破坏；缺省时钟不能漏迁 | 缺失取缺省 now；null/非法串报错 | benchmark 生产者（`codeforge-benchmark:120`）→ core OptimizationReport / fleet cache 嵌套 | **嵌套进 TransactionRecord.benchmarks 的历史 canonical SHA** 必须字节稳定 | 2 |
+| `BaselineEntry.first_seen`（1432）／`last_reviewed`（1434） | `DT`／`Option<DT>` | 公共字段破坏 | 必填（缺失/null 报错）；Option None 不输出 | baseline load/save、review 双时钟（`codeforge-baseline:302,475`）；legacy `accepted_at` 用 `parse_from_rfc3339`（563） | legacy parser 是另一个入口，接受/拒绝与回退边界不能机械迁；不要顺带改双时钟/条目顺序/first_seen 重写 | 3 |
+| `FleetRunSummary.started_at`／`finished_at`（1574–1575）＋`from_repositories(started_at: DT)`（1598） | `DT` | 7 字段加 1 个含 Chrono 的公开参数，调用方也破坏 | 均必填缺失报错 | fleet runner 173/1670 造 now；run.json/CLI 读回 | 签名面；语义低风险 | 1 |
+| `TransactionRecord.created_at`（1687） | `DT` | 公共字段破坏 | 必填；进入历史降序排序、canonical JSON 与 SHA-256 | transform 211 造 now、324–352 排序、503 哈希 | **最高风险**：历史排序、等价拼写、篡改拒绝、真实 CLI history | 4（最后） |
+
+新增 Timestamp 只给 `now`/解析/`Ord`/`to_rfc3339`，不是 Chrono 全 API 兼容层，故以上切换均为 Rust 源码破坏性变更，即使 JSON 不变。桌面 [types.ts](DESKTOP_NOTES.md) 尚无时间类型改写需求；`codeforge-mcp/src/ledger.rs` 的 `at: u64` 与 TTL `Instant` 不属于本迁移。
+
+生产路径未见必须保留 Chrono 的时区/DST/历法运算需求；保留 Chrono 的理由是「协议/字节兼容尚未全部证明」而非能力依赖，故不机械全换。是否真正移除 5 个成员的 `chrono.workspace`（baseline/benchmark/fleet/protocol/transform）须等以上批次 + 双平台/`rustc 1.90` 证据 + 历史字节与 `cargo deny` 到期处置评审，R-22 在此之前不 Closed；`timestamp.rs` 测试内的 Chrono 仅作 parity oracle，不建议移入生产。
 
 ## 4. 数据格式兼容性
 
