@@ -38,6 +38,7 @@ pnpm --dir apps/desktop run build
 - Rust workspace commands are only valid where the relevant targets exist.
 
 Authoritative CI entrypoints:
+
 - `.github/workflows/ci.yml` — CI
 - `.github/workflows/release.yml` — Release
 - `.github/workflows/security.yml` — Security
@@ -53,3 +54,10 @@ Platform-specific, real-device, signing, paid-provider and Windows-native tests 
 ## Retired CodeForge integration
 
 CodeForge integration is retired across active repositories. Do not add CodeForge PR, main-branch or release checks, required statuses, or automation dependencies. Preserve native CI, tests, security checks, branch protection and release verification. Historical evidence and the CodeForge Engine product remain available.
+
+## Documentation
+
+Update the existing guide first. Keep commands, release limits and safety notes
+consistent across English and Chinese READMEs. Check examples against the code
+and published artifacts. Link to canonical architecture and release records.
+Keep work logs, agent handoffs and historical checklists out of the README.

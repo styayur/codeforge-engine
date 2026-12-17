@@ -22,9 +22,7 @@ pnpm build
 pnpm tauri build --no-bundle
 ```
 
-The [CI workflow](../.github/workflows/ci.yml) runs on Windows and Linux. The
-[CodeForge Regression Gate](../.github/workflows/codeforge-regression.yml) uses
-the pinned v0.2.1 CLI against the PR's changed files and reviewed baseline.
+The [CI workflow](../.github/workflows/ci.yml) runs on Windows and Linux.
 Keep baseline/test changes separate from documentation cleanup; never reclassify
 a new finding only to bypass a failing check.
 

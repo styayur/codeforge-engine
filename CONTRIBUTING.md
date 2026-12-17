@@ -13,6 +13,6 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --lib --bins --tests
 ```
 
-Desktop changes also require the frontend and native checks in [Development](docs/DEVELOPMENT.md). GitHub CI checks Windows, Ubuntu, the declared Rust 1.90 MSRV, security audits and the CodeForge regression gate; local checks do not replace those results. Do not include generated reports, build output or unrelated changes.
+Desktop changes also require the frontend and native checks in [Development](docs/DEVELOPMENT.md). GitHub CI checks Windows, Ubuntu, the declared Rust 1.90 MSRV and security audits. Local checks do not replace those results. Do not include generated reports, build output or unrelated changes.
 
 Contributions retain the repository's [Apache-2.0 terms](LICENSE) and applicable [third-party notices](THIRD_PARTY_LICENSES.md). Existing release artifacts and tags are not rewritten by a documentation change.
