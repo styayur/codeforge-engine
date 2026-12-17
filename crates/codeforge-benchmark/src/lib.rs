@@ -8,7 +8,7 @@ use codeforge_engines::find_executable;
 use codeforge_git::{head_sync, worktree_dirty};
 use codeforge_protocol::{BenchmarkResult, TimingSummary};
 use codeforge_verification::{
-    Authorization, CommandSpec, PermissionLevel, VerificationError, VerificationPipeline,
+    Authorization, PermissionLevel, ScopedCommandSpec, VerificationError, VerificationPipeline,
 };
 
 /// How long a version probe may take. A probe only asks a toolchain for its
@@ -52,10 +52,19 @@ impl BenchmarkRunner {
         Ok(Self { warmup, samples })
     }
 
-    pub async fn measure(&self, spec: CommandSpec) -> Result<TimingSummary, BenchmarkError> {
+    pub async fn measure(
+        &self,
+        spec: codeforge_verification::CommandSpec,
+    ) -> Result<TimingSummary, BenchmarkError> {
+        self.measure_scoped(spec.into()).await
+    }
+    pub async fn measure_scoped(
+        &self,
+        spec: ScopedCommandSpec,
+    ) -> Result<TimingSummary, BenchmarkError> {
         let pipeline = VerificationPipeline;
         for _ in 0..self.warmup {
-            let result = pipeline.run_command(spec.clone()).await?;
+            let result = pipeline.run_scoped_command(spec.clone()).await?;
             if result.timed_out {
                 return Err(BenchmarkError::Timeout(spec.label));
             }
@@ -66,7 +75,7 @@ impl BenchmarkRunner {
 
         let mut samples = Vec::with_capacity(self.samples);
         for _ in 0..self.samples {
-            let result = pipeline.run_command(spec.clone()).await?;
+            let result = pipeline.run_scoped_command(spec.clone()).await?;
             if result.timed_out {
                 return Err(BenchmarkError::Timeout(spec.label));
             }
@@ -81,13 +90,13 @@ impl BenchmarkRunner {
     pub async fn compare(
         &self,
         metric: impl Into<String>,
-        before_command: CommandSpec,
-        after_command: CommandSpec,
+        before_command: codeforge_verification::CommandSpec,
+        after_command: codeforge_verification::CommandSpec,
     ) -> Result<BenchmarkResult, BenchmarkError> {
         self.compare_authorized(
             metric,
-            before_command,
-            after_command,
+            before_command.into(),
+            after_command.into(),
             &Authorization::empty(),
         )
         .await
@@ -96,8 +105,8 @@ impl BenchmarkRunner {
     pub async fn compare_authorized(
         &self,
         metric: impl Into<String>,
-        before_command: CommandSpec,
-        after_command: CommandSpec,
+        before_command: ScopedCommandSpec,
+        after_command: ScopedCommandSpec,
         authorization: &Authorization,
     ) -> Result<BenchmarkResult, BenchmarkError> {
         let root = before_command
@@ -112,14 +121,14 @@ impl BenchmarkRunner {
         &self,
         root: &Path,
         metric: impl Into<String>,
-        before_command: CommandSpec,
-        after_command: CommandSpec,
+        before_command: codeforge_verification::CommandSpec,
+        after_command: codeforge_verification::CommandSpec,
     ) -> Result<BenchmarkResult, BenchmarkError> {
         self.compare_at_authorized(
             root,
             metric,
-            before_command,
-            after_command,
+            before_command.into(),
+            after_command.into(),
             &Authorization::empty(),
         )
         .await
@@ -129,13 +138,13 @@ impl BenchmarkRunner {
         &self,
         root: &Path,
         metric: impl Into<String>,
-        before_command: CommandSpec,
-        after_command: CommandSpec,
+        before_command: ScopedCommandSpec,
+        after_command: ScopedCommandSpec,
         authorization: &Authorization,
     ) -> Result<BenchmarkResult, BenchmarkError> {
         let command = Some(before_command.command_line());
-        let before = self.measure(before_command).await?;
-        let after = self.measure(after_command).await?;
+        let before = self.measure_scoped(before_command).await?;
+        let after = self.measure_scoped(after_command).await?;
         if before.median == 0.0 {
             return Err(BenchmarkError::ZeroBaseline);
         }
@@ -202,7 +211,7 @@ pub async fn environment_at_authorized(
 /// Toolchain version probe, through the same executor as every other spawn.
 ///
 /// It used to call `std::process::Command` directly, which bypassed all of the
-/// boundaries `run_command` enforces: no policy root, no timeout, and the whole
+/// boundaries `run_scoped_command` enforces: no policy root, no timeout, and the whole
 /// ambient environment inherited. ADR-0014 decision 3 already settled this shape
 /// for probe sites, so the direct spawn was an omission rather than a different
 /// rule.
@@ -234,12 +243,12 @@ async fn probe_version(authorization: &Authorization, program: &str) -> Option<S
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let spec = CommandSpec::new(&executable, ["--version"], probe_root)
+    let spec = ScopedCommandSpec::new(&executable, ["--version"], probe_root)
         .timeout(PROBE_TIMEOUT)
         .with_policy_root(probe_root)
         .with_policy_level(PermissionLevel::Analyze)
         .with_authorization(authorization.clone());
-    let result = VerificationPipeline.run_command(spec).await.ok()?;
+    let result = VerificationPipeline.run_scoped_command(spec).await.ok()?;
     if !result.success() {
         return None;
     }
@@ -259,7 +268,7 @@ mod tests {
         // path, so a sample that really spawns has to declare its root and a host
         // grant instead of relying on the omitted binding.
         let dir = tempfile::tempdir().expect("tempdir");
-        let spec = CommandSpec::new("rustc", ["--version"], dir.path())
+        let spec = ScopedCommandSpec::new("rustc", ["--version"], dir.path())
             .timeout(Duration::from_secs(10))
             .with_policy_root(dir.path())
             .with_authorization(Authorization::for_workspace(
@@ -269,14 +278,14 @@ mod tests {
                 ["rustc"],
             ));
         let runner = BenchmarkRunner::new(0, 2).expect("runner");
-        let summary = runner.measure(spec).await.expect("measure");
+        let summary = runner.measure_scoped(spec).await.expect("measure");
         assert_eq!(summary.samples.len(), 2);
         assert!(summary.median >= 0.0);
         assert!(summary.p95 >= summary.median);
     }
 
     /// ADR-0028 decision 1: a benchmark spec carrying a pre-cancelled token is
-    /// stopped by `run_command`'s pre-spawn cancellation gate before anything
+    /// stopped by `run_scoped_command`'s pre-spawn cancellation gate before anything
     /// spawns, so `measure` surfaces `Cancelled` without running `rustc`. This
     /// proves the token reaches the benchmark executor; the in-flight kill of an
     /// already-spawned child is proven at the `codeforge-verification` layer
@@ -286,7 +295,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let token = codeforge_protocol::CancellationToken::new();
         token.cancel();
-        let spec = CommandSpec::new("rustc", ["--version"], dir.path())
+        let spec = ScopedCommandSpec::new("rustc", ["--version"], dir.path())
             .timeout(Duration::from_secs(10))
             .with_policy_root(dir.path())
             .with_authorization(Authorization::for_workspace(
@@ -298,12 +307,12 @@ mod tests {
             .with_cancellation(token);
         let runner = BenchmarkRunner::new(0, 2).expect("runner");
         let error = runner
-            .measure(spec)
+            .measure_scoped(spec)
             .await
             .expect_err("a pre-cancelled token must stop measure before spawning");
         assert!(matches!(
             error,
-            BenchmarkError::Verification(VerificationError::Cancelled { .. })
+            BenchmarkError::Verification(ref e) if matches!(e.failure(),Some(codeforge_verification::VerificationFailure::Cancelled {..}))
         ));
     }
 
@@ -347,7 +356,7 @@ mod tests {
     /// The probe names the resolved absolute path, so an `Analyze` list stated
     /// under a bare name does not cover it (ADR-0016 decision 2). The refusal is
     /// a policy denial at the executor, which `probe_version` collapses to `None`;
-    /// asserting it here at the `run_command` layer keeps the two causes
+    /// asserting it here at the `run_scoped_command` layer keeps the two causes
     /// distinguishable.
     #[tokio::test]
     async fn probe_is_refused_when_an_analyze_list_names_only_another_program() {
@@ -360,13 +369,13 @@ mod tests {
             [PermissionLevel::Analyze],
             ["cargo"],
         )]);
-        let spec = CommandSpec::new(&executable, ["--version"], probe_root)
+        let spec = ScopedCommandSpec::new(&executable, ["--version"], probe_root)
             .timeout(PROBE_TIMEOUT)
             .with_policy_root(probe_root)
             .with_policy_level(PermissionLevel::Analyze)
             .with_authorization(authorization);
         let error = VerificationPipeline
-            .run_command(spec)
+            .run_scoped_command(spec)
             .await
             .expect_err("an absolute-path probe is not covered by a bare-name list");
         assert!(

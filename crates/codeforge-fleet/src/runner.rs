@@ -64,11 +64,6 @@ pub struct FleetRunOptions {
     pub include_external: bool,
     pub benchmark_samples: usize,
     pub report_dir: Option<PathBuf>,
-    /// Trusted grant set consulted by graded write actions (ADR-0019). Defaults
-    /// to the ambient host authorization (`CODEFORGE_ALLOW_*` + trusted TOML),
-    /// matching `CodeForgeEngine` and the MCP surface; an embedding host that
-    /// holds its own grant set can override it with `with_authorization`.
-    pub authorization: Authorization,
 }
 
 impl FleetRunOptions {
@@ -85,7 +80,6 @@ impl FleetRunOptions {
             include_external: false,
             benchmark_samples: 5,
             report_dir: None,
-            authorization: Authorization::ambient(),
         }
     }
 
@@ -104,7 +98,6 @@ pub struct RepoExecutionContext {
     pub options: FleetRunOptions,
     pub tools: Arc<ToolRegistry>,
     pub toolchain: ToolchainSnapshot,
-    pub authorization: Authorization,
 }
 
 #[async_trait]
@@ -214,7 +207,6 @@ impl FleetRunner {
                 options: options.clone(),
                 tools: tools.clone(),
                 toolchain: toolchain.clone(),
-                authorization: options.authorization.clone(),
             };
             let executor = executor.clone();
             let semaphore = semaphore.clone();
@@ -328,11 +320,15 @@ fn missing_tool_gaps(context: &RepoExecutionContext, languages: &[Language]) -> 
 #[derive(Debug, Clone)]
 pub struct DefaultRepoExecutor {
     _tools: Arc<ToolRegistry>,
+    authorization: Authorization,
 }
 
 impl DefaultRepoExecutor {
     pub fn new(tools: Arc<ToolRegistry>) -> Self {
-        Self { _tools: tools }
+        Self {
+            _tools: tools,
+            authorization: Authorization::ambient(),
+        }
     }
 }
 
@@ -356,8 +352,8 @@ impl RepoOperationExecutor for DefaultRepoExecutor {
         match context.options.command {
             FleetCommand::Audit | FleetCommand::Report => audit(context, false).await,
             FleetCommand::Review => audit(context, true).await,
-            FleetCommand::Format => transform_format(context).await,
-            FleetCommand::Refactor => transform_refactor(context).await,
+            FleetCommand::Format => transform_format(context, &self.authorization).await,
+            FleetCommand::Refactor => transform_refactor(context, &self.authorization).await,
             FleetCommand::Optimize => optimize(context).await,
             FleetCommand::Verify => verify(context).await,
         }
@@ -561,7 +557,10 @@ async fn optimize(context: RepoExecutionContext) -> Result<RepoRunSummary, Fleet
     ))
 }
 
-async fn transform_format(context: RepoExecutionContext) -> Result<RepoRunSummary, FleetError> {
+async fn transform_format(
+    context: RepoExecutionContext,
+    authorization: &Authorization,
+) -> Result<RepoRunSummary, FleetError> {
     let engine = CodeForgeEngine::open(&context.repository.path)?;
     let detected = ProjectDetector::detect(&context.repository.path)?;
     let mut plans = Vec::new();
@@ -601,7 +600,7 @@ async fn transform_format(context: RepoExecutionContext) -> Result<RepoRunSummar
             message: "no formatter adapter is available for this repository".to_owned(),
         });
     }
-    let result = run_formatter_pipeline(context, detected.profile, plans).await?;
+    let result = run_formatter_pipeline(context, detected.profile, plans, authorization).await?;
     Ok(result)
 }
 
@@ -609,6 +608,7 @@ async fn run_formatter_pipeline(
     context: RepoExecutionContext,
     profile: ProjectProfile,
     plans: Vec<crate::tools::ToolPlan>,
+    authorization: &Authorization,
 ) -> Result<RepoRunSummary, FleetError> {
     let sandbox = codeforge_core::Sandbox::create(&context.repository.path)?;
     let sandbox_root = sandbox.root().to_path_buf();
@@ -753,7 +753,7 @@ async fn run_formatter_pipeline(
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
-                    &context.authorization,
+                    authorization,
                 )
                 .await?;
         }
@@ -764,7 +764,6 @@ async fn run_formatter_pipeline(
             Vec::new(),
             ApplyOptions {
                 force: !context.config.policy.rollback_on_failure,
-                ..ApplyOptions::default()
             },
         )?;
         if let Some(branch) = branch {
@@ -786,7 +785,7 @@ async fn run_formatter_pipeline(
                             sandbox_verification.evidence_level()
                         ),
                     },
-                    &context.authorization,
+                    authorization,
                 )
                 .await?;
             message.push_str(&format!("; PR outcome: {outcome:?}"));
@@ -816,7 +815,10 @@ async fn run_formatter_pipeline(
     })
 }
 
-async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSummary, FleetError> {
+async fn transform_refactor(
+    context: RepoExecutionContext,
+    authorization: &Authorization,
+) -> Result<RepoRunSummary, FleetError> {
     let detected = ProjectDetector::detect(&context.repository.path)?;
     let diagnostics =
         engine_diagnostics(&context.repository.path, context.options.include_external).await?;
@@ -892,10 +894,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
         "fleet refactor sandbox",
         VerificationResult::default(),
         Vec::new(),
-        ApplyOptions {
-            force: true,
-            ..ApplyOptions::default()
-        },
+        ApplyOptions { force: true },
     )?;
     let sandbox_verification = CodeForgeEngine::open(sandbox.root())?
         .with_repository_policy(RepositoryPolicy::load(&context.repository.path))
@@ -947,7 +946,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
-                    &context.authorization,
+                    authorization,
                 )
                 .await?;
         }
@@ -958,7 +957,6 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
             Vec::new(),
             ApplyOptions {
                 force: !context.config.policy.rollback_on_failure,
-                ..ApplyOptions::default()
             },
         )?;
         if let Some(branch) = branch {
@@ -985,7 +983,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
                             sandbox_verification.evidence_level()
                         ),
                     },
-                    &context.authorization,
+                    authorization,
                 )
                 .await?;
             message.push_str(&format!("; PR outcome: {outcome:?}"));

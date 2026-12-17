@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use codeforge_verification::CommandSpec;
+use codeforge_verification::ScopedCommandSpec;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -40,7 +40,10 @@ impl CodeForgeConfig {
         toml::from_str(&content).map_err(|source| ConfigError::Parse { path, source })
     }
 
-    pub fn command(&self, root: &Path, id: &str) -> Option<CommandSpec> {
+    pub fn command(&self, root: &Path, id: &str) -> Option<codeforge_verification::CommandSpec> {
+        self.scoped_command(root, id).map(Into::into)
+    }
+    pub fn scoped_command(&self, root: &Path, id: &str) -> Option<ScopedCommandSpec> {
         self.commands.get(id).and_then(|command| {
             // `.codeforge.toml` ships with the repository being analyzed and is
             // untrusted: an absolute or parent-relative cwd could direct a run
@@ -66,7 +69,7 @@ impl CodeForgeConfig {
             }
             let cwd = root.join(&command.cwd);
             Some(
-                CommandSpec::new(&command.program, command.args.iter().cloned(), cwd)
+                ScopedCommandSpec::new(&command.program, command.args.iter().cloned(), cwd)
                     .label(id)
                     .with_policy_root(root.to_path_buf())
                     .timeout(Duration::from_secs(command.timeout_secs.max(1))),
@@ -124,10 +127,10 @@ mod tests {
             ]),
         };
         let root = Path::new("/workspace");
-        assert!(config.command(root, "absolute").is_none());
-        assert!(config.command(root, "parent").is_none());
+        assert!(config.scoped_command(root, "absolute").is_none());
+        assert!(config.scoped_command(root, "parent").is_none());
 
-        let spec = config.command(root, "inside").expect("inside cwd");
+        let spec = config.scoped_command(root, "inside").expect("inside cwd");
         assert_eq!(spec.cwd, root.join("src"));
     }
 
@@ -151,12 +154,12 @@ mod tests {
         let root = Path::new("/workspace");
         for id in ["relative", "windows", "escaped", "absolute"] {
             assert!(
-                config.command(root, id).is_none(),
-                "{id}: a path-shaped program must not reach a CommandSpec"
+                config.scoped_command(root, id).is_none(),
+                "{id}: a path-shaped program must not reach a ScopedCommandSpec"
             );
         }
 
-        let spec = config.command(root, "bare").expect("bare program");
+        let spec = config.scoped_command(root, "bare").expect("bare program");
         assert_eq!(
             spec.policy_root(),
             Some(root),

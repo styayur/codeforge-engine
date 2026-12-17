@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use codeforge_engines::{SyntaxImport, import_supported, syntax_facts};
+use codeforge_engines::{SyntaxImport, import_supported, syntax_facts_with_imports};
 use codeforge_protocol::Language;
 use codeforge_workspace::{FileRecord, WorkspaceManager};
 use serde::Serialize;
@@ -158,7 +158,7 @@ pub fn build(root: &Path, max_files: usize) -> Result<DependencyGraph, CoreError
             graph.partial = true;
             continue;
         };
-        let Ok(facts) = syntax_facts(language, &record.relative_path, &source) else {
+        let Ok(facts) = syntax_facts_with_imports(language, &record.relative_path, &source) else {
             graph.partial = true;
             continue;
         };

@@ -6,7 +6,7 @@ use std::time::Duration;
 use codeforge_protocol::{
     Diagnostic, Language, SarifLocation, SarifLog, SourceRange, sarif_to_diagnostics,
 };
-use codeforge_verification::{CommandSpec, PermissionLevel, VerificationPipeline};
+use codeforge_verification::{PermissionLevel, ScopedCommandSpec, VerificationPipeline};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -198,7 +198,7 @@ pub async fn analyze_codeql(
     }
     let output = tempfile::tempdir()?;
     let sarif = output.path().join("analysis.sarif");
-    let spec = CommandSpec::new(
+    let spec = ScopedCommandSpec::new(
         program,
         vec![
             "database".into(),
@@ -217,7 +217,7 @@ pub async fn analyze_codeql(
     .with_policy_root(root)
     .with_policy_level(PermissionLevel::Analyze)
     .label("codeql");
-    let process = VerificationPipeline.run_command(spec).await?;
+    let process = VerificationPipeline.run_scoped_command(spec).await?;
     if !process.success() || process.output_truncated {
         return Err(invalid(
             "CodeQL failed, timed out or exceeded output bounds; no evidence imported",
@@ -536,7 +536,7 @@ fn main() {
 "#,
         )
         .expect("helper source");
-        let build = CommandSpec::new(
+        let build = ScopedCommandSpec::new(
             "rustc",
             vec![
                 source.display().to_string(),
@@ -557,7 +557,7 @@ fn main() {
         .timeout(Duration::from_secs(60));
         assert!(
             VerificationPipeline
-                .run_command(build)
+                .run_scoped_command(build)
                 .await
                 .expect("compile helper")
                 .success()

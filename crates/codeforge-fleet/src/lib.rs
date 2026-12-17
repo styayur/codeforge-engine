@@ -45,8 +45,6 @@ pub enum FleetError {
     MissingRepository(PathBuf),
     #[error("repository escapes the configured fleet workspace: {0}")]
     RepositoryOutsideWorkspace(PathBuf),
-    #[error("evidence run id {id} cannot name a directory inside the report root: {reason}")]
-    EvidencePathRejected { id: String, reason: String },
     #[error("operation is unavailable for {repository}: {reason}")]
     ToolUnavailable { repository: String, reason: String },
     #[error("verification failed for {repository}: {reason}")]
@@ -73,4 +71,25 @@ pub enum FleetError {
     Json(#[from] serde_json::Error),
     #[error("fleet worker task failed: {0}")]
     Join(String),
+}
+/// Additional refusal details carried through the existing I/O variant so
+/// downstream exhaustive matches on the public error remain valid.
+#[derive(Debug, thiserror::Error)]
+pub enum FleetFailure {
+    #[error("evidence run id {id} cannot name a directory inside the report root: {reason}")]
+    EvidencePathRejected { id: String, reason: String },
+}
+impl From<FleetFailure> for FleetError {
+    fn from(detail: FleetFailure) -> Self {
+        Self::Io(std::io::Error::other(detail))
+    }
+}
+impl FleetError {
+    pub fn failure(&self) -> Option<&FleetFailure> {
+        if let Self::Io(error) = self {
+            error.get_ref()?.downcast_ref()
+        } else {
+            None
+        }
+    }
 }

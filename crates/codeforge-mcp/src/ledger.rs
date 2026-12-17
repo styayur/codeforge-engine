@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use codeforge_protocol::VerificationResult;
+use codeforge_protocol::DetailedVerificationResult;
 
 /// Same order of magnitude as the preview cache. A stdio session does not hold
 /// thousands of requests, but an unbounded map would let a long-lived server grow
@@ -65,7 +65,7 @@ struct PlanRecord {
 struct VerificationRecord {
     plan_hash: String,
     root: PathBuf,
-    result: VerificationResult,
+    result: DetailedVerificationResult,
     at: u64,
 }
 
@@ -178,7 +178,7 @@ impl TaskLedger {
         request_id: &str,
         root: &Path,
         plan_hash: &str,
-        result: VerificationResult,
+        result: DetailedVerificationResult,
     ) {
         self.with_record(request_id, root, |record| {
             record.verification = Some(VerificationRecord {
@@ -194,7 +194,7 @@ impl TaskLedger {
         &self,
         request_id: Option<&str>,
         root: &Path,
-    ) -> Option<(Value, Option<VerificationResult>)> {
+    ) -> Option<(Value, Option<DetailedVerificationResult>)> {
         let state = self.lock();
         let record = request_id.and_then(|id| state.records.get(id));
         if record
@@ -242,7 +242,7 @@ impl TaskLedger {
     ///
     /// An export reports the categories of the run that actually happened rather
     /// than re-deriving a level from a fresh probe.
-    pub fn recorded_verification(&self, request_id: &str) -> Option<VerificationResult> {
+    pub fn recorded_verification(&self, request_id: &str) -> Option<DetailedVerificationResult> {
         self.lock()
             .records
             .get(request_id)
@@ -455,7 +455,7 @@ mod tests {
         let root = Path::new("/first");
         let other = Path::new("/second");
         ledger.record_preview("request", root, "preview-first");
-        let mut first_result = VerificationResult::default();
+        let mut first_result = DetailedVerificationResult::default();
         first_result.build.status = codeforge_protocol::VerificationStatus::Passed;
         ledger.record_verification("request", root, "plan-first", first_result.clone());
         let (correlation, verification) = ledger
@@ -467,7 +467,7 @@ mod tests {
             "request",
             other,
             "plan-second",
-            VerificationResult::default(),
+            DetailedVerificationResult::default(),
         );
         assert_eq!(correlation["workspace"], json!(root));
         assert_eq!(correlation["previews"], json!(["preview-first"]));
@@ -598,7 +598,7 @@ mod tests {
         let ledger = TaskLedger::default();
         let root = Path::new("/workspace");
         assert!(ledger.recorded_verification("req-a").is_none());
-        let mut result = VerificationResult::default();
+        let mut result = DetailedVerificationResult::default();
         result.syntax.status = codeforge_protocol::VerificationStatus::Passed;
         ledger.record_verification("req-a", root, "plan-hash", result.clone());
         let recorded = ledger

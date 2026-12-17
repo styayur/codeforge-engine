@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use codeforge_protocol::path::{PathBoundary, RelativePath, WorkspacePath};
 use codeforge_protocol::{
-    BenchmarkResult, CancellationToken, FilePatch, Patch, TextEdit, TransactionFile,
-    TransactionRecord, Transformation, VerificationResult,
+    BenchmarkResult, CancellationToken, FilePatch, Patch, StoredTransactionRecord, TextEdit,
+    TransactionFile, Transformation, VerificationResult,
 };
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -21,8 +21,6 @@ pub enum TransformError {
     MissingWorkspace(PathBuf),
     #[error("edit target is outside the workspace: {0}")]
     OutsideWorkspace(PathBuf),
-    #[error("edit target uses a Windows reserved device name ({name}): {path:?}")]
-    ReservedDeviceName { name: String, path: PathBuf },
     #[error("edit range {start}..{end} is outside file {file}")]
     RangeOutsideFile {
         file: PathBuf,
@@ -39,27 +37,47 @@ pub enum TransformError {
     VerificationRejected,
     #[error("transaction not found: {0}")]
     TransactionNotFound(String),
-    #[error("invalid transaction id: {0}")]
-    InvalidTransactionId(String),
     #[error("transaction cannot be undone because workspace files changed: {0}")]
     UndoConflict(PathBuf),
     #[error("transaction data is corrupt: {0}")]
     CorruptTransaction(String),
-    #[error("workspace is busy with another transaction: {0}")]
-    WorkspaceBusy(PathBuf),
-    #[error("apply was cancelled after touching {0} file(s)")]
-    Cancelled(usize),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
+/// Additional refusal details carried through the existing I/O variant so
+/// downstream exhaustive matches on the public error remain valid.
+#[derive(Debug, thiserror::Error)]
+pub enum TransformFailure {
+    #[error("apply was cancelled after touching {0} file(s)")]
+    Cancelled(usize),
+    #[error("invalid transaction id: {0}")]
+    InvalidTransactionId(String),
+    #[error("edit target uses a Windows reserved device name ({name}): {path:?}")]
+    ReservedDeviceName { name: String, path: PathBuf },
+    #[error("workspace is busy with another transaction: {0}")]
+    WorkspaceBusy(PathBuf),
+}
+impl From<TransformFailure> for TransformError {
+    fn from(detail: TransformFailure) -> Self {
+        Self::Io(std::io::Error::other(detail))
+    }
+}
+impl TransformError {
+    pub fn failure(&self) -> Option<&TransformFailure> {
+        if let Self::Io(error) = self {
+            error.get_ref()?.downcast_ref()
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PreparedFile {
-    /// The edit target, already proven to sit inside the transaction's workspace.
-    /// A write here has no source other than a bound path (ADR-0013).
-    pub path: WorkspacePath,
+    /// Display path. Apply rebinds the relative path before accessing disk.
+    pub path: PathBuf,
     pub relative_path: PathBuf,
     pub before: String,
     pub after: String,
@@ -76,7 +94,6 @@ pub struct PreparedChange {
 #[derive(Debug, Clone, Default)]
 pub struct ApplyOptions {
     pub force: bool,
-    pub cancellation: Option<CancellationToken>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +168,7 @@ impl TransactionManager {
                 unified_diff,
             });
             prepared_files.push(PreparedFile {
-                path,
+                path: path.absolute().to_owned(),
                 relative_path,
                 before,
                 after,
@@ -185,13 +202,21 @@ impl TransactionManager {
         verification: VerificationResult,
         benchmarks: Vec<BenchmarkResult>,
         options: ApplyOptions,
-    ) -> Result<TransactionRecord, TransformError> {
-        if options
-            .cancellation
-            .as_ref()
-            .is_some_and(|t| t.is_cancelled())
-        {
-            return Err(TransformError::Cancelled(0));
+    ) -> Result<codeforge_protocol::TransactionRecord, TransformError> {
+        self.apply_with_cancellation(prepared, title, verification, benchmarks, options, None)
+            .map(Into::into)
+    }
+    pub fn apply_with_cancellation(
+        &self,
+        prepared: &PreparedChange,
+        title: impl Into<String>,
+        verification: VerificationResult,
+        benchmarks: Vec<BenchmarkResult>,
+        options: ApplyOptions,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<StoredTransactionRecord, TransformError> {
+        if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(TransformError::from(crate::TransformFailure::Cancelled(0)));
         }
         if !options.force && !verification.accepted() {
             return Err(TransformError::VerificationRejected);
@@ -199,14 +224,20 @@ impl TransactionManager {
 
         let _lock = acquire_lock(&self.root)?;
 
+        let mut targets = Vec::with_capacity(prepared.files.len());
         for file in &prepared.files {
-            let current = fs::read_to_string(file.path.absolute())?;
+            let target = self.resolve_and_validate(&file.relative_path)?;
+            if target.absolute() != file.path {
+                return Err(TransformError::OutsideWorkspace(file.path.clone()));
+            }
+            let current = fs::read_to_string(target.absolute())?;
+            targets.push(target);
             if hash_text(&current) != file.before_hash {
                 return Err(TransformError::StalePreview(file.relative_path.clone()));
             }
         }
 
-        let mut transaction = TransactionRecord {
+        let mut transaction = StoredTransactionRecord {
             id: Uuid::new_v4().to_string(),
             created_at: Utc::now(),
             title: title.into(),
@@ -228,41 +259,33 @@ impl TransactionManager {
         };
         transaction.integrity = Some(integrity_of(&transaction)?);
 
-        if options
-            .cancellation
-            .as_ref()
-            .is_some_and(|t| t.is_cancelled())
-        {
+        if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
             // CN-02: history is a side effect too; skip the write entirely.
-            return Err(TransformError::Cancelled(0));
+            return Err(TransformError::from(crate::TransformFailure::Cancelled(0)));
         }
         self.write_history(&transaction)?;
         let mut written = Vec::<PathBuf>::new();
-        for file in &prepared.files {
-            if options
-                .cancellation
-                .as_ref()
-                .is_some_and(|t| t.is_cancelled())
-            {
+        for (file, target) in prepared.files.iter().zip(targets) {
+            if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
                 // CN-02: no further writes after the token fires. Roll the
                 // files we already touched back to their pre-apply bytes and
                 // drop the history record so `undo` never sees a half-run.
                 self.rollback(&transaction.id, prepared, &written);
-                return Err(TransformError::Cancelled(written.len()));
+                return Err(TransformError::from(crate::TransformFailure::Cancelled(
+                    written.len(),
+                )));
             }
-            if let Err(error) = fs::write(file.path.absolute(), &file.after) {
+            if let Err(error) = fs::write(target.absolute(), &file.after) {
                 self.rollback(&transaction.id, prepared, &written);
                 return Err(error.into());
             }
-            written.push(file.path.absolute().to_path_buf());
+            written.push(target.absolute().to_path_buf());
         }
-        if options
-            .cancellation
-            .as_ref()
-            .is_some_and(|t| t.is_cancelled())
-        {
+        if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
             self.rollback(&transaction.id, prepared, &written);
-            return Err(TransformError::Cancelled(written.len()));
+            return Err(TransformError::from(crate::TransformFailure::Cancelled(
+                written.len(),
+            )));
         }
         Ok(transaction)
     }
@@ -272,7 +295,7 @@ impl TransactionManager {
             let Some(original) = prepared
                 .files
                 .iter()
-                .find(|candidate| candidate.path.absolute() == written_path.as_path())
+                .find(|candidate| candidate.path.as_path() == written_path.as_path())
             else {
                 continue;
             };
@@ -287,7 +310,13 @@ impl TransactionManager {
         let _ = fs::remove_file(self.history_path(transaction_id));
     }
 
-    pub fn undo(&self, transaction_id: &str) -> Result<TransactionRecord, TransformError> {
+    pub fn undo(&self, id: &str) -> Result<codeforge_protocol::TransactionRecord, TransformError> {
+        self.undo_verified(id).map(Into::into)
+    }
+    fn undo_verified(
+        &self,
+        transaction_id: &str,
+    ) -> Result<StoredTransactionRecord, TransformError> {
         let _lock = acquire_lock(&self.root)?;
         let transaction = self.load_history(transaction_id)?;
         let mut targets = Vec::<(WorkspacePath, TransactionFile)>::new();
@@ -321,7 +350,14 @@ impl TransactionManager {
         Ok(transaction)
     }
 
-    pub fn history(&self) -> Result<Vec<TransactionRecord>, TransformError> {
+    pub fn history(&self) -> Result<Vec<codeforge_protocol::TransactionRecord>, TransformError> {
+        Ok(self
+            .verified_history()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+    pub fn verified_history(&self) -> Result<Vec<StoredTransactionRecord>, TransformError> {
         let directory = self.history_dir();
         if !directory.exists() {
             return Ok(Vec::new());
@@ -332,7 +368,9 @@ impl TransactionManager {
             if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
-            match serde_json::from_str::<TransactionRecord>(&fs::read_to_string(entry.path())?) {
+            match serde_json::from_str::<StoredTransactionRecord>(&fs::read_to_string(
+                entry.path(),
+            )?) {
                 Ok(record) => {
                     if self.verify_integrity(&record).is_ok() {
                         records.push(record);
@@ -376,13 +414,13 @@ impl TransactionManager {
                     TransformError::OutsideWorkspace(escaped(&target))
                 }
                 PathBoundary::ReservedName { name, path } => {
-                    TransformError::ReservedDeviceName { name, path }
+                    TransformError::from(crate::TransformFailure::ReservedDeviceName { name, path })
                 }
             }
         })
     }
 
-    fn write_history(&self, transaction: &TransactionRecord) -> Result<(), TransformError> {
+    fn write_history(&self, transaction: &StoredTransactionRecord) -> Result<(), TransformError> {
         fs::create_dir_all(self.history_dir())?;
         let path = self.history_path(&transaction.id);
         let temporary = path.with_extension("json.tmp");
@@ -410,10 +448,13 @@ impl TransactionManager {
         Ok(())
     }
 
-    fn load_history(&self, transaction_id: &str) -> Result<TransactionRecord, TransformError> {
+    fn load_history(
+        &self,
+        transaction_id: &str,
+    ) -> Result<StoredTransactionRecord, TransformError> {
         if !valid_transaction_id(transaction_id) {
-            return Err(TransformError::InvalidTransactionId(
-                transaction_id.to_owned(),
+            return Err(TransformError::from(
+                crate::TransformFailure::InvalidTransactionId(transaction_id.to_owned()),
             ));
         }
         let path = self.history_path(transaction_id);
@@ -422,7 +463,7 @@ impl TransactionManager {
                 transaction_id.to_owned(),
             ));
         }
-        let record: TransactionRecord = serde_json::from_slice(&fs::read(path)?)?;
+        let record: StoredTransactionRecord = serde_json::from_slice(&fs::read(path)?)?;
         if record.id != transaction_id {
             return Err(TransformError::CorruptTransaction(
                 transaction_id.to_owned(),
@@ -432,7 +473,7 @@ impl TransactionManager {
         Ok(record)
     }
 
-    fn verify_integrity(&self, record: &TransactionRecord) -> Result<(), TransformError> {
+    fn verify_integrity(&self, record: &StoredTransactionRecord) -> Result<(), TransformError> {
         if let Some(expected) = &record.integrity
             && integrity_of(record)? != *expected
         {
@@ -457,10 +498,10 @@ fn acquire_lock(
 }
 
 fn transform_lock_error(error: codeforge_workspace::WorkspaceError) -> TransformError {
+    if let Some(codeforge_workspace::WorkspaceFailure::WorkspaceBusy(path)) = error.failure() {
+        return TransformFailure::WorkspaceBusy(path.clone()).into();
+    }
     match error {
-        codeforge_workspace::WorkspaceError::WorkspaceBusy(path) => {
-            TransformError::WorkspaceBusy(path)
-        }
         codeforge_workspace::WorkspaceError::Io(io) => TransformError::Io(io),
         other => TransformError::Io(std::io::Error::other(other.to_string())),
     }
@@ -500,7 +541,7 @@ fn hash_text(source: &str) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn integrity_of(record: &TransactionRecord) -> Result<String, serde_json::Error> {
+fn integrity_of(record: &StoredTransactionRecord) -> Result<String, serde_json::Error> {
     let mut canonical = record.clone();
     canonical.integrity = None;
     let bytes = serde_json::to_vec(&canonical)?;
@@ -548,7 +589,7 @@ mod tests {
 
     #[test]
     fn history_timestamp_canonical_bytes_and_integrity_are_stable() {
-        let mut record: TransactionRecord =
+        let mut record: StoredTransactionRecord =
             serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
         assert_eq!(
             serde_json::to_string(&record).expect("canonical"),
@@ -601,7 +642,7 @@ mod tests {
                 integrity_of(&record).expect("integrity"),
                 TIMESTAMP_HISTORY_SHA256
             );
-            assert_eq!(manager.history().expect("history").len(), 1);
+            assert_eq!(manager.verified_history().expect("history").len(), 1);
         }
         let sentinel = temp.path().join("untouched.txt");
         fs::write(&sentinel, b"unchanged").expect("sentinel");
@@ -626,7 +667,7 @@ mod tests {
                 manager.undo(&id),
                 Err(TransformError::CorruptTransaction(_))
             ));
-            assert!(manager.history().expect("history").is_empty());
+            assert!(manager.verified_history().expect("history").is_empty());
             assert_eq!(fs::read(&sentinel).expect("sentinel"), b"unchanged");
             assert!(manager.history_path(&id).exists());
         }
@@ -636,7 +677,7 @@ mod tests {
     fn legacy_history_timestamps_remain_unverified_and_sort_by_nanoseconds() {
         let temp = tempfile::tempdir().expect("tempdir");
         let manager = TransactionManager::new(temp.path()).expect("manager");
-        let earlier: TransactionRecord =
+        let earlier: StoredTransactionRecord =
             serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
         let mut later = earlier.clone();
         later.id = "00000000-0000-4000-8000-000000000002".to_owned();
@@ -652,7 +693,7 @@ mod tests {
                 .integrity
                 .is_none()
         );
-        let history = manager.history().expect("history");
+        let history = manager.verified_history().expect("history");
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].id, later.id);
         assert_eq!(history[1].id, earlier.id);
@@ -720,7 +761,10 @@ mod tests {
         let error = manager
             .undo("../../outside-direc")
             .expect_err("transaction id must be validated before path use");
-        assert!(matches!(error, TransformError::InvalidTransactionId(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::TransformFailure::InvalidTransactionId(_))
+        ));
     }
 
     #[cfg(windows)]
@@ -751,7 +795,10 @@ mod tests {
         let error = manager
             .preview(&[transformation])
             .expect_err("reserved device name must be rejected on Windows");
-        assert!(matches!(error, TransformError::ReservedDeviceName { .. }));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::TransformFailure::ReservedDeviceName { .. })
+        ));
     }
 
     #[test]
@@ -795,7 +842,7 @@ mod tests {
             )
             .expect("apply");
         let history_path = manager.history_path(&transaction.id);
-        let mut record: TransactionRecord =
+        let mut record: StoredTransactionRecord =
             serde_json::from_slice(&fs::read(&history_path).expect("history")).expect("json");
         record.files[0].path = PathBuf::from("../../outside.txt");
         // The path-boundary check is defense in depth: it must still refuse the
@@ -853,7 +900,7 @@ mod tests {
             )
             .expect("apply");
         let history_path = manager.history_path(&transaction.id);
-        let mut record: TransactionRecord =
+        let mut record: StoredTransactionRecord =
             serde_json::from_slice(&fs::read(&history_path).expect("history")).expect("json");
         record.files[0].before = "tampered content\n".to_owned();
         fs::write(
@@ -875,7 +922,7 @@ mod tests {
         let lock = acquire_lock(&manager.root).expect("first lock");
         assert!(matches!(
             acquire_lock(&manager.root),
-            Err(TransformError::WorkspaceBusy(_))
+            Err(ref err) if matches!(err.failure(), Some(TransformFailure::WorkspaceBusy(_)))
         ));
         drop(lock);
         acquire_lock(&manager.root).expect("re-acquire after release");
@@ -919,7 +966,10 @@ mod tests {
                 ApplyOptions::default(),
             )
             .expect_err("apply must refuse a busy workspace");
-        assert!(matches!(error, TransformError::WorkspaceBusy(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::TransformFailure::WorkspaceBusy(_))
+        ));
         drop(lock);
         manager
             .apply(
@@ -1037,19 +1087,17 @@ mod tests {
         let token = codeforge_protocol::CancellationToken::new();
         token.cancel();
         let error = manager
-            .apply(
+            .apply_with_cancellation(
                 &prepared,
                 "cancelled",
                 verification,
                 Vec::new(),
-                ApplyOptions {
-                    force: false,
-                    cancellation: Some(token),
-                },
+                ApplyOptions { force: false },
+                Some(token),
             )
             .expect_err("a fired token must short-circuit apply");
         assert!(
-            matches!(error, TransformError::Cancelled(0)),
+            matches!(error.failure(), Some(crate::TransformFailure::Cancelled(0))),
             "expected Cancelled(0), got {error:?}"
         );
         assert_eq!(

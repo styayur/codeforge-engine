@@ -284,7 +284,7 @@ async fn an_unbound_handle_refuses_write_actions() {
         .await
         .expect_err("an unbound handle must refuse staging");
     assert!(
-        matches!(&error, codeforge_git::GitError::PolicyDenied { code, .. } if code == "CF_POLICY_ROOT_MISSING"),
+        matches!(error.failure(), Some(codeforge_git::GitFailure::PolicyDenied { code, .. }) if code == "CF_POLICY_ROOT_MISSING"),
         "missing policy root must be refused as a root denial: {error:?}"
     );
     let error = handle
@@ -292,7 +292,7 @@ async fn an_unbound_handle_refuses_write_actions() {
         .await
         .expect_err("an unbound handle must refuse committing");
     assert!(
-        matches!(&error, codeforge_git::GitError::PolicyDenied { code, .. } if code == "CF_POLICY_ROOT_MISSING"),
+        matches!(error.failure(), Some(codeforge_git::GitFailure::PolicyDenied { code, .. }) if code == "CF_POLICY_ROOT_MISSING"),
         "missing policy root must be refused as a root denial: {error:?}"
     );
     // No mutation happened: the worktree is untouched and no program ran.
@@ -328,7 +328,7 @@ async fn a_write_only_grant_refuses_a_publish_level_push() {
         .await
         .expect_err("a Write-only grant must refuse a Publish-level push");
     assert!(
-        matches!(&error, codeforge_git::GitError::PolicyDenied { code, .. } if code == "CF_POLICY_PUBLISH_DENIED"),
+        matches!(error.failure(), Some(codeforge_git::GitFailure::PolicyDenied { code, .. }) if code == "CF_POLICY_PUBLISH_DENIED"),
         "an ungranted publish level must be refused as a publish denial: {error:?}"
     );
     assert_eq!(

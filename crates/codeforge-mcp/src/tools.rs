@@ -16,11 +16,11 @@ use codeforge_core::{CodeForgeEngine, ReviewOptions};
 use codeforge_engines::find_executable;
 use codeforge_git::GitRepository;
 use codeforge_protocol::{
-    Diagnostic, FileEdit, Language, SourceRange, TextEdit, Transformation, VerificationResult,
-    VerificationStatus, diagnostics_to_sarif,
+    DetailedVerificationResult, Diagnostic, FileEdit, Language, SourceRange, TextEdit,
+    Transformation, VerificationStatus, diagnostics_to_sarif,
 };
 use codeforge_transform::{PreparedChange, TransactionManager};
-use codeforge_verification::VerificationPlan;
+use codeforge_verification::ScopedVerificationPlan;
 use codeforge_workspace::{WorkspaceManager, hash_bytes};
 
 use crate::envelope::{Capability, ErrorKind, EvidenceItem, ToolError, Warning};
@@ -1092,7 +1092,10 @@ impl McpServer {
                 .verify_with_cancellation(full, token)
                 .await
                 .map_err(core_error)?,
-            None => engine.verify(full).await.map_err(core_error)?,
+            None => engine
+                .verify_with_cancellation(full, codeforge_protocol::CancellationToken::new())
+                .await
+                .map_err(core_error)?,
         };
         let (results, summary) = verification_results(&result);
         if let Some(request_id) = request_id {
@@ -1171,7 +1174,7 @@ impl McpServer {
 
         let categories = verification
             .map(|result| result.categories())
-            .unwrap_or_else(|| VerificationResult::default().categories());
+            .unwrap_or_else(|| DetailedVerificationResult::default().categories());
 
         let environment = json!({
             "os": std::env::consts::OS,
@@ -1591,7 +1594,7 @@ fn unresolved_json(
         .collect()
 }
 
-fn plan_checks(plan: &VerificationPlan) -> Vec<Value> {
+fn plan_checks(plan: &ScopedVerificationPlan) -> Vec<Value> {
     let slots = [
         ("syntax", plan.syntax.as_ref(), true),
         ("typecheck", plan.typecheck.as_ref(), true),
@@ -1618,7 +1621,7 @@ fn plan_checks(plan: &VerificationPlan) -> Vec<Value> {
         .collect()
 }
 
-fn verification_results(result: &VerificationResult) -> (Vec<Value>, Value) {
+fn verification_results(result: &DetailedVerificationResult) -> (Vec<Value>, Value) {
     let checks = [
         ("syntax", &result.syntax),
         ("typecheck", &result.typecheck),
@@ -2033,8 +2036,8 @@ fn languages_arg(arguments: &Value) -> Result<Vec<Language>, ToolError> {
 }
 
 fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
-    match error {
-        codeforge_workspace::WorkspaceError::OutsideWorkspace(path) => ToolError {
+    match error.failure() {
+        Some(codeforge_workspace::WorkspaceFailure::OutsideWorkspace(path)) => ToolError {
             code: "CF_PATH_ESCAPE".to_owned(),
             kind: ErrorKind::Denied,
             message: format!("path escapes the workspace: {}", path.display()),
@@ -2045,24 +2048,26 @@ fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
         // path carrying no ordinary component) is refused with the same code as an
         // escape: both are "this surface will not write there", not a transport or
         // input-format fault. Callers already branch on CF_PATH_ESCAPE.
-        codeforge_workspace::WorkspaceError::InvalidRelative(path) => ToolError {
+        Some(codeforge_workspace::WorkspaceFailure::InvalidRelative(path)) => ToolError {
             code: "CF_PATH_ESCAPE".to_owned(),
             kind: ErrorKind::Denied,
             message: format!("not a usable workspace-relative path: {}", path.display()),
             retryable: false,
             details: None,
         },
-        codeforge_workspace::WorkspaceError::ReservedDeviceName { name, path } => ToolError {
-            code: "CF_RESERVED_NAME".to_owned(),
-            kind: ErrorKind::Denied,
-            message: format!(
-                "path uses a Windows reserved device name ({name}): {}",
-                path.display()
-            ),
-            retryable: false,
-            details: None,
-        },
-        codeforge_workspace::WorkspaceError::WorkspaceBusy(path) => ToolError {
+        Some(codeforge_workspace::WorkspaceFailure::ReservedDeviceName { name, path }) => {
+            ToolError {
+                code: "CF_RESERVED_NAME".to_owned(),
+                kind: ErrorKind::Denied,
+                message: format!(
+                    "path uses a Windows reserved device name ({name}): {}",
+                    path.display()
+                ),
+                retryable: false,
+                details: None,
+            }
+        }
+        Some(codeforge_workspace::WorkspaceFailure::WorkspaceBusy(path)) => ToolError {
             code: "CF_WORKSPACE_BUSY".to_owned(),
             kind: ErrorKind::Conflict,
             message: format!(
@@ -2072,7 +2077,7 @@ fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
             retryable: true,
             details: None,
         },
-        codeforge_workspace::WorkspaceError::NotRegularFile(path) => ToolError {
+        Some(codeforge_workspace::WorkspaceFailure::NotRegularFile(path)) => ToolError {
             code: "CF_NOT_REGULAR_FILE".to_owned(),
             kind: ErrorKind::Denied,
             message: format!(
@@ -2082,7 +2087,7 @@ fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
             retryable: false,
             details: None,
         },
-        codeforge_workspace::WorkspaceError::ArtifactCorrupted(path) => ToolError {
+        Some(codeforge_workspace::WorkspaceFailure::ArtifactCorrupted(path)) => ToolError {
             code: "CF_ARTIFACT_CORRUPTED".to_owned(),
             kind: ErrorKind::Internal,
             message: format!(
@@ -2092,7 +2097,7 @@ fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
             retryable: true,
             details: None,
         },
-        other => ToolError::internal(other.to_string()),
+        None => ToolError::internal(error.to_string()),
     }
 }
 
@@ -2103,14 +2108,14 @@ fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
 /// entry points agree; every other variant reports `error.to_string()` verbatim,
 /// which is what keeps existing log and document quotations intact.
 fn transform_error(error: codeforge_transform::TransformError) -> ToolError {
-    let (code, kind, retryable, message) = match &error {
-        codeforge_transform::TransformError::OutsideWorkspace(path) => (
+    let (code, kind, retryable, message) = match (error.failure(), &error) {
+        (None, codeforge_transform::TransformError::OutsideWorkspace(path)) => (
             "CF_PATH_ESCAPE",
             ErrorKind::Denied,
             false,
             format!("path escapes the workspace: {}", path.display()),
         ),
-        codeforge_transform::TransformError::ReservedDeviceName { name, path } => (
+        (Some(codeforge_transform::TransformFailure::ReservedDeviceName { name, path }), _) => (
             "CF_RESERVED_NAME",
             ErrorKind::Denied,
             false,
@@ -2119,55 +2124,55 @@ fn transform_error(error: codeforge_transform::TransformError) -> ToolError {
                 path.display()
             ),
         ),
-        codeforge_transform::TransformError::MissingWorkspace(_)
-        | codeforge_transform::TransformError::RangeOutsideFile { .. }
-        | codeforge_transform::TransformError::OverlappingEdits(_)
-        | codeforge_transform::TransformError::InvalidUtf8Boundary(_)
-        | codeforge_transform::TransformError::InvalidTransactionId(_) => (
+        (None, codeforge_transform::TransformError::MissingWorkspace(_))
+        | (None, codeforge_transform::TransformError::RangeOutsideFile { .. })
+        | (None, codeforge_transform::TransformError::OverlappingEdits(_))
+        | (None, codeforge_transform::TransformError::InvalidUtf8Boundary(_))
+        | (Some(codeforge_transform::TransformFailure::InvalidTransactionId(_)), _) => (
             "CF_INVALID_INPUT",
             ErrorKind::InvalidInput,
             false,
             error.to_string(),
         ),
-        codeforge_transform::TransformError::StalePreview(_) => (
+        (None, codeforge_transform::TransformError::StalePreview(_)) => (
             "CF_STALE_PREVIEW",
             ErrorKind::Conflict,
             false,
             error.to_string(),
         ),
-        codeforge_transform::TransformError::UndoConflict(_) => (
+        (None, codeforge_transform::TransformError::UndoConflict(_)) => (
             "CF_UNDO_CONFLICT",
             ErrorKind::Conflict,
             false,
             error.to_string(),
         ),
-        codeforge_transform::TransformError::WorkspaceBusy(_) => (
+        (Some(codeforge_transform::TransformFailure::WorkspaceBusy(_)), _) => (
             "CF_WORKSPACE_BUSY",
             ErrorKind::Conflict,
             true,
             error.to_string(),
         ),
-        codeforge_transform::TransformError::TransactionNotFound(_) => (
+        (None, codeforge_transform::TransformError::TransactionNotFound(_)) => (
             "CF_TRANSACTION_NOT_FOUND",
             ErrorKind::NotFound,
             false,
             error.to_string(),
         ),
-        codeforge_transform::TransformError::VerificationRejected => (
+        (None, codeforge_transform::TransformError::VerificationRejected) => (
             "CF_VERIFY_REJECTED",
             ErrorKind::Conflict,
             false,
             error.to_string(),
         ),
-        codeforge_transform::TransformError::Cancelled(_) => (
+        (Some(codeforge_transform::TransformFailure::Cancelled(_)), _) => (
             "CF_CANCELLED",
             ErrorKind::Cancelled,
             true,
             error.to_string(),
         ),
-        codeforge_transform::TransformError::CorruptTransaction(_)
-        | codeforge_transform::TransformError::Io(_)
-        | codeforge_transform::TransformError::Json(_) => {
+        (None, codeforge_transform::TransformError::CorruptTransaction(_))
+        | (None, codeforge_transform::TransformError::Io(_))
+        | (None, codeforge_transform::TransformError::Json(_)) => {
             ("CF_INTERNAL", ErrorKind::Internal, false, error.to_string())
         }
     };
@@ -2704,10 +2709,10 @@ mod tests {
                 false,
             ),
             (
-                TransformError::ReservedDeviceName {
+                TransformError::from(codeforge_transform::TransformFailure::ReservedDeviceName {
                     name: "CON".to_owned(),
                     path: path(),
-                },
+                }),
                 "CF_RESERVED_NAME",
                 ErrorKind::Denied,
                 false,
@@ -2735,7 +2740,9 @@ mod tests {
                 false,
             ),
             (
-                TransformError::InvalidTransactionId("no-such-id".to_owned()),
+                TransformError::from(codeforge_transform::TransformFailure::InvalidTransactionId(
+                    "no-such-id".to_owned(),
+                )),
                 "CF_INVALID_INPUT",
                 ErrorKind::InvalidInput,
                 false,
@@ -2753,7 +2760,7 @@ mod tests {
                 false,
             ),
             (
-                TransformError::WorkspaceBusy(path()),
+                TransformError::from(codeforge_transform::TransformFailure::WorkspaceBusy(path())),
                 "CF_WORKSPACE_BUSY",
                 ErrorKind::Conflict,
                 true,
@@ -2771,7 +2778,7 @@ mod tests {
                 false,
             ),
             (
-                TransformError::Cancelled(1),
+                TransformError::from(codeforge_transform::TransformFailure::Cancelled(1)),
                 "CF_CANCELLED",
                 ErrorKind::Cancelled,
                 true,
@@ -2818,10 +2825,12 @@ mod tests {
             escaped.message, "path escapes the workspace: ws/../x",
             "the preview path already reports this wording"
         );
-        let reserved = transform_error(TransformError::ReservedDeviceName {
-            name: "CON".to_owned(),
-            path: PathBuf::from("ws/CON"),
-        });
+        let reserved = transform_error(TransformError::from(
+            codeforge_transform::TransformFailure::ReservedDeviceName {
+                name: "CON".to_owned(),
+                path: PathBuf::from("ws/CON"),
+            },
+        ));
         assert_eq!(reserved.code, "CF_RESERVED_NAME");
         assert_eq!(
             reserved.message,
@@ -4224,13 +4233,13 @@ mod tests {
 
     #[test]
     fn verification_summary_never_counts_skipped_or_unavailable_as_passed() {
-        use codeforge_protocol::VerificationCheck;
-        let result = VerificationResult {
-            syntax: VerificationCheck::passed("ok", 1),
-            typecheck: VerificationCheck::failed("type error", 2),
-            build: VerificationCheck::skipped("declined by operator"),
-            tests: VerificationCheck::unavailable("no test runner on PATH"),
-            ..VerificationResult::default()
+        use codeforge_protocol::DetailedVerificationCheck;
+        let result = DetailedVerificationResult {
+            syntax: DetailedVerificationCheck::passed("ok", 1),
+            typecheck: DetailedVerificationCheck::failed("type error", 2),
+            build: DetailedVerificationCheck::skipped("declined by operator"),
+            tests: DetailedVerificationCheck::unavailable("no test runner on PATH"),
+            ..DetailedVerificationResult::default()
         };
         let (items, summary) = verification_results(&result);
         // Only the single Passed slot is credited; skipped/unavailable never do.

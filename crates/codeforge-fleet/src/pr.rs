@@ -1,4 +1,6 @@
-use codeforge_verification::{Authorization, CommandSpec, PermissionLevel, VerificationPipeline};
+use codeforge_verification::{
+    Authorization, PermissionLevel, ScopedCommandSpec, VerificationPipeline,
+};
 use sha2::Digest;
 use std::path::{Path, PathBuf};
 
@@ -166,7 +168,7 @@ impl PrManager {
         };
         let gh = gh.expect("open mode resolves gh before any mutation");
         let output = VerificationPipeline
-            .run_command(create_pr_command(&gh, title, body, branch, repository_root))
+            .run_scoped_command(create_pr_command(&gh, title, body, branch, repository_root))
             .await?;
         if !output.success() || output.output_truncated {
             return Ok(PrOutcome::Unavailable {
@@ -191,8 +193,8 @@ fn create_pr_command(
     body: &str,
     branch: &str,
     repository_root: &Path,
-) -> CommandSpec {
-    CommandSpec::new(
+) -> ScopedCommandSpec {
+    ScopedCommandSpec::new(
         gh,
         [
             "pr", "create", "--title", title, "--body", body, "--head", branch,
@@ -204,8 +206,8 @@ fn create_pr_command(
     .timeout(std::time::Duration::from_secs(60))
 }
 
-fn lookup_pr_command(gh: &Path, root: &Path, branch: &str) -> CommandSpec {
-    CommandSpec::new(
+fn lookup_pr_command(gh: &Path, root: &Path, branch: &str) -> ScopedCommandSpec {
+    ScopedCommandSpec::new(
         gh,
         [
             "pr", "list", "--state", "all", "--head", branch, "--json", "url", "--limit", "2",
@@ -219,7 +221,7 @@ fn lookup_pr_command(gh: &Path, root: &Path, branch: &str) -> CommandSpec {
 
 async fn lookup_pr(gh: &Path, root: &Path, branch: &str) -> Result<Option<String>, FleetError> {
     let lookup = VerificationPipeline
-        .run_command(lookup_pr_command(gh, root, branch))
+        .run_scoped_command(lookup_pr_command(gh, root, branch))
         .await?;
     if !lookup.success() || lookup.output_truncated {
         return Err(FleetError::SafetyRefusal {
@@ -315,8 +317,8 @@ mod tests {
     fn assert_publish_denial(error: codeforge_verification::VerificationError) {
         assert!(
             matches!(
-                error,
-                codeforge_verification::VerificationError::Denied { ref code, .. }
+                error.failure(),
+                Some(codeforge_verification::VerificationFailure::Denied { code, .. })
                     if code == "CF_POLICY_PUBLISH_DENIED"
             ),
             "unexpected refusal: {error}"
@@ -338,7 +340,7 @@ mod tests {
         let program = stub.to_str().expect("utf-8 stub path").to_owned();
 
         let denied = VerificationPipeline
-            .run_command(
+            .run_scoped_command(
                 lookup_pr_command(Path::new(&program), root, "codeforge/x")
                     .with_authorization(grant(root, &program, false)),
             )
@@ -351,7 +353,7 @@ mod tests {
         );
 
         let admitted = VerificationPipeline
-            .run_command(
+            .run_scoped_command(
                 lookup_pr_command(Path::new(&program), root, "codeforge/x")
                     .with_authorization(grant(root, &program, true)),
             )
@@ -373,7 +375,7 @@ mod tests {
         let program = Path::new("cmd");
 
         let denied = VerificationPipeline
-            .run_command(
+            .run_scoped_command(
                 create_pr_command(program, "t", "b", "codeforge/x", root)
                     .with_authorization(grant(root, "cmd", false)),
             )
@@ -382,7 +384,7 @@ mod tests {
         assert_publish_denial(denied);
 
         let admitted = VerificationPipeline
-            .run_command(
+            .run_scoped_command(
                 create_pr_command(program, "t", "b", "codeforge/x", root)
                     .with_authorization(grant(root, "cmd", true)),
             )

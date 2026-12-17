@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use codeforge_protocol::VerificationStatus;
 use codeforge_verification::{
-    Authorization, CommandSpec, GrantSource, PermissionLevel, RepositoryPolicy, VerificationError,
-    VerificationPipeline,
+    Authorization, GrantSource, PermissionLevel, RepositoryPolicy, ScopedCommandSpec,
+    VerificationFailure, VerificationPipeline,
 };
 
 /// ADR-0014 decision 1 removed the "no policy root means no policy check" path, so
@@ -24,10 +24,10 @@ fn host_session(root: &Path, program: &str) -> Authorization {
 async fn missing_executable_is_unavailable() {
     let temp = tempfile::tempdir().expect("tempdir");
     let program = "codeforge-command-does-not-exist";
-    let spec = CommandSpec::new(program, std::iter::empty::<&str>(), temp.path())
+    let spec = ScopedCommandSpec::new(program, std::iter::empty::<&str>(), temp.path())
         .with_policy_root(temp.path())
         .with_authorization(host_session(temp.path(), program));
-    let result = VerificationPipeline.run_optional(Some(spec)).await;
+    let result = VerificationPipeline.run_optional_detailed(Some(spec)).await;
     assert_eq!(result.status, VerificationStatus::Unavailable);
     assert_eq!(result.reason.as_deref(), Some("unavailable"));
 }
@@ -42,12 +42,15 @@ async fn timeout_is_reported_and_process_is_stopped() {
     );
     #[cfg(unix)]
     let (program, args) = ("sh", ["-c", "sleep 5"].as_slice());
-    let spec = CommandSpec::new(program, args.iter().copied(), temp.path())
+    let spec = ScopedCommandSpec::new(program, args.iter().copied(), temp.path())
         .with_policy_root(temp.path())
         .with_authorization(host_session(temp.path(), program))
         .timeout(Duration::from_millis(100));
 
-    let result = VerificationPipeline.run_command(spec).await.expect("run");
+    let result = VerificationPipeline
+        .run_scoped_command(spec)
+        .await
+        .expect("run");
     assert!(result.timed_out);
     assert!(!result.success());
 }
@@ -58,7 +61,7 @@ async fn compile_failure_is_failed() {
     let source = temp.path().join("broken.rs");
     std::fs::write(&source, "fn main( {\n").expect("write");
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
-    let spec = CommandSpec::new(
+    let spec = ScopedCommandSpec::new(
         rustc.clone(),
         [source.to_string_lossy().to_string()],
         temp.path(),
@@ -66,7 +69,7 @@ async fn compile_failure_is_failed() {
     .with_policy_root(temp.path())
     .with_authorization(host_session(temp.path(), &rustc))
     .timeout(Duration::from_secs(30));
-    let result = VerificationPipeline.run_optional(Some(spec)).await;
+    let result = VerificationPipeline.run_optional_detailed(Some(spec)).await;
     assert_eq!(result.status, VerificationStatus::Failed);
     assert!(
         result.exit_code.is_some(),
@@ -79,10 +82,10 @@ async fn compile_failure_is_failed() {
 #[tokio::test]
 async fn policy_denial_binds_denied_reason() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let spec = CommandSpec::new("cargo", std::iter::empty::<&str>(), temp.path())
+    let spec = ScopedCommandSpec::new("cargo", std::iter::empty::<&str>(), temp.path())
         .with_policy_root(temp.path())
         .with_authorization(Authorization::empty());
-    let result = VerificationPipeline.run_optional(Some(spec)).await;
+    let result = VerificationPipeline.run_optional_detailed(Some(spec)).await;
     assert_eq!(result.status, VerificationStatus::Unavailable);
     assert_eq!(result.reason.as_deref(), Some("denied"));
     assert!(
@@ -98,8 +101,8 @@ async fn policy_denial_binds_denied_reason() {
 #[tokio::test]
 async fn unbound_policy_root_binds_root_missing_reason() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let spec = CommandSpec::new("cargo", std::iter::empty::<&str>(), temp.path());
-    let result = VerificationPipeline.run_optional(Some(spec)).await;
+    let spec = ScopedCommandSpec::new("cargo", std::iter::empty::<&str>(), temp.path());
+    let result = VerificationPipeline.run_optional_detailed(Some(spec)).await;
     assert_eq!(result.status, VerificationStatus::Unavailable);
     assert_eq!(result.reason.as_deref(), Some("denied"));
     assert!(
@@ -122,12 +125,12 @@ async fn timeout_binds_timeout_reason_and_executes_via_failed_status() {
     );
     #[cfg(unix)]
     let (program, args) = ("sh", ["-c", "sleep 5"].as_slice());
-    let spec = CommandSpec::new(program, args.iter().copied(), temp.path())
+    let spec = ScopedCommandSpec::new(program, args.iter().copied(), temp.path())
         .with_policy_root(temp.path())
         .with_authorization(host_session(temp.path(), program))
         .timeout(Duration::from_millis(100));
 
-    let result = VerificationPipeline.run_optional(Some(spec)).await;
+    let result = VerificationPipeline.run_optional_detailed(Some(spec)).await;
     assert_eq!(result.status, VerificationStatus::Failed);
     assert_eq!(result.reason.as_deref(), Some("timeout"));
 }
@@ -152,30 +155,33 @@ async fn inherited_repository_policy_denies_before_the_spawn() {
         .join("cargo")
         .to_string_lossy()
         .into_owned();
-    let spec = CommandSpec::new(program.clone(), std::iter::empty::<&str>(), sandbox.path())
+    let spec = ScopedCommandSpec::new(program.clone(), std::iter::empty::<&str>(), sandbox.path())
         .with_policy_root(sandbox.path())
         .with_authorization(host_session(sandbox.path(), &program));
 
     let control = VerificationPipeline
-        .run_command(spec)
+        .run_scoped_command(spec)
         .await
         .expect_err("no such program exists");
     assert!(
-        matches!(control, VerificationError::Start { .. }),
+        matches!(
+            control,
+            codeforge_verification::VerificationError::Start { .. }
+        ),
         "without the hand-down the copy reports no repository policy, so the run is \
          admitted and only the spawn fails: {control:?}"
     );
 
-    let spec = CommandSpec::new(program.clone(), std::iter::empty::<&str>(), sandbox.path())
+    let spec = ScopedCommandSpec::new(program.clone(), std::iter::empty::<&str>(), sandbox.path())
         .with_policy_root(sandbox.path())
         .with_authorization(host_session(sandbox.path(), &program))
         .with_repository_policy(RepositoryPolicy::load(source.path()));
     let denied = VerificationPipeline
-        .run_command(spec)
+        .run_scoped_command(spec)
         .await
         .expect_err("the source repository listed a different tool");
-    match denied {
-        VerificationError::Denied { code, message } => {
+    match denied.failure() {
+        Some(VerificationFailure::Denied { code, message }) => {
             assert_eq!(code, "CF_POLICY_COMMAND_DENIED");
             assert!(
                 message.contains("excluded by the repository allow-list"),

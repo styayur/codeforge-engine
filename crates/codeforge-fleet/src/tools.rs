@@ -237,7 +237,7 @@ pub struct ToolRunner {
 impl ToolRunner {
     /// Runs adapter commands as executions inside `root`.
     ///
-    /// `run_command` refuses a spec that carries no policy root (ADR-0014
+    /// `run_scoped_command` refuses a spec that carries no policy root (ADR-0014
     /// decision 1), so a runner built with `ToolRunner::default()` reports every
     /// adapter command as denied rather than running it unchecked.
     pub fn with_policy_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -262,13 +262,13 @@ impl ToolRunner {
     pub async fn execute(&self, plan: ToolPlan) -> Result<ToolExecution, FleetError> {
         let spec = match &self.policy_root {
             Some(root) => plan.command_spec().with_policy_root(root.clone()),
-            None => plan.command_spec(),
+            None => plan.command_spec().into(),
         };
         let spec = match &self.repository_policy {
             Some(policy) => spec.with_repository_policy(policy.clone()),
             None => spec,
         };
-        let process = self.pipeline.run_command(spec).await?;
+        let process = self.pipeline.run_scoped_command(spec).await?;
         let diagnostics = parse_tool_output(&plan, &process);
         Ok(ToolExecution {
             plan,
@@ -290,7 +290,7 @@ impl ToolRunner {
             .timeout(Duration::from_secs(10))
             .with_policy_root(probe_root)
             .with_policy_level(codeforge_verification::PermissionLevel::Analyze);
-        let result = self.pipeline.run_command(spec).await.ok()?;
+        let result = self.pipeline.run_scoped_command(spec).await.ok()?;
         result.success().then(|| {
             result
                 .stdout

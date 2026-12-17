@@ -281,10 +281,10 @@ fn render_patch(patch: &Patch) -> String {
 }
 
 fn path_rejected(id: &str, error: codeforge_protocol::path::PathBoundary) -> FleetError {
-    FleetError::EvidencePathRejected {
+    FleetError::from(crate::FleetFailure::EvidencePathRejected {
         id: id.to_owned(),
         reason: error.to_string(),
-    }
+    })
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
@@ -428,8 +428,8 @@ mod tests {
                 .write(input(id, temp.path()))
                 .err()
                 .unwrap_or_else(|| panic!("{id:?} must not be accepted as a report directory"));
-            match error {
-                FleetError::EvidencePathRejected { id: named, .. } => {
+            match error.failure() {
+                Some(crate::FleetFailure::EvidencePathRejected { id: named, .. }) => {
                     assert_eq!(named, id, "the refusal names the id it rejected");
                 }
                 other => panic!("{id:?} rejected with the wrong variant: {other:?}"),

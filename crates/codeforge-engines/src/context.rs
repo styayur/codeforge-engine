@@ -35,6 +35,24 @@ pub struct SyntaxImport {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SyntaxFacts {
     pub symbols: Vec<SyntaxSymbol>,
+    pub truncated: bool,
+    pub syntax_errors: bool,
+}
+pub fn syntax_facts(
+    language: Language,
+    path: &Path,
+    source: &str,
+) -> Result<SyntaxFacts, EngineError> {
+    let detailed = syntax_facts_with_imports(language, path, source)?;
+    Ok(SyntaxFacts {
+        symbols: detailed.symbols,
+        truncated: detailed.truncated,
+        syntax_errors: detailed.syntax_errors,
+    })
+}
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExtendedSyntaxFacts {
+    pub symbols: Vec<SyntaxSymbol>,
     pub imports: Vec<SyntaxImport>,
     /// False for languages outside the ADR-0009 first batch. A false here means
     /// "not extracted", which is different from "extracted and found nothing".
@@ -62,17 +80,17 @@ pub fn import_supported(language: Language) -> bool {
 const MAX_IMPORTS: usize = 2048;
 
 /// Reuse the existing grammars. Bounds limit AST work as well as returned facts.
-pub fn syntax_facts(
+pub fn syntax_facts_with_imports(
     language: Language,
     path: &Path,
     source: &str,
-) -> Result<SyntaxFacts, EngineError> {
+) -> Result<ExtendedSyntaxFacts, EngineError> {
     let tree = language::parse(language, path, source)
         .map_err(|error| EngineError::Failed(error.to_string()))?;
-    let mut facts = SyntaxFacts {
+    let mut facts = ExtendedSyntaxFacts {
         syntax_errors: tree.root_node().has_error(),
         imports_supported: import_supported(language),
-        ..SyntaxFacts::default()
+        ..ExtendedSyntaxFacts::default()
     };
     if facts.imports_supported {
         let (imports, truncated) = extract_imports(language, source, tree.root_node());
@@ -350,7 +368,8 @@ mod tests {
     #[test]
     fn parses_real_calls_but_not_comments_or_string_literals() {
         let source = "fn leaf() {}\n#[test]\nfn test_leaf() { leaf(); let s = \"imaginary()\"; /* nope() */ }";
-        let facts = syntax_facts(Language::Rust, Path::new("test.rs"), source).expect("fixture");
+        let facts = syntax_facts_with_imports(Language::Rust, Path::new("test.rs"), source)
+            .expect("fixture");
         assert_eq!(facts.symbols.len(), 2);
         assert_eq!(facts.symbols[1].calls, ["leaf"]);
         assert!(facts.symbols[1].test_hint);
@@ -359,7 +378,7 @@ mod tests {
 
     #[test]
     fn nested_python_calls_belong_to_the_inner_function() {
-        let facts = syntax_facts(
+        let facts = syntax_facts_with_imports(
             Language::Python,
             Path::new("a.py"),
             "def outer():\n    def inner():\n        target()\n    inner()\n",
@@ -371,7 +390,7 @@ mod tests {
 
     #[test]
     fn rust_module_and_use_declarations_are_extracted_with_normalised_paths() {
-        let facts = syntax_facts(
+        let facts = syntax_facts_with_imports(
             Language::Rust,
             Path::new("src/main.rs"),
             "mod leaf;\nmod inline {\n    fn inner() {}\n}\nuse std::collections::HashMap;\nuse crate::model::{User, Role};\nuse serde::Serialize as Ser;\nuse super::leaf;\n",
@@ -397,7 +416,7 @@ mod tests {
 
     #[test]
     fn python_imports_keep_the_module_and_the_bound_names() {
-        let facts = syntax_facts(
+        let facts = syntax_facts_with_imports(
             Language::Python,
             Path::new("a.py"),
             "import os.path\nfrom .rels import leaf, stem\n",
@@ -414,7 +433,7 @@ mod tests {
 
     #[test]
     fn javascript_and_typescript_imports_keep_the_literal_specifier() {
-        let js = syntax_facts(
+        let js = syntax_facts_with_imports(
             Language::JavaScript,
             Path::new("a.js"),
             "import fs from \"node:fs\";\nimport \"./style.css\";\nexport * from \"./mod.js\";\n",
@@ -427,7 +446,7 @@ mod tests {
             .collect();
         assert_eq!(specifiers, ["node:fs", "./style.css", "./mod.js"]);
 
-        let ts = syntax_facts(
+        let ts = syntax_facts_with_imports(
             Language::TypeScript,
             Path::new("a.ts"),
             "import { readFileSync } from \"node:fs\";\nexport { value } from \"./y.js\";\n",
@@ -443,7 +462,7 @@ mod tests {
 
     #[test]
     fn go_import_specs_are_extracted_with_and_without_a_binding() {
-        let facts = syntax_facts(
+        let facts = syntax_facts_with_imports(
             Language::Go,
             Path::new("a.go"),
             "import (\n    \"fmt\"\n    spec \"example.com/internal/pkg\"\n)\n",
@@ -459,7 +478,7 @@ mod tests {
 
     #[test]
     fn java_import_declarations_are_extracted() {
-        let facts = syntax_facts(
+        let facts = syntax_facts_with_imports(
             Language::Java,
             Path::new("A.java"),
             "import java.util.List;\nimport static java.util.Collections.emptyList;\n",
@@ -478,7 +497,7 @@ mod tests {
 
     #[test]
     fn c_includes_distinguish_system_from_local() {
-        let facts = syntax_facts(
+        let facts = syntax_facts_with_imports(
             Language::C,
             Path::new("a.c"),
             "#include <stdio.h>\n#include \"local.h\"\n",
@@ -497,13 +516,14 @@ mod tests {
             (Language::Dart, "a.dart", "void main() {}"),
             (Language::PowerShell, "a.ps1", "Write-Host 'x'"),
         ] {
-            let facts = syntax_facts(language, Path::new(path), source).expect("fixture");
+            let facts =
+                syntax_facts_with_imports(language, Path::new(path), source).expect("fixture");
             assert!(
                 !facts.imports_supported,
                 "{language:?} must be declared unsupported"
             );
             assert!(facts.imports.is_empty());
         }
-        assert!(syntax_facts(Language::Markdown, Path::new("a.md"), "# x").is_err());
+        assert!(syntax_facts_with_imports(Language::Markdown, Path::new("a.md"), "# x").is_err());
     }
 }

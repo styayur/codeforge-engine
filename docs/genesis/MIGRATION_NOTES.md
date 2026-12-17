@@ -1,5 +1,8 @@
 # 迁移说明（MIGRATION_NOTES）：v1.1.1 → Genesis（v2.0.0-rc 候选）
 
+> **合并前兼容性修订**（相对 main 8e4cc1c）。下文记录各开发阶段的候选设计。第 3 节列出的 crate、AI 接口、任务类型、引擎清单、同步入口及 Chrono 快照字段已恢复，旧结构体仍支持按原字段构造。新增接口与安全行为以 [兼容说明](PUBLIC_API.md) 为准。
+
+
 > 状态：**候选（candidate），未发布**。本文件描述 `genesis/g1-implementation` 分支相对已发布的 `v1.1.1`（`aaf1e13`）在**对外可见行为**上的差异，供评审与后续切版参考。
 > 分支尚未合并 `main`、未打 tag、未发布 release；下述条目以「已落地并测试」与「候选待决」两类标注。
 > 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。相关：[ACCEPTANCE_MATRIX.md](ACCEPTANCE_MATRIX.md)、[EXECUTION_STATE.md](EXECUTION_STATE.md)、[../ARCHITECTURE.md](../ARCHITECTURE.md)。

@@ -850,13 +850,6 @@ pub struct VerificationCheck {
     pub duration_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
-    /// Exit code of the executed command. `None` when no process ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    /// Stable outcome token binding the check to an execution: `timeout`,
-    /// `unavailable`, `denied`, or `cancelled`. `None` for a plain run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
 impl VerificationCheck {
@@ -866,8 +859,6 @@ impl VerificationCheck {
             message: None,
             duration_ms: None,
             command: None,
-            exit_code: None,
-            reason: None,
         }
     }
 
@@ -877,8 +868,6 @@ impl VerificationCheck {
             message: Some(message.into()),
             duration_ms: Some(duration_ms),
             command: None,
-            exit_code: Some(0),
-            reason: None,
         }
     }
 
@@ -888,8 +877,6 @@ impl VerificationCheck {
             message: Some(message.into()),
             duration_ms: Some(duration_ms),
             command: None,
-            exit_code: None,
-            reason: None,
         }
     }
 
@@ -899,8 +886,6 @@ impl VerificationCheck {
             message: Some(message.into()),
             duration_ms: None,
             command: None,
-            exit_code: None,
-            reason: Some("unavailable".to_owned()),
         }
     }
 
@@ -910,8 +895,6 @@ impl VerificationCheck {
             message: Some(message.into()),
             duration_ms: None,
             command: None,
-            exit_code: None,
-            reason: Some("skipped".to_owned()),
         }
     }
 }
@@ -994,15 +977,130 @@ impl VerificationResult {
     /// with the reason they are absent, so a consumer can see what was *not*
     /// verified instead of inferring it.
     pub fn categories(&self) -> Vec<CategoryEvidence> {
+        DetailedVerificationResult::from(self.clone()).categories()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailedVerificationCheck {
+    pub status: VerificationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// Exit code of the executed command. `None` when no process ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Stable outcome token binding the check to an execution: `timeout`,
+    /// `unavailable`, `denied`, or `cancelled`. `None` for a plain run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl DetailedVerificationCheck {
+    pub fn not_run() -> Self {
+        Self {
+            status: VerificationStatus::NotRun,
+            message: None,
+            duration_ms: None,
+            command: None,
+            exit_code: None,
+            reason: None,
+        }
+    }
+
+    pub fn passed(message: impl Into<String>, duration_ms: u128) -> Self {
+        Self {
+            status: VerificationStatus::Passed,
+            message: Some(message.into()),
+            duration_ms: Some(duration_ms),
+            command: None,
+            exit_code: Some(0),
+            reason: None,
+        }
+    }
+
+    pub fn failed(message: impl Into<String>, duration_ms: u128) -> Self {
+        Self {
+            status: VerificationStatus::Failed,
+            message: Some(message.into()),
+            duration_ms: Some(duration_ms),
+            command: None,
+            exit_code: None,
+            reason: None,
+        }
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: VerificationStatus::Unavailable,
+            message: Some(message.into()),
+            duration_ms: None,
+            command: None,
+            exit_code: None,
+            reason: Some("unavailable".to_owned()),
+        }
+    }
+
+    pub fn skipped(message: impl Into<String>) -> Self {
+        Self {
+            status: VerificationStatus::Skipped,
+            message: Some(message.into()),
+            duration_ms: None,
+            command: None,
+            exit_code: None,
+            reason: Some("skipped".to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailedVerificationResult {
+    pub syntax: DetailedVerificationCheck,
+    pub typecheck: DetailedVerificationCheck,
+    pub build: DetailedVerificationCheck,
+    pub tests: DetailedVerificationCheck,
+    pub fuzz: DetailedVerificationCheck,
+    pub differential: DetailedVerificationCheck,
+    pub equivalence: DetailedVerificationCheck,
+    pub benchmark: DetailedVerificationCheck,
+}
+
+impl Default for DetailedVerificationResult {
+    fn default() -> Self {
+        Self {
+            syntax: DetailedVerificationCheck::not_run(),
+            typecheck: DetailedVerificationCheck::not_run(),
+            build: DetailedVerificationCheck::not_run(),
+            tests: DetailedVerificationCheck::not_run(),
+            fuzz: DetailedVerificationCheck::not_run(),
+            differential: DetailedVerificationCheck::not_run(),
+            equivalence: DetailedVerificationCheck::not_run(),
+            benchmark: DetailedVerificationCheck::not_run(),
+        }
+    }
+}
+
+impl DetailedVerificationResult {
+    pub fn accepted(&self) -> bool {
+        VerificationResult::from(self.clone()).accepted()
+    }
+    pub fn evidence_level(&self) -> EvidenceLevel {
+        VerificationResult::from(self.clone()).evidence_level()
+    }
+    pub fn categories(&self) -> Vec<CategoryEvidence> {
         let mut entries = Vec::with_capacity(EvidenceCategory::ALL.len() + 2);
-        let mut from_slot = |category: EvidenceCategory, slot: &str, check: &VerificationCheck| {
-            entries.push(CategoryEvidence {
-                category,
-                slot: Some(slot.to_owned()),
-                status: check.status,
-                reason: check.reason.clone(),
-            });
-        };
+        let mut from_slot =
+            |category: EvidenceCategory, slot: &str, check: &DetailedVerificationCheck| {
+                entries.push(CategoryEvidence {
+                    category,
+                    slot: Some(slot.to_owned()),
+                    status: check.status,
+                    reason: check.reason.clone(),
+                });
+            };
         from_slot(EvidenceCategory::StaticAnalysis, "syntax", &self.syntax);
         from_slot(
             EvidenceCategory::StaticAnalysis,
@@ -1045,6 +1143,61 @@ impl VerificationResult {
     }
 }
 
+impl From<VerificationCheck> for DetailedVerificationCheck {
+    fn from(value: VerificationCheck) -> Self {
+        Self {
+            status: value.status,
+            message: value.message,
+            duration_ms: value.duration_ms,
+            command: value.command,
+            reason: match value.status {
+                VerificationStatus::Skipped => Some("skipped".into()),
+                VerificationStatus::Unavailable => Some("unavailable".into()),
+                _ => None,
+            },
+            exit_code: None,
+        }
+    }
+}
+impl From<VerificationResult> for DetailedVerificationResult {
+    fn from(value: VerificationResult) -> Self {
+        Self {
+            syntax: value.syntax.into(),
+            typecheck: value.typecheck.into(),
+            build: value.build.into(),
+            tests: value.tests.into(),
+            fuzz: value.fuzz.into(),
+            differential: value.differential.into(),
+            equivalence: value.equivalence.into(),
+            benchmark: value.benchmark.into(),
+        }
+    }
+}
+
+impl From<DetailedVerificationCheck> for VerificationCheck {
+    fn from(value: DetailedVerificationCheck) -> Self {
+        Self {
+            status: value.status,
+            message: value.message,
+            duration_ms: value.duration_ms,
+            command: value.command,
+        }
+    }
+}
+impl From<DetailedVerificationResult> for VerificationResult {
+    fn from(value: DetailedVerificationResult) -> Self {
+        Self {
+            syntax: value.syntax.into(),
+            typecheck: value.typecheck.into(),
+            build: value.build.into(),
+            tests: value.tests.into(),
+            fuzz: value.fuzz.into(),
+            differential: value.differential.into(),
+            equivalence: value.equivalence.into(),
+            benchmark: value.benchmark.into(),
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationEvidence {
     pub syntax: VerificationStatus,
@@ -1718,11 +1871,34 @@ pub struct TransactionRecord {
     pub verification: VerificationResult,
     pub benchmarks: Vec<BenchmarkResult>,
     pub files: Vec<TransactionFile>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredTransactionRecord {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub title: String,
+    pub patch: Patch,
+    pub verification: VerificationResult,
+    pub benchmarks: Vec<BenchmarkResult>,
+    pub files: Vec<TransactionFile>,
     /// SHA-256 over the canonical JSON of this record with `integrity` unset.
     /// Present on records written after the integrity gate landed; legacy
     /// records without it are accepted but not verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<String>,
+}
+impl From<StoredTransactionRecord> for TransactionRecord {
+    fn from(value: StoredTransactionRecord) -> Self {
+        Self {
+            id: value.id,
+            created_at: value.created_at,
+            title: value.title,
+            patch: value.patch,
+            verification: value.verification,
+            benchmarks: value.benchmarks,
+            files: value.files,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -48,18 +48,37 @@ pub enum WorkspaceError {
     Io(#[from] std::io::Error),
     #[error("workspace file exceeds configured limit of {limit} bytes: {path}")]
     FileTooLarge { path: PathBuf, limit: u64 },
-    #[error("path escapes the workspace: {0}")]
-    OutsideWorkspace(PathBuf),
+}
+/// Additional refusal details carried through the existing I/O variant so
+/// downstream exhaustive matches on the public error remain valid.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceFailure {
+    #[error("write did not round-trip, the temporary file was discarded: {0}")]
+    ArtifactCorrupted(PathBuf),
     #[error("not a usable workspace-relative path: {0:?}")]
     InvalidRelative(PathBuf),
+    #[error("write target exists but is not a regular file: {0}")]
+    NotRegularFile(PathBuf),
+    #[error("path escapes the workspace: {0}")]
+    OutsideWorkspace(PathBuf),
     #[error("path uses a Windows reserved device name ({name}): {path:?}")]
     ReservedDeviceName { name: String, path: PathBuf },
     #[error("workspace is busy, another operation holds the lock: {0}")]
     WorkspaceBusy(PathBuf),
-    #[error("write target exists but is not a regular file: {0}")]
-    NotRegularFile(PathBuf),
-    #[error("write did not round-trip, the temporary file was discarded: {0}")]
-    ArtifactCorrupted(PathBuf),
+}
+impl From<WorkspaceFailure> for WorkspaceError {
+    fn from(detail: WorkspaceFailure) -> Self {
+        Self::Io(std::io::Error::other(detail))
+    }
+}
+impl WorkspaceError {
+    pub fn failure(&self) -> Option<&WorkspaceFailure> {
+        if let Self::Io(error) = self {
+            error.get_ref()?.downcast_ref()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,7 +321,7 @@ impl WorkspaceManager {
 ///
 /// An unresolvable target stays reported as an escape rather than as missing: that
 /// is what this surface did before the type existed, and `codeforge-mcp` maps
-/// [`WorkspaceError::OutsideWorkspace`] onto `CF_PATH_ESCAPE`, so reclassifying it
+/// [`WorkspaceFailure::OutsideWorkspace`] onto `CF_PATH_ESCAPE`, so reclassifying it
 /// here would silently change what agents see for a path they were refused.
 fn boundary_error(root: &Path, error: PathBoundary) -> WorkspaceError {
     let absolute = |path: PathBuf| -> PathBuf {
@@ -313,12 +332,18 @@ fn boundary_error(root: &Path, error: PathBoundary) -> WorkspaceError {
         }
     };
     match error {
-        PathBoundary::Outside(path) => WorkspaceError::OutsideWorkspace(absolute(path)),
-        PathBoundary::InvalidRelative(path) => WorkspaceError::InvalidRelative(absolute(path)),
-        PathBoundary::ReservedName { name, path } => {
-            WorkspaceError::ReservedDeviceName { name, path }
+        PathBoundary::Outside(path) => {
+            WorkspaceError::from(crate::WorkspaceFailure::OutsideWorkspace(absolute(path)))
         }
-        PathBoundary::Unresolvable { path, .. } => WorkspaceError::OutsideWorkspace(absolute(path)),
+        PathBoundary::InvalidRelative(path) => {
+            WorkspaceError::from(crate::WorkspaceFailure::InvalidRelative(absolute(path)))
+        }
+        PathBoundary::ReservedName { name, path } => {
+            WorkspaceError::from(crate::WorkspaceFailure::ReservedDeviceName { name, path })
+        }
+        PathBoundary::Unresolvable { path, .. } => {
+            WorkspaceError::from(crate::WorkspaceFailure::OutsideWorkspace(absolute(path)))
+        }
     }
 }
 
@@ -429,7 +454,10 @@ mod tests {
         let error = manager
             .resolve_checked(Path::new("../outside.txt"))
             .expect_err("parent-dir escape must be rejected");
-        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::OutsideWorkspace(_))
+        ));
     }
 
     #[test]
@@ -442,7 +470,10 @@ mod tests {
         let error = manager
             .resolve_checked(temp.path().join("outside.txt"))
             .expect_err("absolute path outside the workspace must be rejected");
-        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::OutsideWorkspace(_))
+        ));
     }
 
     #[test]
@@ -482,7 +513,10 @@ mod tests {
         let error = manager
             .resolve_checked(Path::new("link.txt"))
             .expect_err("final-component symlink escape must be rejected");
-        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::OutsideWorkspace(_))
+        ));
     }
 
     #[test]
@@ -539,7 +573,10 @@ mod tests {
                 .write_artifact(rejected, b"x")
                 .expect_err("lexical escape must be rejected");
             assert!(
-                matches!(error, WorkspaceError::OutsideWorkspace(_)),
+                matches!(
+                    error.failure(),
+                    Some(crate::WorkspaceFailure::OutsideWorkspace(_))
+                ),
                 "{rejected:?} produced {error:?}"
             );
         }
@@ -561,7 +598,10 @@ mod tests {
         let error = manager
             .write_artifact(&absolute, b"x")
             .expect_err("an absolute target is not a workspace-relative artifact");
-        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::OutsideWorkspace(_))
+        ));
     }
 
     /// The target validator is the same one `codeforge-protocol` uses, so the
@@ -577,7 +617,10 @@ mod tests {
                 .write_artifact(rejected, b"x")
                 .expect_err("{rejected:?} cannot name a workspace artifact");
             assert!(
-                matches!(error, WorkspaceError::InvalidRelative(_)),
+                matches!(
+                    error.failure(),
+                    Some(crate::WorkspaceFailure::InvalidRelative(_))
+                ),
                 "{rejected:?} produced {error:?}"
             );
         }
@@ -656,7 +699,10 @@ mod tests {
             .resolve_checked(Path::new("src/../../outside.rs"))
             .expect_err("a traversal that resolves outside the root must not bind");
         assert!(
-            matches!(error, WorkspaceError::OutsideWorkspace(_)),
+            matches!(
+                error.failure(),
+                Some(crate::WorkspaceFailure::OutsideWorkspace(_))
+            ),
             "resolves outside produced {error:?}"
         );
     }
@@ -669,7 +715,10 @@ mod tests {
         let error = manager
             .write_artifact(Path::new("CON.txt"), b"x")
             .expect_err("reserved device name must be rejected on Windows");
-        assert!(matches!(error, WorkspaceError::ReservedDeviceName { .. }));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::ReservedDeviceName { .. })
+        ));
     }
 
     #[test]
@@ -680,7 +729,10 @@ mod tests {
         let error = manager
             .write_artifact(Path::new("slot"), b"x")
             .expect_err("a directory is not a writable artifact");
-        assert!(matches!(error, WorkspaceError::NotRegularFile(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::NotRegularFile(_))
+        ));
     }
 
     #[test]
@@ -692,7 +744,10 @@ mod tests {
         let error = manager
             .write_artifact(Path::new(".codeforge/evidence/bundle.json"), b"x")
             .expect_err("a busy workspace must refuse the write");
-        assert!(matches!(error, WorkspaceError::WorkspaceBusy(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::WorkspaceBusy(_))
+        ));
         assert!(
             !temp
                 .path()
@@ -725,7 +780,10 @@ mod tests {
         let error = manager
             .write_artifact(Path::new(".codeforge/evidence/bundle.json"), b"x")
             .expect_err("a linked directory must not redirect the write outside");
-        assert!(matches!(error, WorkspaceError::OutsideWorkspace(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::OutsideWorkspace(_))
+        ));
         assert!(
             fs::read_dir(&outside).expect("outside").next().is_none(),
             "nothing may be created at the link target"
@@ -771,7 +829,10 @@ mod tests {
         let error = manager
             .resolve_checked(Path::new("CON.txt"))
             .expect_err("reserved device name must be rejected on Windows");
-        assert!(matches!(error, WorkspaceError::ReservedDeviceName { .. }));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::ReservedDeviceName { .. })
+        ));
     }
 
     #[cfg(not(windows))]

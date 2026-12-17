@@ -14,7 +14,7 @@ pub use codeforge_protocol::policy::{
 };
 use codeforge_protocol::spawn::inherited_environment_allowlist;
 use codeforge_protocol::{
-    CancellationToken, VerificationCheck, VerificationResult, VerificationStatus,
+    CancellationToken, DetailedVerificationCheck, DetailedVerificationResult, VerificationStatus,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -27,16 +27,169 @@ pub enum VerificationError {
         #[source]
         source: std::io::Error,
     },
-    #[error("{code}: {message}")]
-    Denied { code: String, message: String },
-    #[error("verification {label} was cancelled before completion")]
-    Cancelled { label: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+/// Additional refusal details carried through the existing I/O variant so
+/// downstream exhaustive matches on the public error remain valid.
+#[derive(Debug, thiserror::Error)]
+pub enum VerificationFailure {
+    #[error("verification {label} was cancelled before completion")]
+    Cancelled { label: String },
+    #[error("{code}: {message}")]
+    Denied { code: String, message: String },
+}
+impl From<VerificationFailure> for VerificationError {
+    fn from(detail: VerificationFailure) -> Self {
+        Self::Io(std::io::Error::other(detail))
+    }
+}
+impl VerificationError {
+    pub fn failure(&self) -> Option<&VerificationFailure> {
+        if let Self::Io(error) = self {
+            error.get_ref()?.downcast_ref()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub timeout: Duration,
+    pub max_output_bytes: usize,
+    pub env: BTreeMap<String, String>,
+    pub label: String,
+}
+
+impl CommandSpec {
+    pub fn new(
+        program: impl Into<PathBuf>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+        cwd: impl Into<PathBuf>,
+    ) -> Self {
+        let program = program.into().to_string_lossy().into_owned();
+        Self {
+            label: program.clone(),
+            program,
+            args: args.into_iter().map(Into::into).collect(),
+            cwd: cwd.into(),
+            timeout: Duration::from_secs(300),
+            max_output_bytes: 2 * 1024 * 1024,
+            env: inherited_environment_allowlist(),
+        }
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn max_output_bytes(mut self, limit: usize) -> Self {
+        self.max_output_bytes = limit.max(1);
+        self
+    }
+
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn command_line(&self) -> Vec<String> {
+        std::iter::once(self.program.clone())
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VerificationPlan {
+    pub syntax: Option<CommandSpec>,
+    pub typecheck: Option<CommandSpec>,
+    pub build: Option<CommandSpec>,
+    pub tests: Option<CommandSpec>,
+    pub fuzz: Option<CommandSpec>,
+    pub differential: Option<CommandSpec>,
+    pub equivalence: Option<CommandSpec>,
+    pub benchmark: Option<CommandSpec>,
+}
+impl From<ScopedCommandSpec> for CommandSpec {
+    fn from(value: ScopedCommandSpec) -> Self {
+        Self {
+            program: value.program,
+            args: value.args,
+            cwd: value.cwd,
+            timeout: value.timeout,
+            max_output_bytes: value.max_output_bytes,
+            env: value.env,
+            label: value.label,
+        }
+    }
+}
+impl From<CommandSpec> for ScopedCommandSpec {
+    fn from(value: CommandSpec) -> Self {
+        Self {
+            program: value.program,
+            args: value.args,
+            cwd: value.cwd,
+            timeout: value.timeout,
+            max_output_bytes: value.max_output_bytes,
+            env: value.env,
+            label: value.label,
+            policy_root: None,
+            policy_level: PermissionLevel::Execute,
+            authorization: None,
+            repository_policy: None,
+            cancellation: None,
+        }
+    }
+}
+impl From<VerificationPlan> for ScopedVerificationPlan {
+    fn from(value: VerificationPlan) -> Self {
+        Self {
+            syntax: value.syntax.map(Into::into),
+            typecheck: value.typecheck.map(Into::into),
+            build: value.build.map(Into::into),
+            tests: value.tests.map(Into::into),
+            fuzz: value.fuzz.map(Into::into),
+            differential: value.differential.map(Into::into),
+            equivalence: value.equivalence.map(Into::into),
+            benchmark: value.benchmark.map(Into::into),
+        }
+    }
+}
+
+impl CommandSpec {
+    pub fn with_policy_root(self, root: impl Into<PathBuf>) -> ScopedCommandSpec {
+        ScopedCommandSpec::from(self).with_policy_root(root)
+    }
+}
+impl VerificationPipeline {
+    pub async fn run(&self, plan: VerificationPlan) -> codeforge_protocol::VerificationResult {
+        self.run_detailed(plan.into()).await.into()
+    }
+    pub async fn run_optional(
+        &self,
+        command: Option<CommandSpec>,
+    ) -> codeforge_protocol::VerificationCheck {
+        self.run_optional_detailed(command.map(Into::into))
+            .await
+            .into()
+    }
+    pub async fn run_command(&self, spec: CommandSpec) -> Result<ProcessResult, VerificationError> {
+        self.run_scoped_command(spec.into()).await
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedCommandSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
@@ -51,7 +204,7 @@ pub struct CommandSpec {
     cancellation: Option<CancellationToken>,
 }
 
-impl CommandSpec {
+impl ScopedCommandSpec {
     pub fn new(
         program: impl Into<PathBuf>,
         args: impl IntoIterator<Item = impl Into<String>>,
@@ -96,7 +249,7 @@ impl CommandSpec {
 
     /// Authorize this execution against the workspace rooted at `root`.
     ///
-    /// **Required.** `run_command` refuses a spec without it (ADR-0014 decision 1)
+    /// **Required.** `run_scoped_command` refuses a spec without it (ADR-0014 decision 1)
     /// rather than spawning unchecked. With a root, a *trusted* grant (host session,
     /// trusted out-of-repository configuration, or an `Authorization` supplied by the
     /// embedding host) must open `policy_level` for that workspace and name this
@@ -125,7 +278,7 @@ impl CommandSpec {
     /// host authorization.
     ///
     /// Only the embedding host calls this. Repository content reaches a
-    /// `CommandSpec` through the project configuration, which never supplies an
+    /// `ScopedCommandSpec` through the project configuration, which never supplies an
     /// `Authorization`, and that is what keeps a cloned repository from widening
     /// its own execution scope. Tests use it to stay independent of the
     /// environment of whatever machine runs them.
@@ -153,8 +306,8 @@ impl CommandSpec {
 
     /// Wire a cooperative cancellation token to this execution.
     ///
-    /// Once the token fires, `run_command` kills the process tree (same path as
-    /// a timeout) and returns `VerificationError::Cancelled`. `run_optional`
+    /// Once the token fires, `run_scoped_command` kills the process tree (same path as
+    /// a timeout) and returns `VerificationFailure::Cancelled`. `run_optional_detailed`
     /// records `reason: "cancelled"` so the check never looks like a plain run.
     pub fn with_cancellation(mut self, token: CancellationToken) -> Self {
         self.cancellation = Some(token);
@@ -196,23 +349,24 @@ impl ProcessResult {
 pub struct VerificationPipeline;
 
 #[derive(Debug, Clone, Default)]
-pub struct VerificationPlan {
-    pub syntax: Option<CommandSpec>,
-    pub typecheck: Option<CommandSpec>,
-    pub build: Option<CommandSpec>,
-    pub tests: Option<CommandSpec>,
-    pub fuzz: Option<CommandSpec>,
-    pub differential: Option<CommandSpec>,
-    pub equivalence: Option<CommandSpec>,
-    pub benchmark: Option<CommandSpec>,
+pub struct ScopedVerificationPlan {
+    pub syntax: Option<ScopedCommandSpec>,
+    pub typecheck: Option<ScopedCommandSpec>,
+    pub build: Option<ScopedCommandSpec>,
+    pub tests: Option<ScopedCommandSpec>,
+    pub fuzz: Option<ScopedCommandSpec>,
+    pub differential: Option<ScopedCommandSpec>,
+    pub equivalence: Option<ScopedCommandSpec>,
+    pub benchmark: Option<ScopedCommandSpec>,
 }
 
-impl VerificationPlan {
+impl ScopedVerificationPlan {
     /// Attach a shared cancellation token to every command in the plan so an
     /// abort signal reaches each spawned child (CN-01).
     pub fn with_cancellation(self, token: CancellationToken) -> Self {
-        let attach =
-            |slot: Option<CommandSpec>| slot.map(|spec| spec.with_cancellation(token.clone()));
+        let attach = |slot: Option<ScopedCommandSpec>| {
+            slot.map(|spec| spec.with_cancellation(token.clone()))
+        };
         Self {
             syntax: attach(self.syntax),
             typecheck: attach(self.typecheck),
@@ -234,7 +388,7 @@ impl VerificationPlan {
     /// that admitted the operation, instead of silently falling back to a
     /// different ambient source.
     pub fn with_authorization(self, authorization: Authorization) -> Self {
-        let attach = |slot: Option<CommandSpec>| {
+        let attach = |slot: Option<ScopedCommandSpec>| {
             slot.map(|spec| spec.with_authorization(authorization.clone()))
         };
         Self {
@@ -258,7 +412,7 @@ impl VerificationPlan {
     /// workspace default.
     pub fn with_policy_root(self, root: impl Into<PathBuf>) -> Self {
         let root = root.into();
-        let attach = |slot: Option<CommandSpec>| {
+        let attach = |slot: Option<ScopedCommandSpec>| {
             slot.map(|spec| {
                 if spec.policy_root.is_none() {
                     spec.with_policy_root(root.clone())
@@ -285,7 +439,7 @@ impl VerificationPlan {
     /// which workspace the plan is being run for; the plan itself is assembled
     /// from repository configuration and never carries a policy of its own.
     pub fn with_repository_policy(self, policy: RepositoryPolicy) -> Self {
-        let attach = |slot: Option<CommandSpec>| {
+        let attach = |slot: Option<ScopedCommandSpec>| {
             slot.map(|spec| {
                 if spec.repository_policy.is_none() {
                     spec.with_repository_policy(policy.clone())
@@ -308,16 +462,16 @@ impl VerificationPlan {
 }
 
 impl VerificationPipeline {
-    pub async fn run(&self, plan: VerificationPlan) -> VerificationResult {
-        let syntax = self.run_optional(plan.syntax).await;
-        let typecheck = self.run_optional(plan.typecheck).await;
-        let build = self.run_optional(plan.build).await;
-        let tests = self.run_optional(plan.tests).await;
-        let fuzz = self.run_optional(plan.fuzz).await;
-        let differential = self.run_optional(plan.differential).await;
-        let equivalence = self.run_optional(plan.equivalence).await;
-        let benchmark = self.run_optional(plan.benchmark).await;
-        VerificationResult {
+    pub async fn run_detailed(&self, plan: ScopedVerificationPlan) -> DetailedVerificationResult {
+        let syntax = self.run_optional_detailed(plan.syntax).await;
+        let typecheck = self.run_optional_detailed(plan.typecheck).await;
+        let build = self.run_optional_detailed(plan.build).await;
+        let tests = self.run_optional_detailed(plan.tests).await;
+        let fuzz = self.run_optional_detailed(plan.fuzz).await;
+        let differential = self.run_optional_detailed(plan.differential).await;
+        let equivalence = self.run_optional_detailed(plan.equivalence).await;
+        let benchmark = self.run_optional_detailed(plan.benchmark).await;
+        DetailedVerificationResult {
             syntax,
             typecheck,
             build,
@@ -329,15 +483,18 @@ impl VerificationPipeline {
         }
     }
 
-    pub async fn run_optional(&self, command: Option<CommandSpec>) -> VerificationCheck {
+    pub async fn run_optional_detailed(
+        &self,
+        command: Option<ScopedCommandSpec>,
+    ) -> DetailedVerificationCheck {
         match command {
-            None => VerificationCheck::skipped("no verifier configured"),
+            None => DetailedVerificationCheck::skipped("no verifier configured"),
             Some(command) => {
                 let command_line = command.command_line();
-                match self.run_command(command).await {
+                match self.run_scoped_command(command).await {
                     Ok(result) if result.success() => {
                         let summary = summarize_process(&result);
-                        VerificationCheck {
+                        DetailedVerificationCheck {
                             status: VerificationStatus::Passed,
                             message: Some(summary),
                             duration_ms: Some(result.elapsed.as_millis()),
@@ -348,7 +505,7 @@ impl VerificationPipeline {
                     }
                     Ok(result) => {
                         let summary = summarize_process(&result);
-                        VerificationCheck {
+                        DetailedVerificationCheck {
                             status: VerificationStatus::Failed,
                             message: Some(summary),
                             duration_ms: Some(result.elapsed.as_millis()),
@@ -358,13 +515,16 @@ impl VerificationPipeline {
                         }
                     }
                     Err(error) => {
-                        let cancelled = matches!(error, VerificationError::Cancelled { .. });
-                        let reason = match &error {
-                            VerificationError::Denied { .. } => "denied",
-                            VerificationError::Cancelled { .. } => "cancelled",
+                        let cancelled = matches!(
+                            error.failure(),
+                            Some(crate::VerificationFailure::Cancelled { .. })
+                        );
+                        let reason = match error.failure() {
+                            Some(VerificationFailure::Denied { .. }) => "denied",
+                            Some(VerificationFailure::Cancelled { .. }) => "cancelled",
                             _ => "unavailable",
                         };
-                        VerificationCheck {
+                        DetailedVerificationCheck {
                             status: if cancelled {
                                 VerificationStatus::Failed
                             } else {
@@ -382,9 +542,14 @@ impl VerificationPipeline {
         }
     }
 
-    pub async fn run_command(&self, spec: CommandSpec) -> Result<ProcessResult, VerificationError> {
+    pub async fn run_scoped_command(
+        &self,
+        spec: ScopedCommandSpec,
+    ) -> Result<ProcessResult, VerificationError> {
         if spec.cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
-            return Err(VerificationError::Cancelled { label: spec.label });
+            return Err(VerificationError::from(
+                crate::VerificationFailure::Cancelled { label: spec.label },
+            ));
         }
         // ADR-0014 decisions 1 and 2: an unbound spec is refused instead of run
         // unchecked, and the working directory has to be inside the root that the
@@ -394,41 +559,42 @@ impl VerificationPipeline {
         let root = spec
             .policy_root
             .as_ref()
-            .ok_or_else(|| VerificationError::Denied {
+            .ok_or_else(|| VerificationError::from(crate::VerificationFailure::Denied {
                 code: "CF_POLICY_ROOT_MISSING".to_owned(),
                 message: format!(
                     "no workspace root was declared for {}; refusing to spawn against no policy root",
                     spec.label
                 ),
-            })?;
-        let root = root
-            .canonicalize()
-            .map_err(|source| VerificationError::Denied {
+            }))?;
+        let root = root.canonicalize().map_err(|source| {
+            VerificationError::from(crate::VerificationFailure::Denied {
                 code: "CF_POLICY_ROOT_MISSING".to_owned(),
                 message: format!(
                     "policy root {} cannot be resolved: {source}",
                     root.display()
                 ),
-            })?;
-        let cwd = spec
-            .cwd
-            .canonicalize()
-            .map_err(|source| VerificationError::Denied {
+            })
+        })?;
+        let cwd = spec.cwd.canonicalize().map_err(|source| {
+            VerificationError::from(crate::VerificationFailure::Denied {
                 code: "CF_PATH_ESCAPE".to_owned(),
                 message: format!(
                     "working directory {} cannot be resolved: {source}",
                     spec.cwd.display()
                 ),
-            })?;
+            })
+        })?;
         if !codeforge_protocol::path::path_within(&root, &cwd) {
-            return Err(VerificationError::Denied {
-                code: "CF_PATH_ESCAPE".to_owned(),
-                message: format!(
-                    "working directory {} is outside the policy root {}",
-                    spec.cwd.display(),
-                    root.display()
-                ),
-            });
+            return Err(VerificationError::from(
+                crate::VerificationFailure::Denied {
+                    code: "CF_PATH_ESCAPE".to_owned(),
+                    message: format!(
+                        "working directory {} is outside the policy root {}",
+                        spec.cwd.display(),
+                        root.display()
+                    ),
+                },
+            ));
         }
         let engine = match &spec.authorization {
             Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
@@ -440,10 +606,12 @@ impl VerificationPipeline {
             Some(&spec.program),
             spec.repository_policy.as_ref(),
         ) {
-            return Err(VerificationError::Denied {
-                code: denied.code.to_owned(),
-                message: denied.message,
-            });
+            return Err(VerificationError::from(
+                crate::VerificationFailure::Denied {
+                    code: denied.code.to_owned(),
+                    message: denied.message,
+                },
+            ));
         }
         let started = Instant::now();
         let mut command = Command::new(&spec.program);
@@ -493,7 +661,7 @@ impl VerificationPipeline {
                     let _ = kill_tree(pid);
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-                return Err(VerificationError::Cancelled { label });
+                return Err(VerificationError::from(VerificationFailure::Cancelled { label }));
             }
         };
         let (status, stdout, stderr, timed_out, output_truncated) = match outcome {
@@ -566,7 +734,7 @@ async fn poll_cancellation(token: Option<&CancellationToken>) {
 }
 
 // Cleanup for a child this pipeline already spawned, on the cancel/timeout path.
-// It stays a raw spawn rather than going through `run_command` on purpose:
+// It stays a raw spawn rather than going through `run_scoped_command` on purpose:
 // ADR-0014 decision 5 keeps process-group termination and `PATH` resolution out
 // of the policy engine, and routing the cleanup through policy would let a
 // refusal leave the child running — defeating the cancellation guarantee. The
@@ -628,7 +796,7 @@ mod tests {
     ///
     /// ADR-0014 decision 1 closed the "omit the root and no policy runs at all"
     /// path, so a test that needs a live process has to declare both the root and
-    /// the grant. Keep the program string identical to what `CommandSpec::new`
+    /// the grant. Keep the program string identical to what `ScopedCommandSpec::new`
     /// records (`Into<PathBuf>` then `to_string_lossy`) because the allow-list
     /// compares those strings exactly.
     fn host_grant(root: &std::path::Path, program: &str) -> Authorization {
@@ -669,7 +837,7 @@ mod tests {
             .expect("test exe")
             .to_string_lossy()
             .into_owned();
-        let spec = CommandSpec::new(
+        let spec = ScopedCommandSpec::new(
             &exe,
             [
                 "--exact",
@@ -684,7 +852,10 @@ mod tests {
         .env("CODEFORGE_PIPE_TEST", "parent")
         .timeout(Duration::from_millis(500));
         let started = Instant::now();
-        let result = VerificationPipeline.run_command(spec).await.expect("run");
+        let result = VerificationPipeline
+            .run_scoped_command(spec)
+            .await
+            .expect("run");
         assert!(result.timed_out);
         assert!(result.output_truncated);
         assert!(!result.success());
@@ -694,11 +865,14 @@ mod tests {
     #[tokio::test]
     async fn captures_successful_process() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spec = CommandSpec::new("rustc", ["--version"], dir.path())
+        let spec = ScopedCommandSpec::new("rustc", ["--version"], dir.path())
             .with_policy_root(dir.path())
             .with_authorization(host_grant(dir.path(), "rustc"))
             .timeout(Duration::from_secs(10));
-        let result = VerificationPipeline.run_command(spec).await.expect("run");
+        let result = VerificationPipeline
+            .run_scoped_command(spec)
+            .await
+            .expect("run");
         assert!(result.success());
         assert!(result.stdout.contains("rustc"));
     }
@@ -731,7 +905,7 @@ mod tests {
             .expect("test exe")
             .to_string_lossy()
             .into_owned();
-        let spec = CommandSpec::new(
+        let spec = ScopedCommandSpec::new(
             &exe,
             [
                 "--exact",
@@ -745,7 +919,10 @@ mod tests {
         .with_authorization(host_grant(temp.path(), &exe))
         .env("CODEFORGE_ENV_OUTPUT", output_value)
         .timeout(Duration::from_secs(10));
-        let result = VerificationPipeline.run_command(spec).await.expect("run");
+        let result = VerificationPipeline
+            .run_scoped_command(spec)
+            .await
+            .expect("run");
         assert!(result.success(), "{}", result.stderr);
 
         let raw = std::fs::read_to_string(&output).expect("env dump");
@@ -757,7 +934,7 @@ mod tests {
     #[tokio::test]
     async fn reports_missing_executable_as_unavailable() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spec = CommandSpec::new(
+        let spec = ScopedCommandSpec::new(
             "codeforge-executable-that-does-not-exist",
             std::iter::empty::<&str>(),
             dir.path(),
@@ -767,7 +944,7 @@ mod tests {
             dir.path(),
             "codeforge-executable-that-does-not-exist",
         ));
-        let result = VerificationPipeline.run_optional(Some(spec)).await;
+        let result = VerificationPipeline.run_optional_detailed(Some(spec)).await;
         assert_eq!(result.status, VerificationStatus::Unavailable);
         assert_eq!(
             result.reason.as_deref(),
@@ -779,11 +956,14 @@ mod tests {
     #[tokio::test]
     async fn policy_root_default_denies_execution() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spec = CommandSpec::new("cargo", std::iter::empty::<&str>(), dir.path())
+        let spec = ScopedCommandSpec::new("cargo", std::iter::empty::<&str>(), dir.path())
             .with_policy_root(dir.path())
             .with_authorization(Authorization::empty());
-        let error = match VerificationPipeline.run_command(spec).await {
-            Err(VerificationError::Denied { code, .. }) => code,
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
             other => panic!("expected denied, got {other:?}"),
         };
         assert_eq!(
@@ -805,11 +985,11 @@ mod tests {
             [rustc.clone()],
         );
         let pipeline = VerificationPipeline;
-        let allowed = CommandSpec::new(&rustc, ["--version"], dir.path())
+        let allowed = ScopedCommandSpec::new(&rustc, ["--version"], dir.path())
             .with_policy_root(dir.path())
             .with_authorization(authorization.clone());
         let result = pipeline
-            .run_command(allowed)
+            .run_scoped_command(allowed)
             .await
             .expect("allow-listed program must actually run");
         assert_eq!(
@@ -819,15 +999,18 @@ mod tests {
             result.stdout
         );
 
-        let refused = CommandSpec::new(
+        let refused = ScopedCommandSpec::new(
             "codeforge-executable-that-does-not-exist",
             std::iter::empty::<&str>(),
             dir.path(),
         )
         .with_policy_root(dir.path())
         .with_authorization(authorization);
-        let error = match pipeline.run_command(refused).await {
-            Err(VerificationError::Denied { code, .. }) => code,
+        let error = match pipeline.run_scoped_command(refused).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
             other => panic!("expected off-list denial, got {other:?}"),
         };
         assert_eq!(
@@ -843,7 +1026,7 @@ mod tests {
     #[tokio::test]
     async fn missing_policy_root_is_refused_not_unchecked() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spec = CommandSpec::new(
+        let spec = ScopedCommandSpec::new(
             "codeforge-executable-that-does-not-exist",
             std::iter::empty::<&str>(),
             dir.path(),
@@ -854,8 +1037,11 @@ mod tests {
             [PermissionLevel::Execute],
             ["codeforge-executable-that-does-not-exist"],
         ));
-        let error = match VerificationPipeline.run_command(spec).await {
-            Err(VerificationError::Denied { code, .. }) => code,
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
             other => panic!("expected a root-missing refusal, got {other:?}"),
         };
         assert_eq!(
@@ -873,7 +1059,7 @@ mod tests {
         std::fs::create_dir_all(&root).expect("mkdir root");
 
         // cwd = the parent directory, which exists but is outside the root.
-        let escaping = CommandSpec::new(
+        let escaping = ScopedCommandSpec::new(
             "codeforge-executable-that-does-not-exist",
             std::iter::empty::<&str>(),
             parent.path(),
@@ -885,8 +1071,11 @@ mod tests {
             [PermissionLevel::Execute],
             ["*"],
         ));
-        let error = match VerificationPipeline.run_command(escaping).await {
-            Err(VerificationError::Denied { code, .. }) => code,
+        let error = match VerificationPipeline.run_scoped_command(escaping).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
             other => panic!("expected a path-escape refusal, got {other:?}"),
         };
         assert_eq!(
@@ -896,7 +1085,7 @@ mod tests {
 
         // A cwd genuinely inside the root still runs, even though the caller
         // holds the plain spelling while canonicalize yields the verbatim form.
-        let inside = CommandSpec::new(
+        let inside = ScopedCommandSpec::new(
             std::env::current_exe().expect("test exe"),
             [
                 "--exact",
@@ -912,7 +1101,7 @@ mod tests {
             &std::env::current_exe().expect("test exe").to_string_lossy(),
         ));
         let result = VerificationPipeline
-            .run_command(inside)
+            .run_scoped_command(inside)
             .await
             .expect("a canonical cwd inside a plainly-spelled root is allowed");
         assert!(result.success(), "{}", result.stderr);
@@ -930,11 +1119,14 @@ mod tests {
             "allowed_programs = [\"cargo\"]\n\n[permissions]\nexecute = true\n",
         )
         .expect("policy");
-        let spec = CommandSpec::new("cargo", std::iter::empty::<&str>(), dir.path())
+        let spec = ScopedCommandSpec::new("cargo", std::iter::empty::<&str>(), dir.path())
             .with_policy_root(dir.path())
             .with_authorization(Authorization::empty());
-        let error = match VerificationPipeline.run_command(spec).await {
-            Err(VerificationError::Denied { code, .. }) => code,
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
             other => panic!("expected self-grant refusal, got {other:?}"),
         };
         assert_eq!(error, "CF_POLICY_DENIED");
@@ -956,15 +1148,18 @@ mod tests {
             [PermissionLevel::Execute],
             ["*"],
         );
-        let refused = CommandSpec::new(
+        let refused = ScopedCommandSpec::new(
             "codeforge-executable-that-does-not-exist",
             std::iter::empty::<&str>(),
             dir.path(),
         )
         .with_policy_root(dir.path())
         .with_authorization(authorization);
-        let error = match VerificationPipeline.run_command(refused).await {
-            Err(VerificationError::Denied { code, .. }) => code,
+        let error = match VerificationPipeline.run_scoped_command(refused).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
             other => panic!("expected repository narrowing, got {other:?}"),
         };
         assert_eq!(error, "CF_POLICY_COMMAND_DENIED");
@@ -1005,21 +1200,24 @@ mod tests {
         token.cancel();
         // Deliberately an unbound spec: the token must win before the ADR-0014
         // root refusal, otherwise "cancelled" is indistinguishable from "denied".
-        let spec = CommandSpec::new(
+        let spec = ScopedCommandSpec::new(
             "rustc",
             ["--version"],
             std::env::current_dir().expect("cwd"),
         )
         .with_cancellation(token);
-        let error = match VerificationPipeline.run_command(spec).await {
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
             Err(err) => err,
             Ok(result) => panic!("expected cancellation before spawn, got {result:?}"),
         };
-        assert!(matches!(error, VerificationError::Cancelled { .. }));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::VerificationFailure::Cancelled { .. })
+        ));
         let dir = tempfile::tempdir().expect("tempdir");
         let check = VerificationPipeline
-            .run_optional(Some(
-                CommandSpec::new("rustc", ["--version"], dir.path())
+            .run_optional_detailed(Some(
+                ScopedCommandSpec::new("rustc", ["--version"], dir.path())
                     .with_policy_root(dir.path())
                     .with_authorization(host_grant(dir.path(), "rustc"))
                     .with_cancellation(CancellationToken::new()),
@@ -1033,7 +1231,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let token = CancellationToken::new();
         #[cfg(windows)]
-        let spec = CommandSpec::new(
+        let spec = ScopedCommandSpec::new(
             "powershell",
             ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
             dir.path(),
@@ -1044,7 +1242,7 @@ mod tests {
         .with_authorization(host_grant(dir.path(), "powershell"))
         .with_cancellation(token.clone());
         #[cfg(unix)]
-        let spec = CommandSpec::new("sh", ["-c", "sleep 30"], dir.path())
+        let spec = ScopedCommandSpec::new("sh", ["-c", "sleep 30"], dir.path())
             .label("sleepy-child")
             .timeout(Duration::from_secs(60))
             .with_policy_root(dir.path())
@@ -1059,12 +1257,15 @@ mod tests {
             })
         };
         let started = Instant::now();
-        let error = match VerificationPipeline.run_command(spec).await {
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
             Err(err) => err,
             Ok(result) => panic!("expected cancellation to abort child, got {result:?}"),
         };
         killer.await.expect("killer task");
-        assert!(matches!(error, VerificationError::Cancelled { .. }));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::VerificationFailure::Cancelled { .. })
+        ));
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "cancellation must not wait for the 60s timeout, took {:?}",
@@ -1072,8 +1273,8 @@ mod tests {
         );
 
         let check = VerificationPipeline
-            .run_optional(Some(
-                CommandSpec::new("rustc", ["--version"], dir.path())
+            .run_optional_detailed(Some(
+                ScopedCommandSpec::new("rustc", ["--version"], dir.path())
                     .timeout(Duration::from_secs(60))
                     .with_policy_root(dir.path())
                     .with_authorization(host_grant(dir.path(), "rustc"))
@@ -1092,7 +1293,7 @@ mod tests {
             .expect("test exe")
             .to_string_lossy()
             .into_owned();
-        let spec = CommandSpec::new(
+        let spec = ScopedCommandSpec::new(
             &exe,
             [
                 "--exact",
@@ -1107,7 +1308,10 @@ mod tests {
         .env("CODEFORGE_TREE_ROLE", "leaf")
         .env("CODEFORGE_PIDFILE", pidfile.to_string_lossy().into_owned())
         .timeout(Duration::from_millis(800));
-        let result = VerificationPipeline.run_command(spec).await.expect("run");
+        let result = VerificationPipeline
+            .run_scoped_command(spec)
+            .await
+            .expect("run");
         assert!(result.timed_out);
         assert!(result.output_truncated);
         let pid = wait_for_pidfile(&pidfile).await;

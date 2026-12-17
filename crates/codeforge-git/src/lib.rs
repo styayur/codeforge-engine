@@ -68,15 +68,34 @@ pub enum GitError {
     OutputEncoding,
     #[error("invalid Git branch name: {0}")]
     InvalidBranch(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+/// Additional refusal details carried through the existing I/O variant so
+/// downstream exhaustive matches on the public error remain valid.
+#[derive(Debug, thiserror::Error)]
+pub enum GitFailure {
+    #[error("git write action refused by policy ({code}): {message}")]
+    PolicyDenied { code: String, message: String },
     #[error(
         "could not enumerate the filter drivers defined by {0}; refusing to run a git command \
          that would execute them"
     )]
     RepositoryProgramsUnenumerable(PathBuf),
-    #[error("git write action refused by policy ({code}): {message}")]
-    PolicyDenied { code: String, message: String },
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
+}
+impl From<GitFailure> for GitError {
+    fn from(detail: GitFailure) -> Self {
+        Self::Io(std::io::Error::other(detail))
+    }
+}
+impl GitError {
+    pub fn failure(&self) -> Option<&GitFailure> {
+        if let Self::Io(error) = self {
+            error.get_ref()?.downcast_ref()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,7 +522,9 @@ impl GitRepository {
         if self.programs.enumerated {
             Ok(())
         } else {
-            Err(GitError::RepositoryProgramsUnenumerable(self.root.clone()))
+            Err(GitError::from(
+                crate::GitFailure::RepositoryProgramsUnenumerable(self.root.clone()),
+            ))
         }
     }
 
@@ -513,28 +534,28 @@ impl GitRepository {
     /// levels are grant-required and default-deny. Read-only methods never call
     /// this, so `Analyze`-level enrichment keeps working under any grant.
     fn enforce_policy(&self, level: PermissionLevel) -> Result<(), GitError> {
-        let root = self
-            .policy_root
-            .as_deref()
-            .ok_or_else(|| GitError::PolicyDenied {
+        let root = self.policy_root.as_deref().ok_or_else(|| {
+            GitError::from(crate::GitFailure::PolicyDenied {
                 code: "CF_POLICY_ROOT_MISSING".to_owned(),
                 message: "a git write action requires a policy root; refusing to spawn".to_owned(),
-            })?;
-        let authorization = self
-            .authorization
-            .as_ref()
-            .ok_or_else(|| GitError::PolicyDenied {
+            })
+        })?;
+        let authorization = self.authorization.as_ref().ok_or_else(|| {
+            GitError::from(crate::GitFailure::PolicyDenied {
                 code: "CF_POLICY_DENIED".to_owned(),
                 message: format!(
                     "a {}-level git write action requires a trusted grant",
                     level.label()
                 ),
-            })?;
+            })
+        })?;
         PolicyEngine::with_authorization(authorization.clone())
             .require(root, level, None)
-            .map_err(|error| GitError::PolicyDenied {
-                code: error.code.to_owned(),
-                message: error.message,
+            .map_err(|error| {
+                GitError::from(crate::GitFailure::PolicyDenied {
+                    code: error.code.to_owned(),
+                    message: error.message,
+                })
             })
     }
 
@@ -683,24 +704,27 @@ mod tests {
             .stage_paths([Path::new("file.txt")])
             .await
             .expect_err("unenumerable drivers must block staging");
-        assert!(matches!(error, GitError::RepositoryProgramsUnenumerable(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::GitFailure::RepositoryProgramsUnenumerable(_))
+        ));
         // `status` converts content too, so the read paths refuse rather than
         // answer from a repository that may run its own program.
         assert!(matches!(
             repository.is_clean().await,
-            Err(GitError::RepositoryProgramsUnenumerable(_))
+            Err(ref err) if matches!(err.failure(), Some(GitFailure::RepositoryProgramsUnenumerable(_)))
         ));
         assert!(matches!(
             repository.changed_files().await,
-            Err(GitError::RepositoryProgramsUnenumerable(_))
+            Err(ref err) if matches!(err.failure(), Some(GitFailure::RepositoryProgramsUnenumerable(_)))
         ));
         assert!(matches!(
             repository.diff(DiffScope::Worktree).await,
-            Err(GitError::RepositoryProgramsUnenumerable(_))
+            Err(ref err) if matches!(err.failure(), Some(GitFailure::RepositoryProgramsUnenumerable(_)))
         ));
         assert!(matches!(
             repository.commit("chore: refused").await,
-            Err(GitError::RepositoryProgramsUnenumerable(_))
+            Err(ref err) if matches!(err.failure(), Some(GitFailure::RepositoryProgramsUnenumerable(_)))
         ));
     }
 }

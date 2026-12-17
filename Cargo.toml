@@ -18,7 +18,6 @@ description = "Local-first, verification-driven, language-aware code transformat
 codeforge-plugin = { path = "crates/codeforge-plugin" }
 codeforge-scheduler = { path = "crates/codeforge-scheduler" }
 semver = "1.0"
-tokio-util = { version = "0.7", features = ["rt"] }
 codeforge-benchmark = { path = "crates/codeforge-benchmark" }
 codeforge-baseline = { path = "crates/codeforge-baseline" }
 codeforge-core = { path = "crates/codeforge-core" }

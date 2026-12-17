@@ -28,8 +28,8 @@ use codeforge_protocol::{
 };
 use codeforge_transform::{ApplyOptions, PreparedChange, TransactionManager, TransformError};
 use codeforge_verification::{
-    Authorization, CommandSpec, PermissionLevel, VerificationError, VerificationPipeline,
-    VerificationPlan,
+    Authorization, PermissionLevel, ScopedCommandSpec, ScopedVerificationPlan, VerificationError,
+    VerificationPipeline,
 };
 use codeforge_workspace::{WorkspaceError, WorkspaceManager};
 use serde::{Deserialize, Serialize};
@@ -476,16 +476,16 @@ impl CodeForgeEngine {
         cancellation: Option<codeforge_protocol::CancellationToken>,
     ) -> Result<codeforge_protocol::TransactionRecord, CoreError> {
         let verification = verify_prepared_syntax(preview)?;
-        Ok(TransactionManager::new(&self.root)?.apply(
-            preview,
-            title,
-            verification,
-            Vec::new(),
-            ApplyOptions {
-                force,
+        Ok(TransactionManager::new(&self.root)?
+            .apply_with_cancellation(
+                preview,
+                title,
+                verification,
+                Vec::new(),
+                ApplyOptions { force },
                 cancellation,
-            },
-        )?)
+            )?
+            .into())
     }
 
     pub fn undo(&self, transaction_id: &str) -> Result<(), CoreError> {
@@ -505,7 +505,7 @@ impl CodeForgeEngine {
         &self,
         full: bool,
         cancellation: codeforge_protocol::CancellationToken,
-    ) -> Result<VerificationResult, CoreError> {
+    ) -> Result<codeforge_protocol::DetailedVerificationResult, CoreError> {
         self.verify_root_with_cancellation(&self.root, full, cancellation)
             .await
     }
@@ -516,7 +516,7 @@ impl CodeForgeEngine {
     }
 
     /// Cancellable benchmark. The token is attached to the benchmark command
-    /// spec, so `run_command` stops it before spawn (and kills it in flight)
+    /// spec, so `run_scoped_command` stops it before spawn (and kills it in flight)
     /// instead of leaving Ctrl-C as an OS kill (ADR-0028 decision 1).
     pub async fn benchmark_with_cancellation(
         &self,
@@ -533,7 +533,7 @@ impl CodeForgeEngine {
             })?
             .with_cancellation(cancellation);
         let runner = BenchmarkRunner::new(1, samples)?;
-        let summary = runner.measure(command.clone()).await?;
+        let summary = runner.measure_scoped(command.clone()).await?;
         Ok(BenchmarkSnapshot {
             metric: command.label.clone(),
             command: command.command_line(),
@@ -667,7 +667,7 @@ impl CodeForgeEngine {
             candidates,
             applied: true,
             patch: Some(prepared.patch.clone()),
-            verification,
+            verification:verification.into(),
             benchmark,
             message: "Candidate was applied only to a temporary workspace and verified there. It was not applied to the source workspace."
                 .to_owned(),
@@ -679,17 +679,19 @@ impl CodeForgeEngine {
         root: &Path,
         full: bool,
     ) -> Result<VerificationResult, CoreError> {
-        self.verify_root_inner(root, full, None).await
+        self.verify_root_inner(root, full, None)
+            .await
+            .map(Into::into)
     }
 
     /// Verify with a cooperative cancellation token threaded to every
-    /// `CommandSpec` in the plan so an abort reaches each spawned child (CN-01).
+    /// `ScopedCommandSpec` in the plan so an abort reaches each spawned child (CN-01).
     pub async fn verify_root_with_cancellation(
         &self,
         root: &Path,
         full: bool,
         cancellation: codeforge_protocol::CancellationToken,
-    ) -> Result<VerificationResult, CoreError> {
+    ) -> Result<codeforge_protocol::DetailedVerificationResult, CoreError> {
         self.verify_root_inner(root, full, Some(cancellation)).await
     }
 
@@ -698,7 +700,7 @@ impl CodeForgeEngine {
         root: &Path,
         full: bool,
         cancellation: Option<codeforge_protocol::CancellationToken>,
-    ) -> Result<VerificationResult, CoreError> {
+    ) -> Result<codeforge_protocol::DetailedVerificationResult, CoreError> {
         let workspace = WorkspaceManager::open(root)?;
         let languages = workspace
             .language_stats()
@@ -721,14 +723,14 @@ impl CodeForgeEngine {
             None => plan,
         };
         let configured_syntax = plan.syntax.is_some();
-        let mut result = VerificationPipeline.run(plan).await;
+        let mut result = VerificationPipeline.run_detailed(plan).await;
         if !configured_syntax {
             result.syntax = verify_syntax_files(&files);
         }
         Ok(result)
     }
 
-    pub fn build_verification_plan(&self, full: bool) -> VerificationPlan {
+    pub fn build_verification_plan(&self, full: bool) -> ScopedVerificationPlan {
         let languages = self
             .workspace
             .language_stats()
@@ -857,7 +859,7 @@ impl CodeForgeEngine {
                     "--no-fix".to_owned(),
                 ];
                 args.extend(python_files);
-                let mut spec = CommandSpec::new(ruff.clone(), args, &self.root)
+                let mut spec = ScopedCommandSpec::new(ruff.clone(), args, &self.root)
                     .label("ruff")
                     .with_policy_root(&self.root)
                     .with_policy_level(PermissionLevel::Analyze)
@@ -868,7 +870,7 @@ impl CodeForgeEngine {
                 if let Some(token) = cancellation.as_ref() {
                     spec = spec.with_cancellation(token.clone());
                 }
-                if let Ok(result) = pipeline.run_command(spec).await
+                if let Ok(result) = pipeline.run_scoped_command(spec).await
                     && matches!(result.exit_code, Some(0 | 1))
                 {
                     output
@@ -882,7 +884,7 @@ impl CodeForgeEngine {
             && self.root.join("Cargo.toml").exists()
             && let Some(cargo) = find_executable("cargo")
         {
-            let mut spec = CommandSpec::new(
+            let mut spec = ScopedCommandSpec::new(
                 cargo,
                 [
                     "clippy",
@@ -906,7 +908,7 @@ impl CodeForgeEngine {
                 spec = spec.with_cancellation(token.clone());
             }
             let allowed = files.iter().cloned().collect::<HashSet<_>>();
-            if let Ok(result) = pipeline.run_command(spec).await {
+            if let Ok(result) = pipeline.run_scoped_command(spec).await {
                 output
                     .diagnostics
                     .extend(parse_clippy_json(&result.stdout, &self.root, &allowed));
@@ -920,8 +922,8 @@ impl CodeForgeEngine {
         root: &Path,
         languages: &[Language],
         full: bool,
-    ) -> VerificationPlan {
-        let mut plan = VerificationPlan::default();
+    ) -> ScopedVerificationPlan {
+        let mut plan = ScopedVerificationPlan::default();
         for (id, field) in [
             ("syntax", 0usize),
             ("typecheck", 1),
@@ -932,7 +934,7 @@ impl CodeForgeEngine {
             ("equivalence", 6),
             ("benchmark", 7),
         ] {
-            if let Some(command) = self.config.command(root, id) {
+            if let Some(command) = self.config.scoped_command(root, id) {
                 match field {
                     0 => plan.syntax = Some(command),
                     1 => plan.typecheck = Some(command),
@@ -956,21 +958,24 @@ impl CodeForgeEngine {
                         && (root.join("tests").exists() || root.join("pyproject.toml").exists())
                         && plan.tests.is_none()
                     {
-                        plan.tests = Some(CommandSpec::new(python, ["-m", "pytest"], root));
+                        plan.tests = Some(ScopedCommandSpec::new(python, ["-m", "pytest"], root));
                     }
                 }
                 Language::Rust => {
                     if let Some(cargo) = find_executable("cargo") {
                         if plan.build.is_none() {
-                            plan.build = Some(CommandSpec::new(
+                            plan.build = Some(ScopedCommandSpec::new(
                                 cargo.clone(),
                                 ["check", "--all-targets"],
                                 root,
                             ));
                         }
                         if plan.tests.is_none() {
-                            plan.tests =
-                                Some(CommandSpec::new(cargo, ["test", "--all-targets"], root));
+                            plan.tests = Some(ScopedCommandSpec::new(
+                                cargo,
+                                ["test", "--all-targets"],
+                                root,
+                            ));
                         }
                     }
                 }
@@ -982,7 +987,7 @@ impl CodeForgeEngine {
                                 .as_ref()
                                 .is_some_and(|value| has_script(value, "typecheck"))
                         {
-                            plan.typecheck = Some(CommandSpec::new(
+                            plan.typecheck = Some(ScopedCommandSpec::new(
                                 program.clone(),
                                 [args.clone(), vec!["run".to_owned(), "typecheck".to_owned()]]
                                     .concat(),
@@ -994,7 +999,7 @@ impl CodeForgeEngine {
                                 .as_ref()
                                 .is_some_and(|value| has_script(value, "build"))
                         {
-                            plan.build = Some(CommandSpec::new(
+                            plan.build = Some(ScopedCommandSpec::new(
                                 program.clone(),
                                 [args.clone(), vec!["run".to_owned(), "build".to_owned()]].concat(),
                                 root,
@@ -1005,7 +1010,7 @@ impl CodeForgeEngine {
                                 .as_ref()
                                 .is_some_and(|value| has_script(value, "test"))
                         {
-                            plan.tests = Some(CommandSpec::new(
+                            plan.tests = Some(ScopedCommandSpec::new(
                                 program,
                                 [args, vec!["test".to_owned()]].concat(),
                                 root,
@@ -1018,23 +1023,23 @@ impl CodeForgeEngine {
                         // A repository-level test command is authoritative.
                     } else if root.join("pom.xml").exists() {
                         if let Some(mvn) = find_executable("mvn") {
-                            plan.tests = Some(CommandSpec::new(mvn, ["test"], root));
+                            plan.tests = Some(ScopedCommandSpec::new(mvn, ["test"], root));
                         }
                     } else if (root.join("build.gradle").exists()
                         || root.join("build.gradle.kts").exists())
                         && let Some(gradle) = find_executable("gradle")
                     {
-                        plan.tests = Some(CommandSpec::new(gradle, ["test"], root));
+                        plan.tests = Some(ScopedCommandSpec::new(gradle, ["test"], root));
                     }
                 }
                 Language::Go => {
                     if let Some(go) = find_executable("go") {
                         if plan.build.is_none() {
                             plan.build =
-                                Some(CommandSpec::new(go.clone(), ["build", "./..."], root));
+                                Some(ScopedCommandSpec::new(go.clone(), ["build", "./..."], root));
                         }
                         if plan.tests.is_none() {
-                            plan.tests = Some(CommandSpec::new(go, ["test", "./..."], root));
+                            plan.tests = Some(ScopedCommandSpec::new(go, ["test", "./..."], root));
                         }
                     }
                 }
@@ -1044,7 +1049,7 @@ impl CodeForgeEngine {
                     {
                         let build_dir = root.join(".codeforge").join("build");
                         if plan.build.is_none() {
-                            plan.build = Some(CommandSpec::new(
+                            plan.build = Some(ScopedCommandSpec::new(
                                 cmake,
                                 [
                                     "-S",
@@ -1058,7 +1063,7 @@ impl CodeForgeEngine {
                         if plan.tests.is_none()
                             && let Some(ctest) = find_executable("ctest")
                         {
-                            plan.tests = Some(CommandSpec::new(
+                            plan.tests = Some(ScopedCommandSpec::new(
                                 ctest,
                                 ["--test-dir", build_dir.to_string_lossy().as_ref()],
                                 root,
@@ -1070,26 +1075,26 @@ impl CodeForgeEngine {
                     if plan.typecheck.is_none()
                         && let Some(dart) = find_executable("dart")
                     {
-                        plan.typecheck = Some(CommandSpec::new(dart, ["analyze"], root));
+                        plan.typecheck = Some(ScopedCommandSpec::new(dart, ["analyze"], root));
                     }
                     if plan.tests.is_none()
                         && let Some(flutter) = find_executable("flutter")
                     {
-                        plan.tests = Some(CommandSpec::new(flutter, ["test"], root));
+                        plan.tests = Some(ScopedCommandSpec::new(flutter, ["test"], root));
                     }
                 }
                 Language::PowerShell => {
                     if let Some(pwsh) = find_executable("pwsh") {
                         let script = "[void][System.Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$null,[ref]$errors); if($errors.Count){ exit 1 }";
                         if plan.syntax.is_none() {
-                            plan.syntax = Some(CommandSpec::new(
+                            plan.syntax = Some(ScopedCommandSpec::new(
                                 pwsh.clone(),
                                 ["-NoProfile", "-NonInteractive", "-Command", script],
                                 root,
                             ));
                         }
                         if plan.tests.is_none() {
-                            plan.tests = Some(CommandSpec::new(
+                            plan.tests = Some(ScopedCommandSpec::new(
                                 pwsh,
                                 ["-NoProfile", "-NonInteractive", "-Command", "Invoke-Pester"],
                                 root,
@@ -1110,11 +1115,11 @@ impl CodeForgeEngine {
 
     /// The benchmark command for `root`, always bound to that root.
     ///
-    /// `run_command` refuses an unbound spec (ADR-0014 decision 1), and a
+    /// `run_scoped_command` refuses an unbound spec (ADR-0014 decision 1), and a
     /// benchmark runs project build tooling, so it needs the same workspace
     /// binding and trusted grant set that `verify` gives the plan slots. The
     /// binding is applied once here instead of at each detector branch.
-    fn benchmark_command(&self, root: &Path) -> Option<CommandSpec> {
+    fn benchmark_command(&self, root: &Path) -> Option<ScopedCommandSpec> {
         self.detect_benchmark_command(root).map(|spec| {
             spec.with_policy_root(root.to_path_buf())
                 .with_authorization(self.authorization.clone())
@@ -1122,18 +1127,18 @@ impl CodeForgeEngine {
         })
     }
 
-    fn detect_benchmark_command(&self, root: &Path) -> Option<CommandSpec> {
-        if let Some(command) = self.config.command(root, "benchmark") {
+    fn detect_benchmark_command(&self, root: &Path) -> Option<ScopedCommandSpec> {
+        if let Some(command) = self.config.scoped_command(root, "benchmark") {
             return Some(command);
         }
         if root.join("Cargo.toml").exists() {
             return find_executable("cargo").map(|cargo| {
-                CommandSpec::new(cargo, ["bench", "--quiet"], root).label("cargo benchmark")
+                ScopedCommandSpec::new(cargo, ["bench", "--quiet"], root).label("cargo benchmark")
             });
         }
         if root.join("go.mod").exists() {
             return find_executable("go").map(|go| {
-                CommandSpec::new(go, ["test", "-bench=.", "-run=^$", "./..."], root)
+                ScopedCommandSpec::new(go, ["test", "-bench=.", "-run=^$", "./..."], root)
                     .label("go benchmark")
             });
         }
@@ -1147,7 +1152,7 @@ impl CodeForgeEngine {
                 "benchmark"
             };
             args.extend(["run".to_owned(), script.to_owned()]);
-            return Some(CommandSpec::new(program, args, root).label("package benchmark"));
+            return Some(ScopedCommandSpec::new(program, args, root).label("package benchmark"));
         }
         None
     }
@@ -1475,7 +1480,7 @@ fn non_syntax_skipped() -> VerificationResult {
     }
 }
 
-fn verify_syntax_files(files: &[PathBuf]) -> VerificationCheck {
+fn verify_syntax_files(files: &[PathBuf]) -> codeforge_protocol::DetailedVerificationCheck {
     let started = Instant::now();
     for file in files {
         let Some(language) = file
@@ -1488,7 +1493,7 @@ fn verify_syntax_files(files: &[PathBuf]) -> VerificationCheck {
         let source = match std::fs::read_to_string(file) {
             Ok(source) => source,
             Err(error) => {
-                return VerificationCheck::failed(
+                return codeforge_protocol::DetailedVerificationCheck::failed(
                     format!("cannot read {}: {error}", file.display()),
                     started.elapsed().as_millis(),
                 );
@@ -1500,13 +1505,13 @@ fn verify_syntax_files(files: &[PathBuf]) -> VerificationCheck {
             .iter()
             .any(|diagnostic| diagnostic.rule_id == "PARSE-001")
         {
-            return VerificationCheck::failed(
+            return codeforge_protocol::DetailedVerificationCheck::failed(
                 format!("syntax errors in {}", file.display()),
                 started.elapsed().as_millis(),
             );
         }
     }
-    VerificationCheck {
+    codeforge_protocol::DetailedVerificationCheck {
         status: VerificationStatus::Passed,
         message: Some(format!("{} source files parsed successfully", files.len())),
         duration_ms: Some(started.elapsed().as_millis()),
@@ -1673,7 +1678,7 @@ program = "custom-lint"
     #[tokio::test]
     async fn benchmark_with_cancellation_stops_a_pre_cancelled_token_before_spawn() {
         // ADR-0028 decision 1: the token reaches the benchmark command spec, so
-        // `run_command`'s pre-spawn cancellation gate — which fires before the
+        // `run_scoped_command`'s pre-spawn cancellation gate — which fires before the
         // policy-root, cwd and authorization checks — stops it. A pre-cancelled
         // token therefore proves the wiring without a grant or a real `rustc`
         // run; mid-flight kill is proven at the `codeforge-verification` layer.
@@ -1701,8 +1706,7 @@ timeout_secs = 10
             matches!(
                 &error,
                 CoreError::Benchmark(codeforge_benchmark::BenchmarkError::Verification(
-                    codeforge_verification::VerificationError::Cancelled { .. }
-                ))
+                    e)) if matches!(e.failure(),Some(codeforge_verification::VerificationFailure::Cancelled {..}))
             ),
             "unexpected error: {error}"
         );

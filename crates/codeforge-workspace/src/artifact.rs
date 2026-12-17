@@ -35,7 +35,7 @@ pub struct WrittenArtifact {
 ///
 /// This is what stops an export from capturing a half-applied change:
 /// `change_apply` and `undo` take the same lock, so an export that runs while an
-/// apply is in flight fails with [`WorkspaceError::WorkspaceBusy`] instead of
+/// apply is in flight fails with [`crate::WorkspaceFailure::WorkspaceBusy`] instead of
 /// recording a mixed snapshot.
 ///
 /// It takes a [`WorkspacePath`] rather than a `&Path` because the lock file is
@@ -61,7 +61,9 @@ impl WorkspaceLock {
                 file.sync_all()?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(WorkspaceError::WorkspaceBusy(path));
+                return Err(WorkspaceError::from(
+                    crate::WorkspaceFailure::WorkspaceBusy(path),
+                ));
             }
             Err(error) => return Err(error.into()),
         }
@@ -114,10 +116,14 @@ impl WorkspaceManager {
         self.enforce_ancestor_boundaries(target)?;
         if let Ok(metadata) = fs::symlink_metadata(target) {
             if metadata.file_type().is_symlink() {
-                return Err(WorkspaceError::OutsideWorkspace(target.to_path_buf()));
+                return Err(WorkspaceError::from(
+                    crate::WorkspaceFailure::OutsideWorkspace(target.to_path_buf()),
+                ));
             }
             if !metadata.is_file() {
-                return Err(WorkspaceError::NotRegularFile(target.to_path_buf()));
+                return Err(WorkspaceError::from(
+                    crate::WorkspaceFailure::NotRegularFile(target.to_path_buf()),
+                ));
             }
         }
 
@@ -154,7 +160,9 @@ impl WorkspaceManager {
         // bad disk block or a stale page cannot silently become the artifact.
         let roundtrip = fs::read(&temporary)?;
         if roundtrip != bytes {
-            return Err(WorkspaceError::ArtifactCorrupted(target.to_path_buf()));
+            return Err(WorkspaceError::from(
+                crate::WorkspaceFailure::ArtifactCorrupted(target.to_path_buf()),
+            ));
         }
         before_rename(target);
         fs::rename(&temporary, target)?;
@@ -185,7 +193,9 @@ impl WorkspaceManager {
         while let Some(candidate) = ancestor {
             if let Ok(metadata) = fs::symlink_metadata(candidate) {
                 if metadata.file_type().is_symlink() {
-                    return Err(WorkspaceError::OutsideWorkspace(candidate.to_path_buf()));
+                    return Err(WorkspaceError::from(
+                        crate::WorkspaceFailure::OutsideWorkspace(candidate.to_path_buf()),
+                    ));
                 }
                 let canonical = fs::canonicalize(candidate)?;
                 match relative_within(&self.root, &canonical) {
@@ -195,7 +205,11 @@ impl WorkspaceManager {
                     // only be the root itself.
                     None if path_within(&self.root, &canonical) => return Ok(()),
                     Some(_) => {}
-                    None => return Err(WorkspaceError::OutsideWorkspace(candidate.to_path_buf())),
+                    None => {
+                        return Err(WorkspaceError::from(
+                            crate::WorkspaceFailure::OutsideWorkspace(candidate.to_path_buf()),
+                        ));
+                    }
                 }
             }
             ancestor = candidate.parent();
@@ -238,7 +252,10 @@ mod tests {
                 |_| {},
             )
             .expect_err("readback must reject corruption");
-        assert!(matches!(error, WorkspaceError::ArtifactCorrupted(_)));
+        assert!(matches!(
+            error.failure(),
+            Some(crate::WorkspaceFailure::ArtifactCorrupted(_))
+        ));
         assert_eq!(
             fs::read(temp.path().join(relative)).expect("previous"),
             b"old"
