@@ -235,6 +235,11 @@ impl WorkspaceManager {
         Ok(fs::read_to_string(binding.absolute())?)
     }
 
+    /// Join a display path only. File operations must use resolve_checked.
+    pub fn resolve(&self, path: impl AsRef<Path>) -> PathBuf {
+        self.root.join(path)
+    }
+
     /// Resolves `path` and proves it lies inside this workspace, returning the
     /// controlled type rather than a bare `PathBuf`.
     pub fn resolve_checked(
@@ -320,6 +325,52 @@ fn boundary_error(root: &Path, error: PathBoundary) -> WorkspaceError {
 pub fn hash_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn hash_file(path: impl AsRef<Path>) -> std::io::Result<String> {
+    Ok(hash_bytes(&fs::read(path)?))
+}
+
+pub fn detect_languages(root: impl AsRef<Path>) -> std::io::Result<Vec<Language>> {
+    let root = root.as_ref();
+    let mut languages = std::collections::HashSet::new();
+    if root.join("pyproject.toml").exists() || root.join("requirements.txt").exists() {
+        languages.insert(Language::Python);
+    }
+    if root.join("Cargo.toml").exists() {
+        languages.insert(Language::Rust);
+    }
+    if root.join("CMakeLists.txt").exists() || root.join("Makefile").exists() {
+        languages.insert(Language::C);
+    }
+    if root.join("package.json").exists() || root.join("tsconfig.json").exists() {
+        languages.insert(Language::JavaScript);
+        if root.join("tsconfig.json").exists() {
+            languages.insert(Language::TypeScript);
+        }
+    }
+    if root.join("pom.xml").exists()
+        || root.join("build.gradle").exists()
+        || root.join("build.gradle.kts").exists()
+    {
+        languages.insert(Language::Java);
+    }
+    if root.join("go.mod").exists() {
+        languages.insert(Language::Go);
+    }
+    if root.join("pubspec.yaml").exists() {
+        languages.insert(Language::Dart);
+    }
+    let manager =
+        WorkspaceManager::open(root).map_err(|error| std::io::Error::other(error.to_string()))?;
+    for record in manager.records() {
+        if let Some(language) = record.language {
+            languages.insert(language);
+        }
+    }
+    let mut ordered = languages.into_iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|language| language.as_str());
+    Ok(ordered)
 }
 
 fn discover_project_markers(root: &Path) -> Vec<String> {

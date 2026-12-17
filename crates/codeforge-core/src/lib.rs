@@ -1,5 +1,9 @@
 //! Shared orchestration used by both the CLI and Tauri desktop application.
 
+mod ai;
+pub use ai::{
+    AiError, AiExplanation, AiPolicy, AiProvider, AiTransformProposal, DisabledAiProvider,
+};
 mod config;
 pub mod context;
 pub mod dependencies;
@@ -536,8 +540,11 @@ impl CodeForgeEngine {
             summary,
             warmup: 1,
             samples,
-            environment: codeforge_benchmark::environment_at(self.root(), &self.authorization)
-                .await,
+            environment: codeforge_benchmark::environment_at_authorized(
+                self.root(),
+                &self.authorization,
+            )
+            .await,
         })
     }
 
@@ -644,7 +651,7 @@ impl CodeForgeEngine {
                 let runner = BenchmarkRunner::new(1, 3)?;
                 Some(
                     runner
-                        .compare_at(
+                        .compare_at_authorized(
                             self.root(),
                             "optimization",
                             before,

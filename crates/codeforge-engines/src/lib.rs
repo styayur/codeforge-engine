@@ -19,7 +19,8 @@ use codeforge_protocol::{
     Transformation, VerificationResult,
 };
 pub use tools::{
-    DiscoveredTool, ToolDefinition, discover_tools, find_executable, tool_definitions,
+    DiscoveredTool, ToolDefinition, discover_tools, find_executable, find_executable_in_workspace,
+    tool_definitions,
 };
 
 pub fn analyze_source(

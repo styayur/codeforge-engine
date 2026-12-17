@@ -523,9 +523,10 @@ mod tests {
 
     #[test]
     fn snapshot_default_uses_a_bounded_utc_clock() {
-        let before = Timestamp::now();
+        let before = chrono::Utc::now();
         let snapshot = crate::ToolchainSnapshot::default();
-        let after = Timestamp::now();
+        let _: chrono::DateTime<chrono::Utc> = snapshot.captured_at;
+        let after = chrono::Utc::now();
         assert!((before..=after).contains(&snapshot.captured_at));
         assert!(
             serde_json::to_value(snapshot).unwrap()["captured_at"]

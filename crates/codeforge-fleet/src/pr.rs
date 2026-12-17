@@ -53,6 +53,21 @@ impl PrManager {
         repository_root: &Path,
         branch: &str,
         require_clean_tree: bool,
+    ) -> Result<(), FleetError> {
+        self.create_branch_authorized(
+            repository_root,
+            branch,
+            require_clean_tree,
+            &Authorization::empty(),
+        )
+        .await
+    }
+
+    pub async fn create_branch_authorized(
+        &self,
+        repository_root: &Path,
+        branch: &str,
+        require_clean_tree: bool,
         authorization: &Authorization,
     ) -> Result<(), FleetError> {
         let repository = GitRepository::discover(repository_root)?
@@ -77,6 +92,23 @@ impl PrManager {
     }
 
     pub async fn publish(
+        &self,
+        repository_root: &Path,
+        branch: &str,
+        paths: &[PathBuf],
+        mode: &PrMode,
+    ) -> Result<PrOutcome, FleetError> {
+        self.publish_authorized(
+            repository_root,
+            branch,
+            paths,
+            mode,
+            &Authorization::empty(),
+        )
+        .await
+    }
+
+    pub async fn publish_authorized(
         &self,
         repository_root: &Path,
         branch: &str,

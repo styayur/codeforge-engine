@@ -14,6 +14,34 @@ use uuid::Uuid;
 
 pub type Result<T, E = ProtocolError> = std::result::Result<T, E>;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
+    pub priority: i32,
+    pub status: TaskStatus,
+    pub submitted_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+    TimedOut,
+}
+
 pub mod path;
 pub mod policy;
 pub mod spawn;
@@ -1398,14 +1426,14 @@ pub struct ToolchainEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolchainSnapshot {
-    pub captured_at: Timestamp,
+    pub captured_at: DateTime<Utc>,
     pub entries: Vec<ToolchainEntry>,
 }
 
 impl Default for ToolchainSnapshot {
     fn default() -> Self {
         Self {
-            captured_at: Timestamp::now(),
+            captured_at: Utc::now(),
             entries: Vec::new(),
         }
     }

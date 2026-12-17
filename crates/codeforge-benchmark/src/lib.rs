@@ -83,17 +83,49 @@ impl BenchmarkRunner {
         metric: impl Into<String>,
         before_command: CommandSpec,
         after_command: CommandSpec,
+    ) -> Result<BenchmarkResult, BenchmarkError> {
+        self.compare_authorized(
+            metric,
+            before_command,
+            after_command,
+            &Authorization::empty(),
+        )
+        .await
+    }
+
+    pub async fn compare_authorized(
+        &self,
+        metric: impl Into<String>,
+        before_command: CommandSpec,
+        after_command: CommandSpec,
         authorization: &Authorization,
     ) -> Result<BenchmarkResult, BenchmarkError> {
         let root = before_command
             .policy_root()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| Path::new(".").to_path_buf());
-        self.compare_at(&root, metric, before_command, after_command, authorization)
+        self.compare_at_authorized(&root, metric, before_command, after_command, authorization)
             .await
     }
 
     pub async fn compare_at(
+        &self,
+        root: &Path,
+        metric: impl Into<String>,
+        before_command: CommandSpec,
+        after_command: CommandSpec,
+    ) -> Result<BenchmarkResult, BenchmarkError> {
+        self.compare_at_authorized(
+            root,
+            metric,
+            before_command,
+            after_command,
+            &Authorization::empty(),
+        )
+        .await
+    }
+
+    pub async fn compare_at_authorized(
         &self,
         root: &Path,
         metric: impl Into<String>,
@@ -116,19 +148,18 @@ impl BenchmarkRunner {
             warmup: self.warmup,
             samples: self.samples,
             command,
-            environment: environment_at(root, authorization).await,
+            environment: environment_at_authorized(root, authorization).await,
             timestamp: chrono::Utc::now(),
         })
     }
 }
 
-/// Records the toolchain the measurement ran under. The version probes go
-/// through the same executor as every other spawn and against the caller's own
-/// grant set, so recording them cannot silently widen what this process may run.
-pub async fn environment_at(
-    root: &Path,
-    authorization: &Authorization,
-) -> BTreeMap<String, String> {
+/// Synchronous metadata does not start toolchain processes.
+pub fn environment() -> BTreeMap<String, String> {
+    environment_at(Path::new("."))
+}
+
+pub fn environment_at(root: &Path) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert("os".to_owned(), std::env::consts::OS.to_owned());
     values.insert("arch".to_owned(), std::env::consts::ARCH.to_owned());
@@ -149,6 +180,17 @@ pub async fn environment_at(
             if dirty { "dirty" } else { "clean" }.to_owned(),
         );
     }
+    values
+}
+
+/// Records the toolchain the measurement ran under. The version probes go
+/// through the same executor as every other spawn and against the caller's own
+/// grant set, so recording them cannot silently widen what this process may run.
+pub async fn environment_at_authorized(
+    root: &Path,
+    authorization: &Authorization,
+) -> BTreeMap<String, String> {
+    let mut values = environment_at(root);
     for program in ["rustc", "cargo"] {
         if let Some(version) = probe_version(authorization, program).await {
             values.insert(program.to_owned(), version);
@@ -268,7 +310,7 @@ mod tests {
     #[tokio::test]
     async fn environment_records_version_and_target_root() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let values = environment_at(temp.path(), &Authorization::empty()).await;
+        let values = environment_at_authorized(temp.path(), &Authorization::empty()).await;
         assert_eq!(values["codeforge_version"], env!("CARGO_PKG_VERSION"));
         assert!(values.contains_key("os"));
         assert!(values.contains_key("arch"));

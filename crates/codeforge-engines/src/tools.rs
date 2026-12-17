@@ -357,6 +357,28 @@ pub fn discover_tools(_workspace_root: &Path) -> Vec<DiscoveredTool> {
         .collect()
 }
 
+/// Discovery only. The execution path must never trust repository-local tools.
+pub fn find_executable_in_workspace(workspace_root: &Path, name: &str) -> Option<PathBuf> {
+    let extensions = executable_extensions();
+    let directories = [
+        workspace_root.join("node_modules").join(".bin"),
+        workspace_root.join("venv").join("Scripts"),
+        workspace_root.join(".venv").join("Scripts"),
+        workspace_root.join("venv").join("bin"),
+        workspace_root.join(".venv").join("bin"),
+        workspace_root.join("tools"),
+    ];
+    for directory in directories {
+        for extension in &extensions {
+            let candidate = directory.join(format!("{name}{extension}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 pub fn find_executable(name: &str) -> Option<PathBuf> {
     let path = Path::new(name);
     if path.components().count() > 1 {

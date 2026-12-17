@@ -9,6 +9,7 @@ description.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 codeforge-benchmark.workspace = true
 codeforge-diagnostics.workspace = true
 codeforge-engines.workspace = true

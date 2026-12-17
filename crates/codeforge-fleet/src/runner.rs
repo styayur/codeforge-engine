@@ -749,7 +749,7 @@ async fn run_formatter_pipeline(
         };
         if let Some(branch) = &branch {
             PrManager
-                .create_branch(
+                .create_branch_authorized(
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
@@ -769,7 +769,7 @@ async fn run_formatter_pipeline(
         )?;
         if let Some(branch) = branch {
             let outcome = PrManager
-                .publish(
+                .publish_authorized(
                     &context.repository.path,
                     &branch,
                     &source_preview
@@ -943,7 +943,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
         });
         if let Some(branch) = &branch {
             PrManager
-                .create_branch(
+                .create_branch_authorized(
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
@@ -963,7 +963,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
         )?;
         if let Some(branch) = branch {
             let outcome = PrManager
-                .publish(
+                .publish_authorized(
                     &context.repository.path,
                     &branch,
                     &source_preview
