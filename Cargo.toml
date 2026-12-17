@@ -3,18 +3,21 @@ resolver = "2"
 members = ["crates/*", "apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "1.1.1"
+version = "2.0.0-rc.4"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
-authors = ["CodeForge Engine contributors"]
+# No member is published; the engine ships as release binaries. Declaring this is
+# what lets `cargo deny` treat the intra-workspace path dependencies as local code
+# instead of unpinned registry requirements (see `deny.toml`).
+publish = false
 repository = "https://github.com/styayur/codeforge-engine"
-homepage = "https://github.com/styayur/codeforge-engine"
-keywords = ["rust", "static-analysis", "refactoring", "ast", "developer-tools"]
-categories = ["development-tools", "development-tools::build-utils"]
 description = "Local-first, verification-driven, language-aware code transformation runtime"
 
 [workspace.dependencies]
+codeforge-plugin = { path = "crates/codeforge-plugin" }
+codeforge-scheduler = { path = "crates/codeforge-scheduler" }
+semver = "1.0"
 codeforge-benchmark = { path = "crates/codeforge-benchmark" }
 codeforge-baseline = { path = "crates/codeforge-baseline" }
 codeforge-core = { path = "crates/codeforge-core" }
@@ -22,9 +25,7 @@ codeforge-diagnostics = { path = "crates/codeforge-diagnostics" }
 codeforge-engines = { path = "crates/codeforge-engines" }
 codeforge-fleet = { path = "crates/codeforge-fleet" }
 codeforge-git = { path = "crates/codeforge-git" }
-codeforge-plugin = { path = "crates/codeforge-plugin" }
 codeforge-protocol = { path = "crates/codeforge-protocol" }
-codeforge-scheduler = { path = "crates/codeforge-scheduler" }
 codeforge-transform = { path = "crates/codeforge-transform" }
 codeforge-verification = { path = "crates/codeforge-verification" }
 codeforge-workspace = { path = "crates/codeforge-workspace" }
@@ -37,15 +38,14 @@ criterion = { version = "0.8", features = ["html_reports"] }
 ignore = "0.4"
 globset = "0.4"
 regex = "1.11"
-semver = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 sha2 = "0.11"
 similar = "3.2"
 tempfile = "3.20"
+time = { version = "0.3.55", features = ["large-dates"] }
 thiserror = "2.0"
-tokio = { version = "1.48", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio = { version = "1.48", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }

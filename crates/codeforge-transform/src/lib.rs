@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
+use codeforge_protocol::path::{PathBoundary, RelativePath, WorkspacePath};
 use codeforge_protocol::{
-    BenchmarkResult, FilePatch, Patch, TextEdit, TransactionFile, TransactionRecord,
-    Transformation, VerificationResult,
+    BenchmarkResult, CancellationToken, FilePatch, Patch, StoredTransactionRecord, TextEdit,
+    TransactionFile, Transformation, VerificationResult,
 };
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -44,9 +46,37 @@ pub enum TransformError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
+/// Additional refusal details carried through the existing I/O variant so
+/// downstream exhaustive matches on the public error remain valid.
+#[derive(Debug, thiserror::Error)]
+pub enum TransformFailure {
+    #[error("apply was cancelled after touching {0} file(s)")]
+    Cancelled(usize),
+    #[error("invalid transaction id: {0}")]
+    InvalidTransactionId(String),
+    #[error("edit target uses a Windows reserved device name ({name}): {path:?}")]
+    ReservedDeviceName { name: String, path: PathBuf },
+    #[error("workspace is busy with another transaction: {0}")]
+    WorkspaceBusy(PathBuf),
+}
+impl From<TransformFailure> for TransformError {
+    fn from(detail: TransformFailure) -> Self {
+        Self::Io(std::io::Error::other(detail))
+    }
+}
+impl TransformError {
+    pub fn failure(&self) -> Option<&TransformFailure> {
+        if let Self::Io(error) = self {
+            error.get_ref()?.downcast_ref()
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PreparedFile {
+    /// Display path. Apply rebinds the relative path before accessing disk.
     pub path: PathBuf,
     pub relative_path: PathBuf,
     pub before: String,
@@ -69,6 +99,7 @@ pub struct ApplyOptions {
 #[derive(Debug, Clone)]
 pub struct TransactionManager {
     workspace_root: PathBuf,
+    root: WorkspacePath,
 }
 
 impl TransactionManager {
@@ -77,8 +108,12 @@ impl TransactionManager {
         if !root.is_dir() {
             return Err(TransformError::MissingWorkspace(root.to_path_buf()));
         }
+        let workspace_root = root.canonicalize()?;
+        let root = WorkspacePath::bind(&workspace_root, &workspace_root)
+            .map_err(|_| TransformError::MissingWorkspace(workspace_root.clone()))?;
         Ok(Self {
-            workspace_root: root.canonicalize()?,
+            workspace_root,
+            root,
         })
     }
 
@@ -86,7 +121,7 @@ impl TransactionManager {
         &self,
         transformations: &[Transformation],
     ) -> Result<PreparedChange, TransformError> {
-        let mut grouped = BTreeMap::<PathBuf, Vec<TextEdit>>::new();
+        let mut grouped = BTreeMap::<WorkspacePath, Vec<TextEdit>>::new();
         for transformation in transformations {
             for file_edit in &transformation.edits {
                 let path = self.resolve_and_validate(&file_edit.file)?;
@@ -101,9 +136,9 @@ impl TransactionManager {
         let mut file_patches = Vec::with_capacity(grouped.len());
         for (path, mut edits) in grouped {
             edits.sort_by_key(|edit| edit.range.start_byte);
-            validate_edits(&path, &edits)?;
-            let before = fs::read_to_string(&path)?;
-            let after = apply_edits(&path, &before, &edits)?;
+            validate_edits(path.absolute(), &edits)?;
+            let before = fs::read_to_string(path.absolute())?;
+            let after = apply_edits(path.absolute(), &before, &edits)?;
             let before_hash = hash_text(&before);
             let after_hash = hash_text(&after);
             let diff = TextDiff::from_lines(&before, &after);
@@ -116,10 +151,7 @@ impl TransactionManager {
                     ChangeTag::Equal => {}
                 }
             }
-            let relative_path = path
-                .strip_prefix(&self.workspace_root)
-                .unwrap_or(&path)
-                .to_path_buf();
+            let relative_path = relative_form(&path);
             let unified_diff = diff
                 .unified_diff()
                 .header(
@@ -136,7 +168,7 @@ impl TransactionManager {
                 unified_diff,
             });
             prepared_files.push(PreparedFile {
-                path,
+                path: path.absolute().to_owned(),
                 relative_path,
                 before,
                 after,
@@ -170,19 +202,42 @@ impl TransactionManager {
         verification: VerificationResult,
         benchmarks: Vec<BenchmarkResult>,
         options: ApplyOptions,
-    ) -> Result<TransactionRecord, TransformError> {
+    ) -> Result<codeforge_protocol::TransactionRecord, TransformError> {
+        self.apply_with_cancellation(prepared, title, verification, benchmarks, options, None)
+            .map(Into::into)
+    }
+    pub fn apply_with_cancellation(
+        &self,
+        prepared: &PreparedChange,
+        title: impl Into<String>,
+        verification: VerificationResult,
+        benchmarks: Vec<BenchmarkResult>,
+        options: ApplyOptions,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<StoredTransactionRecord, TransformError> {
+        if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(TransformError::from(crate::TransformFailure::Cancelled(0)));
+        }
         if !options.force && !verification.accepted() {
             return Err(TransformError::VerificationRejected);
         }
 
+        let _lock = acquire_lock(&self.root)?;
+
+        let mut targets = Vec::with_capacity(prepared.files.len());
         for file in &prepared.files {
-            let current = fs::read_to_string(&file.path)?;
+            let target = self.resolve_and_validate(&file.relative_path)?;
+            if target.absolute() != file.path {
+                return Err(TransformError::OutsideWorkspace(file.path.clone()));
+            }
+            let current = fs::read_to_string(target.absolute())?;
+            targets.push(target);
             if hash_text(&current) != file.before_hash {
                 return Err(TransformError::StalePreview(file.relative_path.clone()));
             }
         }
 
-        let transaction = TransactionRecord {
+        let mut transaction = StoredTransactionRecord {
             id: Uuid::new_v4().to_string(),
             created_at: Utc::now(),
             title: title.into(),
@@ -200,58 +255,109 @@ impl TransactionManager {
                     after: file.after.clone(),
                 })
                 .collect(),
+            integrity: None,
         };
+        transaction.integrity = Some(integrity_of(&transaction)?);
 
+        if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+            // CN-02: history is a side effect too; skip the write entirely.
+            return Err(TransformError::from(crate::TransformFailure::Cancelled(0)));
+        }
         self.write_history(&transaction)?;
         let mut written = Vec::<PathBuf>::new();
-        for file in &prepared.files {
-            if let Err(error) = fs::write(&file.path, &file.after) {
-                for written_path in written.into_iter().rev() {
-                    if let Some(original) = prepared
-                        .files
-                        .iter()
-                        .find(|candidate| candidate.path == written_path)
-                    {
-                        let _ = fs::write(&written_path, &original.before);
-                    }
-                }
-                let _ = fs::remove_file(self.history_path(&transaction.id));
+        for (file, target) in prepared.files.iter().zip(targets) {
+            if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+                // CN-02: no further writes after the token fires. Roll the
+                // files we already touched back to their pre-apply bytes and
+                // drop the history record so `undo` never sees a half-run.
+                self.rollback(&transaction.id, prepared, &written);
+                return Err(TransformError::from(crate::TransformFailure::Cancelled(
+                    written.len(),
+                )));
+            }
+            if let Err(error) = fs::write(target.absolute(), &file.after) {
+                self.rollback(&transaction.id, prepared, &written);
                 return Err(error.into());
             }
-            written.push(file.path.clone());
+            written.push(target.absolute().to_path_buf());
+        }
+        if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+            self.rollback(&transaction.id, prepared, &written);
+            return Err(TransformError::from(crate::TransformFailure::Cancelled(
+                written.len(),
+            )));
         }
         Ok(transaction)
     }
 
-    pub fn undo(&self, transaction_id: &str) -> Result<TransactionRecord, TransformError> {
+    fn rollback(&self, transaction_id: &str, prepared: &PreparedChange, written: &[PathBuf]) {
+        for written_path in written.iter().rev() {
+            let Some(original) = prepared
+                .files
+                .iter()
+                .find(|candidate| candidate.path.as_path() == written_path.as_path())
+            else {
+                continue;
+            };
+            // Only roll back files still carrying our written content; never
+            // clobber a concurrent edit made after our write.
+            if fs::read_to_string(written_path)
+                .is_ok_and(|current| hash_text(&current) == original.after_hash)
+            {
+                let _ = fs::write(written_path, &original.before);
+            }
+        }
+        let _ = fs::remove_file(self.history_path(transaction_id));
+    }
+
+    pub fn undo(&self, id: &str) -> Result<codeforge_protocol::TransactionRecord, TransformError> {
+        self.undo_verified(id).map(Into::into)
+    }
+    fn undo_verified(
+        &self,
+        transaction_id: &str,
+    ) -> Result<StoredTransactionRecord, TransformError> {
+        let _lock = acquire_lock(&self.root)?;
         let transaction = self.load_history(transaction_id)?;
+        let mut targets = Vec::<(WorkspacePath, TransactionFile)>::new();
         for file in &transaction.files {
-            let path = self.workspace_root.join(&file.path);
-            let current = fs::read_to_string(&path)?;
+            // The write target comes from `.codeforge/history/*.json`, which is
+            // repository content rather than a caller argument, so it has to pass
+            // the same binding: a record pointing outside the workspace is refused
+            // here, not at the `fs::write` below.
+            let path = self.resolve_and_validate(&file.path)?;
+            let current = fs::read_to_string(path.absolute())?;
             if hash_text(&current) != file.after_hash {
                 return Err(TransformError::UndoConflict(file.path.clone()));
             }
+            targets.push((path, file.clone()));
         }
-        let mut restored = Vec::new();
-        for file in &transaction.files {
-            let path = self.workspace_root.join(&file.path);
-            if let Err(error) = fs::write(&path, &file.before) {
-                for restored_path in restored.into_iter().rev() {
-                    if let Some(original) = transaction.files.iter().find(|candidate| {
-                        self.workspace_root.join(&candidate.path) == restored_path
-                    }) {
-                        let _ = fs::write(&restored_path, &original.after);
+        let mut restored = Vec::<PathBuf>::new();
+        for (path, file) in &targets {
+            let target = path.absolute();
+            if let Err(error) = fs::write(target, &file.before) {
+                for (target_path, target_file) in targets.iter().rev() {
+                    let target_path = target_path.absolute();
+                    if restored.contains(&target_path.to_path_buf()) {
+                        let _ = fs::write(target_path, &target_file.after);
                     }
                 }
                 return Err(error.into());
             }
-            restored.push(path);
+            restored.push(target.to_path_buf());
         }
         fs::remove_file(self.history_path(transaction_id))?;
         Ok(transaction)
     }
 
-    pub fn history(&self) -> Result<Vec<TransactionRecord>, TransformError> {
+    pub fn history(&self) -> Result<Vec<codeforge_protocol::TransactionRecord>, TransformError> {
+        Ok(self
+            .verified_history()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+    pub fn verified_history(&self) -> Result<Vec<StoredTransactionRecord>, TransformError> {
         let directory = self.history_dir();
         if !directory.exists() {
             return Ok(Vec::new());
@@ -262,8 +368,19 @@ impl TransactionManager {
             if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
-            match serde_json::from_str::<TransactionRecord>(&fs::read_to_string(entry.path())?) {
-                Ok(record) => records.push(record),
+            match serde_json::from_str::<StoredTransactionRecord>(&fs::read_to_string(
+                entry.path(),
+            )?) {
+                Ok(record) => {
+                    if self.verify_integrity(&record).is_ok() {
+                        records.push(record);
+                    } else {
+                        tracing::warn!(
+                            path = %entry.path().display(),
+                            "skipping transaction history with mismatched integrity hash"
+                        );
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error, path = %entry.path().display(), "skipping corrupt transaction history")
                 }
@@ -281,48 +398,112 @@ impl TransactionManager {
         self.history_dir().join(format!("{transaction_id}.json"))
     }
 
-    fn resolve_and_validate(&self, path: &Path) -> Result<PathBuf, TransformError> {
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.workspace_root.join(path)
-        };
-        let parent = candidate
-            .parent()
-            .ok_or_else(|| TransformError::OutsideWorkspace(candidate.clone()))?;
-        let canonical_parent = parent.canonicalize()?;
-        if !canonical_parent.starts_with(&self.workspace_root) {
-            return Err(TransformError::OutsideWorkspace(candidate));
-        }
-        let name = candidate
-            .file_name()
-            .ok_or_else(|| TransformError::OutsideWorkspace(candidate.clone()))?;
-        Ok(canonical_parent.join(name))
+    /// Resolves `path` against the workspace and returns it only once containment
+    /// is proven. Same algorithm as every other surface (`codeforge-protocol::path`),
+    /// and the result is the bound type so `fs::write` has no other source.
+    fn resolve_and_validate(&self, path: &Path) -> Result<WorkspacePath, TransformError> {
+        WorkspacePath::bind(&self.workspace_root, path).map_err(|error| {
+            let escaped = |target: &Path| self.workspace_root.join(target);
+            match error {
+                // An unresolvable target stays reported as an escape rather than as
+                // missing: that is what this surface did before the controlled type
+                // existed, and callers map it onto `CF_PATH_ESCAPE`.
+                PathBoundary::Outside(target)
+                | PathBoundary::InvalidRelative(target)
+                | PathBoundary::Unresolvable { path: target, .. } => {
+                    TransformError::OutsideWorkspace(escaped(&target))
+                }
+                PathBoundary::ReservedName { name, path } => {
+                    TransformError::from(crate::TransformFailure::ReservedDeviceName { name, path })
+                }
+            }
+        })
     }
 
-    fn write_history(&self, transaction: &TransactionRecord) -> Result<(), TransformError> {
+    fn write_history(&self, transaction: &StoredTransactionRecord) -> Result<(), TransformError> {
         fs::create_dir_all(self.history_dir())?;
         let path = self.history_path(&transaction.id);
         let temporary = path.with_extension("json.tmp");
-        fs::write(&temporary, serde_json::to_vec_pretty(transaction)?)?;
-        fs::rename(temporary, path)?;
+        let bytes = serde_json::to_vec_pretty(transaction)?;
+        {
+            let mut file = fs::File::create(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        // TX-03: re-read the temp file before the atomic rename so a truncated
+        // write, a bad disk block, or a stale page cannot silently poison the
+        // transaction history.
+        let roundtrip = fs::read(&temporary)?;
+        if roundtrip != bytes {
+            let _ = fs::remove_file(&temporary);
+            return Err(TransformError::CorruptTransaction(transaction.id.clone()));
+        }
+        fs::rename(&temporary, &path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent()
+            && let Ok(directory) = fs::File::open(parent)
+        {
+            let _ = directory.sync_all();
+        }
         Ok(())
     }
 
-    fn load_history(&self, transaction_id: &str) -> Result<TransactionRecord, TransformError> {
+    fn load_history(
+        &self,
+        transaction_id: &str,
+    ) -> Result<StoredTransactionRecord, TransformError> {
+        if !valid_transaction_id(transaction_id) {
+            return Err(TransformError::from(
+                crate::TransformFailure::InvalidTransactionId(transaction_id.to_owned()),
+            ));
+        }
         let path = self.history_path(transaction_id);
         if !path.exists() {
             return Err(TransformError::TransactionNotFound(
                 transaction_id.to_owned(),
             ));
         }
-        let record: TransactionRecord = serde_json::from_slice(&fs::read(path)?)?;
+        let record: StoredTransactionRecord = serde_json::from_slice(&fs::read(path)?)?;
         if record.id != transaction_id {
             return Err(TransformError::CorruptTransaction(
                 transaction_id.to_owned(),
             ));
         }
+        self.verify_integrity(&record)?;
         Ok(record)
+    }
+
+    fn verify_integrity(&self, record: &StoredTransactionRecord) -> Result<(), TransformError> {
+        if let Some(expected) = &record.integrity
+            && integrity_of(record)? != *expected
+        {
+            return Err(TransformError::CorruptTransaction(record.id.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// Exclusive workspace lock serializing `apply` and `undo` on a single
+/// workspace. The lock file is created with `create_new` so a second holder
+/// fails fast instead of interleaving writes. A process crash leaves the lock
+/// behind, which is a deliberate fail-closed choice: the operator has to
+/// remove the stale file and audit the workspace before retrying.
+/// The workspace lock lives in `codeforge-workspace` so that controlled writes
+/// outside the transaction path share a single owner. This keeps the transform
+/// call sites and the `WorkspaceBusy` error variant unchanged.
+fn acquire_lock(
+    workspace: &WorkspacePath,
+) -> Result<codeforge_workspace::WorkspaceLock, TransformError> {
+    codeforge_workspace::WorkspaceLock::acquire(workspace).map_err(transform_lock_error)
+}
+
+fn transform_lock_error(error: codeforge_workspace::WorkspaceError) -> TransformError {
+    if let Some(codeforge_workspace::WorkspaceFailure::WorkspaceBusy(path)) = error.failure() {
+        return TransformFailure::WorkspaceBusy(path.clone()).into();
+    }
+    match error {
+        codeforge_workspace::WorkspaceError::Io(io) => TransformError::Io(io),
+        other => TransformError::Io(std::io::Error::other(other.to_string())),
     }
 }
 
@@ -360,12 +541,164 @@ fn hash_text(source: &str) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn integrity_of(record: &StoredTransactionRecord) -> Result<String, serde_json::Error> {
+    let mut canonical = record.clone();
+    canonical.integrity = None;
+    let bytes = serde_json::to_vec(&canonical)?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn valid_transaction_id(id: &str) -> bool {
+    id.len() == 36
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
+/// The workspace-relative spelling a patch or history record should carry.
+///
+/// Falls back to the absolute path for the only case with no relative form, the
+/// workspace root itself, which is what the stripped-prefix helper this replaces
+/// did for anything it could not strip.
+fn relative_form(path: &WorkspacePath) -> PathBuf {
+    path.relative()
+        .map(RelativePath::to_pathbuf)
+        .unwrap_or_else(|| path.absolute().to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use codeforge_protocol::{
         Confidence, DiagnosticCategory, FileEdit, Language, Severity, SourceRange,
     };
+
+    const TIMESTAMP_HISTORY_JSON: &str = concat!(
+        r#"{"id":"00000000-0000-4000-8000-000000000001","created_at":"2026-12-16T12:34:56.123456789Z","title":"timestamp fixture","#,
+        r#""patch":{"id":"patch-fixed","transformation_ids":[],"files":[],"additions":0,"deletions":0},"#,
+        r#""verification":{"syntax":{"status":"not_run"},"typecheck":{"status":"not_run"},"build":{"status":"not_run"},"#,
+        r#""tests":{"status":"not_run"},"fuzz":{"status":"not_run"},"differential":{"status":"not_run"},"#,
+        r#""equivalence":{"status":"not_run"},"benchmark":{"status":"not_run"}},"benchmarks":[{"metric":"elapsed","#,
+        r#""before":{"unit":"ms","samples":[1.0],"mean":1.0,"median":1.0,"variance":0.0,"stddev":0.0,"p95":1.0,"min":1.0,"max":1.0},"#,
+        r#""after":{"unit":"ms","samples":[1.0],"mean":1.0,"median":1.0,"variance":0.0,"stddev":0.0,"p95":1.0,"min":1.0,"max":1.0},"#,
+        r#""delta_percent":0.0,"warmup":1,"samples":5,"command":null,"environment":{},"timestamp":"2026-12-16T12:34:56.120Z"}],"files":[]}"#,
+    );
+    const TIMESTAMP_HISTORY_SHA256: &str =
+        "23f13b88b6b615c7365f986de95b80d98844104c53376897a10e6afe43150b70";
+
+    #[test]
+    fn history_timestamp_canonical_bytes_and_integrity_are_stable() {
+        let mut record: StoredTransactionRecord =
+            serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
+        assert_eq!(
+            serde_json::to_string(&record).expect("canonical"),
+            TIMESTAMP_HISTORY_JSON
+        );
+        assert_eq!(
+            integrity_of(&record).expect("integrity"),
+            TIMESTAMP_HISTORY_SHA256
+        );
+        record.integrity = Some(TIMESTAMP_HISTORY_SHA256.to_owned());
+        assert_eq!(
+            integrity_of(&record).expect("integrity"),
+            TIMESTAMP_HISTORY_SHA256
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        manager.write_history(&record).expect("write");
+        let loaded = manager.load_history(&record.id).expect("load");
+        assert_eq!(loaded.integrity, record.integrity);
+        assert_eq!(loaded.created_at, record.created_at);
+        assert_eq!(
+            loaded.benchmarks[0].timestamp,
+            record.benchmarks[0].timestamp
+        );
+    }
+
+    #[test]
+    fn history_timestamp_equivalent_spellings_preserve_integrity() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        fs::create_dir_all(manager.history_dir()).expect("history");
+        let mut value: serde_json::Value =
+            serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
+        value["integrity"] = serde_json::json!(TIMESTAMP_HISTORY_SHA256);
+        let id = value["id"].as_str().expect("id").to_owned();
+        for timestamp in [
+            "2026-12-16T12:34:56.123456789+00:00",
+            "2026-12-16T20:34:56.123456789+08:00",
+            "2026-12-16T07:34:56.123456789-05:00",
+        ] {
+            value["created_at"] = serde_json::json!(timestamp);
+            value["benchmarks"][0]["timestamp"] = serde_json::json!("2026-12-16T12:34:56.12Z");
+            fs::write(
+                manager.history_path(&id),
+                serde_json::to_vec(&value).expect("json"),
+            )
+            .expect("write");
+            let record = manager.load_history(&id).expect("equivalent instant");
+            assert_eq!(
+                integrity_of(&record).expect("integrity"),
+                TIMESTAMP_HISTORY_SHA256
+            );
+            assert_eq!(manager.verified_history().expect("history").len(), 1);
+        }
+        let sentinel = temp.path().join("untouched.txt");
+        fs::write(&sentinel, b"unchanged").expect("sentinel");
+        for field in ["created_at", "benchmark"] {
+            let mut tampered = value.clone();
+            if field == "created_at" {
+                tampered["created_at"] = serde_json::json!("2026-12-16T12:34:56.123456790Z");
+            } else {
+                tampered["benchmarks"][0]["timestamp"] =
+                    serde_json::json!("2026-12-16T12:34:56.120000001Z");
+            }
+            fs::write(
+                manager.history_path(&id),
+                serde_json::to_vec(&tampered).expect("json"),
+            )
+            .expect("tamper");
+            assert!(matches!(
+                manager.load_history(&id),
+                Err(TransformError::CorruptTransaction(_))
+            ));
+            assert!(matches!(
+                manager.undo(&id),
+                Err(TransformError::CorruptTransaction(_))
+            ));
+            assert!(manager.verified_history().expect("history").is_empty());
+            assert_eq!(fs::read(&sentinel).expect("sentinel"), b"unchanged");
+            assert!(manager.history_path(&id).exists());
+        }
+    }
+
+    #[test]
+    fn legacy_history_timestamps_remain_unverified_and_sort_by_nanoseconds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let earlier: StoredTransactionRecord =
+            serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
+        let mut later = earlier.clone();
+        later.id = "00000000-0000-4000-8000-000000000002".to_owned();
+        later.created_at = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:34:56.123456790Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        manager.write_history(&later).expect("later");
+        manager.write_history(&earlier).expect("earlier");
+        assert!(
+            manager
+                .load_history(&earlier.id)
+                .expect("legacy")
+                .integrity
+                .is_none()
+        );
+        let history = manager.verified_history().expect("history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].id, later.id);
+        assert_eq!(history[1].id, earlier.id);
+        assert!(history.iter().all(|record| record.integrity.is_none()));
+    }
 
     #[test]
     fn apply_and_undo_restore_original() {
@@ -392,6 +725,8 @@ mod tests {
         let prepared = manager.preview(&[transformation]).expect("preview");
         let verification = VerificationResult {
             syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
             ..VerificationResult::default()
         };
         let transaction = manager
@@ -417,5 +752,397 @@ mod tests {
             DiagnosticCategory::Correctness,
             Confidence::High,
         );
+    }
+
+    #[test]
+    fn undo_rejects_path_traversal_transaction_id() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let error = manager
+            .undo("../../outside-direc")
+            .expect_err("transaction id must be validated before path use");
+        assert!(matches!(
+            error.failure(),
+            Some(crate::TransformFailure::InvalidTransactionId(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preview_rejects_reserved_device_name_on_windows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).expect("root");
+        // "CON.txt" cannot be created on Windows; the boundary check must reject
+        // the requested path in preview before any filesystem touch.
+        let source = "if value == None:\n    pass\n";
+        let range = SourceRange::from_offsets(source, 3, 16).expect("range");
+        let transformation = Transformation::new(
+            "test",
+            Language::Python,
+            "Use is None",
+            "Python identity comparison",
+            vec![FileEdit {
+                file: PathBuf::from("CON.txt"),
+                edits: vec![TextEdit {
+                    range,
+                    replacement: "value is None".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(&root).expect("manager");
+        let error = manager
+            .preview(&[transformation])
+            .expect_err("reserved device name must be rejected on Windows");
+        assert!(matches!(
+            error.failure(),
+            Some(crate::TransformFailure::ReservedDeviceName { .. })
+        ));
+    }
+
+    #[test]
+    fn undo_rejects_history_pointing_outside_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).expect("root");
+        let file = root.join("example.py");
+        fs::write(&file, "if value == None:\n    pass\n").expect("write");
+        let range =
+            SourceRange::from_offsets("if value == None:\n    pass\n", 3, 16).expect("range");
+        let transformation = Transformation::new(
+            "test",
+            Language::Python,
+            "Use is None",
+            "Python identity comparison",
+            vec![FileEdit {
+                file: PathBuf::from("example.py"),
+                edits: vec![TextEdit {
+                    range,
+                    replacement: "value is None".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(&root).expect("manager");
+        let prepared = manager.preview(&[transformation]).expect("preview");
+        let verification = VerificationResult {
+            syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            ..VerificationResult::default()
+        };
+        let transaction = manager
+            .apply(
+                &prepared,
+                "test",
+                verification,
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply");
+        let history_path = manager.history_path(&transaction.id);
+        let mut record: StoredTransactionRecord =
+            serde_json::from_slice(&fs::read(&history_path).expect("history")).expect("json");
+        record.files[0].path = PathBuf::from("../../outside.txt");
+        // The path-boundary check is defense in depth: it must still refuse the
+        // escape even when an attacker recomputes the integrity hash.
+        record.integrity = Some(integrity_of(&record).expect("hash"));
+        fs::write(
+            &history_path,
+            serde_json::to_vec_pretty(&record).expect("serialize"),
+        )
+        .expect("tamper");
+        fs::write(temp.path().join("outside.txt"), "outside").expect("outside file");
+        let error = manager
+            .undo(&transaction.id)
+            .expect_err("undo must refuse a history record pointing outside the workspace");
+        assert!(matches!(error, TransformError::OutsideWorkspace(_)));
+        assert!(history_path.exists(), "history must not be consumed");
+    }
+
+    #[test]
+    fn undo_rejects_tampered_history_content() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("example.py");
+        fs::write(&file, "if value == None:\n    pass\n").expect("write");
+        let range =
+            SourceRange::from_offsets("if value == None:\n    pass\n", 3, 16).expect("range");
+        let transformation = Transformation::new(
+            "test",
+            Language::Python,
+            "Use is None",
+            "Python identity comparison",
+            vec![FileEdit {
+                file: PathBuf::from("example.py"),
+                edits: vec![TextEdit {
+                    range,
+                    replacement: "value is None".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let prepared = manager.preview(&[transformation]).expect("preview");
+        let verification = VerificationResult {
+            syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            ..VerificationResult::default()
+        };
+        let transaction = manager
+            .apply(
+                &prepared,
+                "test",
+                verification,
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply");
+        let history_path = manager.history_path(&transaction.id);
+        let mut record: StoredTransactionRecord =
+            serde_json::from_slice(&fs::read(&history_path).expect("history")).expect("json");
+        record.files[0].before = "tampered content\n".to_owned();
+        fs::write(
+            &history_path,
+            serde_json::to_vec_pretty(&record).expect("serialize"),
+        )
+        .expect("tamper");
+        assert!(matches!(
+            manager.undo(&transaction.id),
+            Err(TransformError::CorruptTransaction(_))
+        ));
+        assert!(history_path.exists(), "history must not be consumed");
+    }
+
+    #[test]
+    fn workspace_lock_excludes_concurrent_holders_and_releases() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let lock = acquire_lock(&manager.root).expect("first lock");
+        assert!(matches!(
+            acquire_lock(&manager.root),
+            Err(ref err) if matches!(err.failure(), Some(TransformFailure::WorkspaceBusy(_)))
+        ));
+        drop(lock);
+        acquire_lock(&manager.root).expect("re-acquire after release");
+    }
+
+    #[test]
+    fn apply_refuses_a_workspace_already_locked() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("example.py");
+        fs::write(&file, "value = 1\n").expect("write");
+        let range = SourceRange::from_offsets("value = 1\n", 0, 7).expect("range");
+        let transformation = Transformation::new(
+            "test",
+            Language::Python,
+            "rename",
+            "rename",
+            vec![FileEdit {
+                file: PathBuf::from("example.py"),
+                edits: vec![TextEdit {
+                    range,
+                    replacement: "value = 2".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let prepared = manager.preview(&[transformation]).expect("preview");
+        let lock = acquire_lock(&manager.root).expect("lock");
+        let verification = VerificationResult {
+            syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            ..VerificationResult::default()
+        };
+        let error = manager
+            .apply(
+                &prepared,
+                "rename",
+                verification,
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect_err("apply must refuse a busy workspace");
+        assert!(matches!(
+            error.failure(),
+            Some(crate::TransformFailure::WorkspaceBusy(_))
+        ));
+        drop(lock);
+        manager
+            .apply(
+                &prepared,
+                "rename",
+                VerificationResult {
+                    syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+                    build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+                    tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+                    ..VerificationResult::default()
+                },
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply after release");
+    }
+
+    #[test]
+    fn apply_rolls_back_preceding_files_when_later_write_fails() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let a = temp.path().join("a.py");
+        let b = temp.path().join("b.py");
+        fs::write(&a, "x = 1\n").expect("write a");
+        fs::write(&b, "y = 2\n").expect("write b");
+        let ta = Transformation::new(
+            "test",
+            Language::Python,
+            "a",
+            "a",
+            vec![FileEdit {
+                file: a.clone(),
+                edits: vec![TextEdit {
+                    range: SourceRange::from_offsets("x = 1\n", 0, 5).expect("range a"),
+                    replacement: "x = 11".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let tb = Transformation::new(
+            "test",
+            Language::Python,
+            "b",
+            "b",
+            vec![FileEdit {
+                file: b.clone(),
+                edits: vec![TextEdit {
+                    range: SourceRange::from_offsets("y = 2\n", 0, 5).expect("range b"),
+                    replacement: "y = 22".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let prepared = manager.preview(&[ta, tb]).expect("preview");
+        fs::remove_file(&b).expect("remove b");
+        fs::create_dir(&b).expect("replace b with a directory");
+        let verification = VerificationResult {
+            syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            ..VerificationResult::default()
+        };
+        let error = manager
+            .apply(
+                &prepared,
+                "test",
+                verification,
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect_err("apply must fail on the sabotaged second write");
+        assert!(matches!(error, TransformError::Io(_)));
+        assert_eq!(fs::read_to_string(&a).expect("read a"), "x = 1\n");
+        let history_dir = manager.history_dir();
+        if history_dir.exists() {
+            let leftovers = fs::read_dir(&history_dir)
+                .expect("history dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().and_then(|v| v.to_str()) == Some("json"))
+                .count();
+            assert_eq!(
+                leftovers, 0,
+                "history must not retain a rolled-back transaction"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_refuses_to_touch_disk_when_cancellation_is_already_fired() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let a = temp.path().join("a.py");
+        fs::write(&a, "x = 1\n").expect("write a");
+        let ta = Transformation::new(
+            "test",
+            Language::Python,
+            "a",
+            "a",
+            vec![FileEdit {
+                file: a.clone(),
+                edits: vec![TextEdit {
+                    range: SourceRange::from_offsets("x = 1\n", 0, 5).expect("range a"),
+                    replacement: "x = 11".to_owned(),
+                    description: None,
+                }],
+            }],
+        );
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        let prepared = manager.preview(&[ta]).expect("preview");
+        let verification = VerificationResult {
+            syntax: codeforge_protocol::VerificationCheck::passed("ok", 1),
+            build: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            tests: codeforge_protocol::VerificationCheck::skipped("single-fix apply"),
+            ..VerificationResult::default()
+        };
+        let token = codeforge_protocol::CancellationToken::new();
+        token.cancel();
+        let error = manager
+            .apply_with_cancellation(
+                &prepared,
+                "cancelled",
+                verification,
+                Vec::new(),
+                ApplyOptions { force: false },
+                Some(token),
+            )
+            .expect_err("a fired token must short-circuit apply");
+        assert!(
+            matches!(error.failure(), Some(crate::TransformFailure::Cancelled(0))),
+            "expected Cancelled(0), got {error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&a).expect("read a"),
+            "x = 1\n",
+            "no bytes may be written once the token has fired"
+        );
+        let history_dir = manager.history_dir();
+        if history_dir.exists() {
+            let leftovers = fs::read_dir(&history_dir)
+                .expect("history dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().and_then(|v| v.to_str()) == Some("json"))
+                .count();
+            assert_eq!(
+                leftovers, 0,
+                "history must not retain a cancelled transaction"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).expect("root");
+        let outside = temp.path().join("escape.py");
+        fs::write(&outside, "secret = 1\n").expect("outside");
+        symlink(&outside, root.join("escape.py")).expect("symlink");
+        let manager = TransactionManager::new(&root).expect("manager");
+        let transformation = Transformation::new(
+            "test",
+            Language::Python,
+            "escape",
+            "escape",
+            vec![FileEdit {
+                file: PathBuf::from("escape.py"),
+                edits: vec![],
+            }],
+        );
+        let error = manager
+            .preview(&[transformation])
+            .expect_err("symlink escape must be rejected at preview");
+        assert!(matches!(error, TransformError::OutsideWorkspace(_)));
     }
 }

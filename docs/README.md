@@ -12,7 +12,7 @@ explicitly and remain opt-in.
 | How do I control known findings? | [Baseline](baseline.md), [regression CI](regression-ci.md), [finding disposition](finding-disposition.md) |
 | How do I automate repositories? | [Fleet](FLEET.md), [PR mode](pr-mode.md), [transformation safety](transformation-safety.md) |
 | How do I inspect context or external paths? | [Source context](source-context.md), [SARIF](SARIF.md), [external analysis](external-analysis.md) |
-| What are the trust boundaries? | [Security](SECURITY.md), [plugins](PLUGINS.md) |
+| What are the trust boundaries? | [Security](SECURITY.md), [adapters](PLUGINS.md) |
 | How do I reproduce measurements? | [Benchmarking](benchmarking.md) |
 | How do I contribute or prepare a release? | [Development](DEVELOPMENT.md), [release preparation](RELEASE_PREPARATION.md), [roadmap](ROADMAP.md) |
 

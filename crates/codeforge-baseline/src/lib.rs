@@ -693,12 +693,7 @@ pub fn fingerprint_diagnostic(
     repository_root: &Path,
 ) -> FindingFingerprint {
     let path = relative_path(repository_root, &diagnostic.file);
-    let source = std::fs::read_to_string(if diagnostic.file.is_absolute() {
-        diagnostic.file.clone()
-    } else {
-        repository_root.join(&path)
-    })
-    .ok();
+    let source = read_source_within(repository_root, &diagnostic.file, &path);
     let source_context = source
         .as_deref()
         .map(|source| SourceContext::classify_at(&path, source, diagnostic.range.start_byte))
@@ -738,6 +733,21 @@ pub fn fingerprint_diagnostic(
 
 fn relative_path(root: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(root).unwrap_or(path).to_path_buf()
+}
+
+// `diagnostic.file` is untrusted tool output (ADR-0013 decision 11): read the source
+// only when it resolves inside `repository_root`, else it is a file-read oracle.
+fn read_source_within(repository_root: &Path, file: &Path, relative_tail: &Path) -> Option<String> {
+    let candidate = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        repository_root.join(relative_tail)
+    };
+    let root = repository_root.canonicalize().ok()?;
+    let resolved = candidate.canonicalize().ok()?;
+    codeforge_protocol::path::path_within(&root, &resolved)
+        .then(|| std::fs::read_to_string(&resolved).ok())
+        .flatten()
 }
 
 fn normalize_path(path: &Path) -> String {
@@ -893,6 +903,37 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_does_not_read_source_outside_the_repository_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        std::fs::create_dir_all(&root).expect("workspace");
+        let secret = temp.path().join("outside.txt");
+        std::fs::write(&secret, "fn secret() { let value = 1; }\n").expect("outside");
+
+        let absent = fingerprint_diagnostic(&diagnostic(&root.join("nope.txt"), 1, "leak"), &root);
+
+        // An absolute spelling outside the root must not be read: its context and
+        // structural hashes match the missing-file baseline (empty source context).
+        let absolute = fingerprint_diagnostic(&diagnostic(&secret, 1, "leak"), &root);
+        assert_eq!(absolute.context_hash, absent.context_hash);
+        assert_eq!(absolute.structural, absent.structural);
+
+        // A `..`-relative escape is gated the same way.
+        let escaped = fingerprint_diagnostic(
+            &diagnostic(&PathBuf::from("../outside.txt"), 1, "leak"),
+            &root,
+        );
+        assert_eq!(escaped.context_hash, absent.context_hash);
+
+        // Contrast: an in-root file with the same content IS still read, so its
+        // context hash differs from the empty-context baseline.
+        let inside = root.join("inside.txt");
+        std::fs::write(&inside, "fn secret() { let value = 1; }\n").expect("inside");
+        let read = fingerprint_diagnostic(&diagnostic(&inside, 1, "leak"), &root);
+        assert_ne!(read.context_hash, absent.context_hash);
+    }
+
+    #[test]
     fn duplicate_structural_candidates_are_ambiguous() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("src/lib.rs");
@@ -924,6 +965,116 @@ mod tests {
         .expect("store");
         let comparison = store.compare(&[diagnosis], temp.path());
         assert_eq!(comparison.ambiguous.len(), 1);
+    }
+
+    #[test]
+    fn baseline_timestamp_load_save_preserves_precision_and_entry_order() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let input = temp.path().join("input.json");
+        let output = temp.path().join("output.json");
+        let entries = [
+            (
+                "later",
+                "2026-12-16T20:34:56.123456789+08:00",
+                Some("2026-12-16T07:34:56.1234-05:00"),
+            ),
+            ("earlier", "2026-12-16T12:34:56.12Z", None),
+            ("middle", "2026-12-16T12:34:56.123456Z", None),
+        ]
+        .map(|(fingerprint, first_seen, last_reviewed)| {
+            serde_json::json!({
+                "fingerprint": fingerprint, "rule_id": "TEST", "path": "src/main.rs",
+                "disposition": "accepted", "reason": "reviewed fixture",
+                "first_seen": first_seen, "last_reviewed": last_reviewed,
+            })
+        });
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1, "codeforge_version": "1.1.1", "entries": entries,
+        }))
+        .expect("json");
+        std::fs::write(&input, &bytes).expect("input");
+        let store = BaselineStore::load(&input).expect("load");
+        store.save(&output).expect("save");
+        assert_eq!(std::fs::read(&input).expect("original"), bytes);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&output).expect("output")).expect("json");
+        assert_eq!(saved["codeforge_version"], "1.1.1");
+        assert_eq!(
+            saved["entries"][0]["first_seen"],
+            "2026-12-16T12:34:56.123456789Z"
+        );
+        assert_eq!(
+            saved["entries"][0]["last_reviewed"],
+            "2026-12-16T12:34:56.123400Z"
+        );
+        assert_eq!(
+            saved["entries"][1]["first_seen"],
+            "2026-12-16T12:34:56.120Z"
+        );
+        assert_eq!(
+            saved["entries"][2]["first_seen"],
+            "2026-12-16T12:34:56.123456Z"
+        );
+        assert!(saved["entries"][1].get("last_reviewed").is_none());
+        assert!(saved["entries"][2].get("last_reviewed").is_none());
+        let reloaded = BaselineStore::load(&output).expect("reload");
+        assert_eq!(reloaded.file(), store.file());
+        assert_eq!(
+            reloaded
+                .entries()
+                .iter()
+                .map(|entry| entry.fingerprint.as_str())
+                .collect::<Vec<_>>(),
+            ["later", "earlier", "middle"]
+        );
+    }
+
+    #[test]
+    fn legacy_baseline_timestamps_normalize_or_use_a_bounded_default() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (position, (input, expected)) in [
+            (None, None),
+            (Some(serde_json::Value::Null), None),
+            (Some(serde_json::json!("invalid timestamp")), None),
+            (
+                Some(serde_json::json!("2026-12-16T20:34:56.1234567+08:00")),
+                Some("2026-12-16T12:34:56.123456700Z"),
+            ),
+            (
+                Some(serde_json::json!("2016-12-31T23:59:60.12Z")),
+                Some("2016-12-31T23:59:60.120Z"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = temp.path().join(format!("legacy-{position}.json"));
+            let mut entry = serde_json::json!({
+                "rule_id": "TEST", "file": "src/main.rs", "fingerprint": "fixed",
+                "classification": "accepted", "reason": "reviewed fixture",
+            });
+            if let Some(timestamp) = input {
+                entry["accepted_at"] = timestamp;
+            }
+            let bytes = serde_json::to_vec(&vec![entry]).expect("json");
+            std::fs::write(&path, &bytes).expect("legacy");
+            let before = Utc::now();
+            let (store, report) = BaselineStore::migrate_legacy(&path).expect("migrate");
+            let after = Utc::now();
+            assert_eq!(report.imported, 1);
+            assert!(report.errors.is_empty());
+            let entry = &store.entries()[0];
+            assert!(entry.last_reviewed.is_none());
+            if let Some(timestamp) = expected {
+                assert_eq!(
+                    serde_json::to_value(entry).expect("serialize")["first_seen"],
+                    timestamp
+                );
+            } else {
+                assert!((before..=after).contains(&entry.first_seen));
+            }
+            assert_eq!(std::fs::read(&path).expect("original"), bytes);
+        }
     }
 
     #[test]

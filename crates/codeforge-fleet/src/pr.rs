@@ -1,4 +1,6 @@
-use codeforge_verification::{CommandSpec, VerificationPipeline};
+use codeforge_verification::{
+    Authorization, PermissionLevel, ScopedCommandSpec, VerificationPipeline,
+};
 use sha2::Digest;
 use std::path::{Path, PathBuf};
 
@@ -54,7 +56,25 @@ impl PrManager {
         branch: &str,
         require_clean_tree: bool,
     ) -> Result<(), FleetError> {
-        let repository = GitRepository::discover(repository_root)?;
+        self.create_branch_authorized(
+            repository_root,
+            branch,
+            require_clean_tree,
+            &Authorization::empty(),
+        )
+        .await
+    }
+
+    pub async fn create_branch_authorized(
+        &self,
+        repository_root: &Path,
+        branch: &str,
+        require_clean_tree: bool,
+        authorization: &Authorization,
+    ) -> Result<(), FleetError> {
+        let repository = GitRepository::discover(repository_root)?
+            .with_policy_root(repository_root)
+            .with_authorization(authorization.clone());
         if require_clean_tree && !repository.is_clean().await? {
             return Err(FleetError::SafetyRefusal {
                 repository: repository_root.display().to_string(),
@@ -80,6 +100,24 @@ impl PrManager {
         paths: &[PathBuf],
         mode: &PrMode,
     ) -> Result<PrOutcome, FleetError> {
+        self.publish_authorized(
+            repository_root,
+            branch,
+            paths,
+            mode,
+            &Authorization::empty(),
+        )
+        .await
+    }
+
+    pub async fn publish_authorized(
+        &self,
+        repository_root: &Path,
+        branch: &str,
+        paths: &[PathBuf],
+        mode: &PrMode,
+        authorization: &Authorization,
+    ) -> Result<PrOutcome, FleetError> {
         if matches!(mode, PrMode::Disabled) {
             return Ok(PrOutcome::Disabled);
         }
@@ -100,7 +138,9 @@ impl PrManager {
         } else {
             None
         };
-        let repository = GitRepository::discover(repository_root)?;
+        let repository = GitRepository::discover(repository_root)?
+            .with_policy_root(repository_root)
+            .with_authorization(authorization.clone());
         if repository.branch().await? != branch {
             return Err(FleetError::SafetyRefusal {
                 repository: repository_root.display().to_string(),
@@ -128,16 +168,7 @@ impl PrManager {
         };
         let gh = gh.expect("open mode resolves gh before any mutation");
         let output = VerificationPipeline
-            .run_command(
-                CommandSpec::new(
-                    &gh,
-                    [
-                        "pr", "create", "--title", title, "--body", body, "--head", branch,
-                    ],
-                    repository_root,
-                )
-                .timeout(std::time::Duration::from_secs(60)),
-            )
+            .run_scoped_command(create_pr_command(&gh, title, body, branch, repository_root))
             .await?;
         if !output.success() || output.output_truncated {
             return Ok(PrOutcome::Unavailable {
@@ -152,19 +183,45 @@ impl PrManager {
     }
 }
 
+/// Publishing a pull request is a `Publish`-level action, not `Execute` (ADR-0022).
+/// The lookup carries the same level on purpose: it runs at the top of `publish()`
+/// and inside `create_branch()`, both before any mutation, so grading it is what
+/// makes the refusal land before `stage`/`commit`/`push`.
+fn create_pr_command(
+    gh: &Path,
+    title: &str,
+    body: &str,
+    branch: &str,
+    repository_root: &Path,
+) -> ScopedCommandSpec {
+    ScopedCommandSpec::new(
+        gh,
+        [
+            "pr", "create", "--title", title, "--body", body, "--head", branch,
+        ],
+        repository_root,
+    )
+    .with_policy_root(repository_root)
+    .with_policy_level(PermissionLevel::Publish)
+    .timeout(std::time::Duration::from_secs(60))
+}
+
+fn lookup_pr_command(gh: &Path, root: &Path, branch: &str) -> ScopedCommandSpec {
+    ScopedCommandSpec::new(
+        gh,
+        [
+            "pr", "list", "--state", "all", "--head", branch, "--json", "url", "--limit", "2",
+        ],
+        root,
+    )
+    .with_policy_root(root)
+    .with_policy_level(PermissionLevel::Publish)
+    .timeout(std::time::Duration::from_secs(30))
+}
+
 async fn lookup_pr(gh: &Path, root: &Path, branch: &str) -> Result<Option<String>, FleetError> {
     let lookup = VerificationPipeline
-        .run_command(
-            CommandSpec::new(
-                gh,
-                [
-                    "pr", "list", "--state", "all", "--head", branch, "--json", "url", "--limit",
-                    "2",
-                ],
-                root,
-            )
-            .timeout(std::time::Duration::from_secs(30)),
-        )
+        .run_scoped_command(lookup_pr_command(gh, root, branch))
         .await?;
     if !lookup.success() || lookup.output_truncated {
         return Err(FleetError::SafetyRefusal {
@@ -238,6 +295,104 @@ mod tests {
         assert_ne!(
             left,
             PrManager::branch_name("codeforge/", "fleet-mode-v0-2")
+        );
+    }
+
+    /// The builders take the program path, so the stub is substituted into the
+    /// spec `pr.rs` really builds: the assertion is about that spec's level, not
+    /// about a hand-written equivalent. ADR-0022 decision 5.
+    fn grant(root: &Path, program: &str, publish: bool) -> codeforge_verification::Authorization {
+        let mut levels = vec![PermissionLevel::Execute];
+        if publish {
+            levels.push(PermissionLevel::Publish);
+        }
+        codeforge_verification::Authorization::for_workspace(
+            codeforge_verification::GrantSource::HostSession,
+            root,
+            levels,
+            [program],
+        )
+    }
+
+    fn assert_publish_denial(error: codeforge_verification::VerificationError) {
+        assert!(
+            matches!(
+                error.failure(),
+                Some(codeforge_verification::VerificationFailure::Denied { code, .. })
+                    if code == "CF_POLICY_PUBLISH_DENIED"
+            ),
+            "unexpected refusal: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publication_is_refused_before_any_mutation_under_an_execution_grant() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir().expect("tempdir");
+        let root = repo.path();
+        let stub_dir = tempfile::tempdir().expect("tempdir");
+        let marker = stub_dir.path().join("stub-ran");
+        let stub = stub_dir.path().join("gh-stub");
+        std::fs::write(&stub, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let program = stub.to_str().expect("utf-8 stub path").to_owned();
+
+        let denied = VerificationPipeline
+            .run_scoped_command(
+                lookup_pr_command(Path::new(&program), root, "codeforge/x")
+                    .with_authorization(grant(root, &program, false)),
+            )
+            .await
+            .expect_err("an execution grant must not open publication");
+        assert_publish_denial(denied);
+        assert!(
+            !marker.exists(),
+            "the stub must not run once publication is refused"
+        );
+
+        let admitted = VerificationPipeline
+            .run_scoped_command(
+                lookup_pr_command(Path::new(&program), root, "codeforge/x")
+                    .with_authorization(grant(root, &program, true)),
+            )
+            .await
+            .expect("a publish grant admits the spawn");
+        assert!(admitted.exit_code.is_some(), "the process really ran");
+        assert!(marker.exists(), "the stub ran under a publish grant");
+    }
+
+    /// `CreateProcess` cannot execute a `.cmd`/`.bat` stub directly, so the Windows
+    /// side asserts the refusal code and that the admitted spawn really starts, and
+    /// does **not** claim the marker-file evidence the unix test has. ADR-0022
+    /// 未验证 4.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn publication_is_refused_before_any_mutation_under_an_execution_grant() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let root = repo.path();
+        let program = Path::new("cmd");
+
+        let denied = VerificationPipeline
+            .run_scoped_command(
+                create_pr_command(program, "t", "b", "codeforge/x", root)
+                    .with_authorization(grant(root, "cmd", false)),
+            )
+            .await
+            .expect_err("an execution grant must not open publication");
+        assert_publish_denial(denied);
+
+        let admitted = VerificationPipeline
+            .run_scoped_command(
+                create_pr_command(program, "t", "b", "codeforge/x", root)
+                    .with_authorization(grant(root, "cmd", true)),
+            )
+            .await
+            .expect("a publish grant admits the spawn");
+        assert!(
+            admitted.exit_code.is_some(),
+            "the process really started under a publish grant"
         );
     }
 }

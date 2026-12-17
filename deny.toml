@@ -1,17 +1,50 @@
+# Supply-chain gate for the Rust workspace, run by the `cargo-deny` job in
+# `.github/workflows/security.yml` (`cargo deny check`).
+#
+# Schema: cargo-deny 0.22. `[advisories] vulnerability` and the lint-level form of
+# `unmaintained` were removed in that series, so 0.22 rejects the pre-rewrite file
+# outright (`error[unexpected-value]: expected '["all", "workspace", "transitive",
+# "none"]'`) and no check runs at all. Mapping applied here:
+#   vulnerability = "deny" -> key deleted; vulnerability advisories are now
+#                             unconditionally errors and cannot be relaxed from here.
+#   unmaintained = "warn"  -> unmaintained = "workspace"; 0.22 has no
+#                             "report without failing" level, so the gate fails on
+#                             direct dependencies and transitive ones stay covered by
+#                             the `cargo-audit` job, which still warns about them.
+#   yanked = "deny"        -> kept (0.22 defaults to "warn"); the lockfile was moved to
+#                             unyanked versions rather than this setting being relaxed.
+# `db-path` was dropped: the old value pointed at cargo-audit's clone layout, which
+# cargo-deny does not share, so it would have been read as an empty database dir.
 [advisories]
-db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-vulnerability = "deny"
-unmaintained = "warn"
 yanked = "deny"
+unmaintained = "workspace"
+ignore = [
+    # RUSTSEC-2026-0543: chrono is declared unmaintained upstream, `patched = []`, so
+    # no version bump clears it. Removing chrono means migrating the date/time handling
+    # in codeforge-baseline/-benchmark/-fleet/-protocol/-transform and their timestamped
+    # reports, tracked as R-22 in docs/genesis/RISKS.md with decision item D-16. The
+    # expiry makes this exemption
+    # self-closing: after it the gate fails again until the migration lands or the
+    # owner renews the window deliberately.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained upstream with no patched release; migration tracked in docs/genesis/RISKS.md R-22", expiry = "2027-06-30" },
+]
 
 [licenses]
 confidence-threshold = 0.8
-allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0"]
+# SPDX expression, not a separate license: the LLVM exception only grants the extra
+# permission to combine the Apache-2.0 code with non-Apache code when compiling it, so
+# the obligations are Apache-2.0's. Reached via cfg-expr -> system-deps (desktop build).
+allow = ["Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0"]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The 14 members are `publish = false`, so their intra-workspace path dependencies are
+# local source rather than an unpinned registry requirement. This flag exempts path
+# and git dependencies of private crates only; a `*` on any registry dependency still
+# fails the gate.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

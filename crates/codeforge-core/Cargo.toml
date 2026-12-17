@@ -2,22 +2,22 @@
 name = "codeforge-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 codeforge-benchmark.workspace = true
 codeforge-diagnostics.workspace = true
 codeforge-engines.workspace = true
 codeforge-git.workspace = true
-codeforge-plugin.workspace = true
 codeforge-protocol.workspace = true
-codeforge-scheduler.workspace = true
 codeforge-transform.workspace = true
 codeforge-verification.workspace = true
 codeforge-workspace.workspace = true
-async-trait.workspace = true
 ignore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,6 +28,8 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+codeforge-plugin.workspace = true
+codeforge-scheduler.workspace = true
 criterion.workspace = true
 
 [[bench]]

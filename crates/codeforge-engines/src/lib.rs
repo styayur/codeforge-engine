@@ -8,7 +8,10 @@ mod context;
 mod language;
 mod tools;
 
-pub use context::{SyntaxFacts, SyntaxSymbol, syntax_facts};
+pub use context::{
+    ExtendedSyntaxFacts, SyntaxFacts, SyntaxImport, SyntaxSymbol, import_supported, syntax_facts,
+    syntax_facts_with_imports,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

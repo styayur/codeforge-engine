@@ -8,7 +8,14 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use codeforge_protocol::{VerificationCheck, VerificationResult, VerificationStatus};
+use codeforge_protocol::policy::PolicyEngine;
+pub use codeforge_protocol::policy::{
+    Authorization, GrantSource, PermissionLevel, RepositoryPolicy,
+};
+use codeforge_protocol::spawn::inherited_environment_allowlist;
+use codeforge_protocol::{
+    CancellationToken, DetailedVerificationCheck, DetailedVerificationResult, VerificationStatus,
+};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
@@ -22,6 +29,29 @@ pub enum VerificationError {
     },
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+/// Additional refusal details carried through the existing I/O variant so
+/// downstream exhaustive matches on the public error remain valid.
+#[derive(Debug, thiserror::Error)]
+pub enum VerificationFailure {
+    #[error("verification {label} was cancelled before completion")]
+    Cancelled { label: String },
+    #[error("{code}: {message}")]
+    Denied { code: String, message: String },
+}
+impl From<VerificationFailure> for VerificationError {
+    fn from(detail: VerificationFailure) -> Self {
+        Self::Io(std::io::Error::other(detail))
+    }
+}
+impl VerificationError {
+    pub fn failure(&self) -> Option<&VerificationFailure> {
+        if let Self::Io(error) = self {
+            error.get_ref()?.downcast_ref()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +79,7 @@ impl CommandSpec {
             cwd: cwd.into(),
             timeout: Duration::from_secs(300),
             max_output_bytes: 2 * 1024 * 1024,
-            env: BTreeMap::new(),
+            env: inherited_environment_allowlist(),
         }
     }
 
@@ -80,6 +110,225 @@ impl CommandSpec {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct VerificationPlan {
+    pub syntax: Option<CommandSpec>,
+    pub typecheck: Option<CommandSpec>,
+    pub build: Option<CommandSpec>,
+    pub tests: Option<CommandSpec>,
+    pub fuzz: Option<CommandSpec>,
+    pub differential: Option<CommandSpec>,
+    pub equivalence: Option<CommandSpec>,
+    pub benchmark: Option<CommandSpec>,
+}
+impl From<ScopedCommandSpec> for CommandSpec {
+    fn from(value: ScopedCommandSpec) -> Self {
+        Self {
+            program: value.program,
+            args: value.args,
+            cwd: value.cwd,
+            timeout: value.timeout,
+            max_output_bytes: value.max_output_bytes,
+            env: value.env,
+            label: value.label,
+        }
+    }
+}
+impl From<CommandSpec> for ScopedCommandSpec {
+    fn from(value: CommandSpec) -> Self {
+        Self {
+            program: value.program,
+            args: value.args,
+            cwd: value.cwd,
+            timeout: value.timeout,
+            max_output_bytes: value.max_output_bytes,
+            env: value.env,
+            label: value.label,
+            policy_root: None,
+            policy_level: PermissionLevel::Execute,
+            authorization: None,
+            repository_policy: None,
+            cancellation: None,
+        }
+    }
+}
+impl From<VerificationPlan> for ScopedVerificationPlan {
+    fn from(value: VerificationPlan) -> Self {
+        Self {
+            syntax: value.syntax.map(Into::into),
+            typecheck: value.typecheck.map(Into::into),
+            build: value.build.map(Into::into),
+            tests: value.tests.map(Into::into),
+            fuzz: value.fuzz.map(Into::into),
+            differential: value.differential.map(Into::into),
+            equivalence: value.equivalence.map(Into::into),
+            benchmark: value.benchmark.map(Into::into),
+        }
+    }
+}
+
+impl CommandSpec {
+    pub fn with_policy_root(self, root: impl Into<PathBuf>) -> ScopedCommandSpec {
+        ScopedCommandSpec::from(self).with_policy_root(root)
+    }
+}
+impl VerificationPipeline {
+    pub async fn run(&self, plan: VerificationPlan) -> codeforge_protocol::VerificationResult {
+        self.run_detailed(plan.into()).await.into()
+    }
+    pub async fn run_optional(
+        &self,
+        command: Option<CommandSpec>,
+    ) -> codeforge_protocol::VerificationCheck {
+        self.run_optional_detailed(command.map(Into::into))
+            .await
+            .into()
+    }
+    pub async fn run_command(&self, spec: CommandSpec) -> Result<ProcessResult, VerificationError> {
+        self.run_scoped_command(spec.into()).await
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedCommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub timeout: Duration,
+    pub max_output_bytes: usize,
+    pub env: BTreeMap<String, String>,
+    pub label: String,
+    policy_root: Option<PathBuf>,
+    policy_level: PermissionLevel,
+    authorization: Option<Authorization>,
+    repository_policy: Option<RepositoryPolicy>,
+    cancellation: Option<CancellationToken>,
+}
+
+impl ScopedCommandSpec {
+    pub fn new(
+        program: impl Into<PathBuf>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+        cwd: impl Into<PathBuf>,
+    ) -> Self {
+        let program = program.into().to_string_lossy().into_owned();
+        Self {
+            label: program.clone(),
+            program,
+            args: args.into_iter().map(Into::into).collect(),
+            cwd: cwd.into(),
+            timeout: Duration::from_secs(300),
+            max_output_bytes: 2 * 1024 * 1024,
+            env: inherited_environment_allowlist(),
+            policy_root: None,
+            policy_level: PermissionLevel::Execute,
+            authorization: None,
+            repository_policy: None,
+            cancellation: None,
+        }
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn max_output_bytes(mut self, limit: usize) -> Self {
+        self.max_output_bytes = limit.max(1);
+        self
+    }
+
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Authorize this execution against the workspace rooted at `root`.
+    ///
+    /// **Required.** `run_scoped_command` refuses a spec without it (ADR-0014 decision 1)
+    /// rather than spawning unchecked. With a root, a *trusted* grant (host session,
+    /// trusted out-of-repository configuration, or an `Authorization` supplied by the
+    /// embedding host) must open `policy_level` for that workspace and name this
+    /// program, and the spec's `cwd` must lie inside the root (decision 2). The
+    /// repository's own `.codeforge/policy.toml` is read only as a restriction, so a
+    /// checked-in config cannot authorize itself.
+    pub fn with_policy_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.policy_root = Some(root.into());
+        self
+    }
+
+    /// Authorize this execution under a level other than `Execute`.
+    ///
+    /// Read-only enrichment tools (a linter or a static analyzer run to gather
+    /// diagnostics) use `Analyze`, which is open by default: the engine still
+    /// consults the trusted grant set and the repository's narrowing of the
+    /// program allow-list, but a workspace does not need an execution grant to
+    /// be searched. Anything that can mutate the workspace or run project build
+    /// steps keeps the default `Execute`.
+    pub fn with_policy_level(mut self, level: PermissionLevel) -> Self {
+        self.policy_level = level;
+        self
+    }
+
+    /// Pins the trusted grant set used for this command instead of the ambient
+    /// host authorization.
+    ///
+    /// Only the embedding host calls this. Repository content reaches a
+    /// `ScopedCommandSpec` through the project configuration, which never supplies an
+    /// `Authorization`, and that is what keeps a cloned repository from widening
+    /// its own execution scope. Tests use it to stay independent of the
+    /// environment of whatever machine runs them.
+    pub fn with_authorization(mut self, authorization: Authorization) -> Self {
+        self.authorization = Some(authorization);
+        self
+    }
+
+    /// Evaluates this execution against the policy of the workspace it stands in
+    /// for, rather than the one found in `policy_root`.
+    ///
+    /// A sandbox or candidate copy of a workspace carries no `.codeforge`
+    /// directory, so its own tree reports "no repository policy" and the source
+    /// repository's ceiling would lapse precisely while the engine is mutating a
+    /// tree on that repository's behalf (ADR-0017 background 2). Only the
+    /// restriction is inherited: the trusted grant set and the `cwd`-inside-root
+    /// boundary keep resolving against `policy_root`, because that is where the
+    /// process actually runs. The value comes from
+    /// [`RepositoryPolicy::load`], so repository content can supply restrictions
+    /// and never authority.
+    pub fn with_repository_policy(mut self, policy: RepositoryPolicy) -> Self {
+        self.repository_policy = Some(policy);
+        self
+    }
+
+    /// Wire a cooperative cancellation token to this execution.
+    ///
+    /// Once the token fires, `run_scoped_command` kills the process tree (same path as
+    /// a timeout) and returns `VerificationFailure::Cancelled`. `run_optional_detailed`
+    /// records `reason: "cancelled"` so the check never looks like a plain run.
+    pub fn with_cancellation(mut self, token: CancellationToken) -> Self {
+        self.cancellation = Some(token);
+        self
+    }
+
+    pub fn command_line(&self) -> Vec<String> {
+        std::iter::once(self.program.clone())
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+
+    /// The workspace this execution is policy-bound to, if any.
+    ///
+    /// Exported so evidence and audit surfaces can record *which* boundary a
+    /// command was checked against, rather than inferring it from the `cwd`.
+    pub fn policy_root(&self) -> Option<&std::path::Path> {
+        self.policy_root.as_deref()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessResult {
     pub exit_code: Option<i32>,
@@ -100,28 +349,129 @@ impl ProcessResult {
 pub struct VerificationPipeline;
 
 #[derive(Debug, Clone, Default)]
-pub struct VerificationPlan {
-    pub syntax: Option<CommandSpec>,
-    pub typecheck: Option<CommandSpec>,
-    pub build: Option<CommandSpec>,
-    pub tests: Option<CommandSpec>,
-    pub fuzz: Option<CommandSpec>,
-    pub differential: Option<CommandSpec>,
-    pub equivalence: Option<CommandSpec>,
-    pub benchmark: Option<CommandSpec>,
+pub struct ScopedVerificationPlan {
+    pub syntax: Option<ScopedCommandSpec>,
+    pub typecheck: Option<ScopedCommandSpec>,
+    pub build: Option<ScopedCommandSpec>,
+    pub tests: Option<ScopedCommandSpec>,
+    pub fuzz: Option<ScopedCommandSpec>,
+    pub differential: Option<ScopedCommandSpec>,
+    pub equivalence: Option<ScopedCommandSpec>,
+    pub benchmark: Option<ScopedCommandSpec>,
+}
+
+impl ScopedVerificationPlan {
+    /// Attach a shared cancellation token to every command in the plan so an
+    /// abort signal reaches each spawned child (CN-01).
+    pub fn with_cancellation(self, token: CancellationToken) -> Self {
+        let attach = |slot: Option<ScopedCommandSpec>| {
+            slot.map(|spec| spec.with_cancellation(token.clone()))
+        };
+        Self {
+            syntax: attach(self.syntax),
+            typecheck: attach(self.typecheck),
+            build: attach(self.build),
+            tests: attach(self.tests),
+            fuzz: attach(self.fuzz),
+            differential: attach(self.differential),
+            equivalence: attach(self.equivalence),
+            benchmark: attach(self.benchmark),
+        }
+    }
+
+    /// Pin the trusted grant set used by every command in the plan.
+    ///
+    /// The plan itself is assembled from repository configuration, which is
+    /// untrusted and therefore never carries an `Authorization`. The caller that
+    /// knows the host grant set (the CLI, the MCP surface, the fleet runner)
+    /// stamps it here so the spawn-time check resolves against the same grants
+    /// that admitted the operation, instead of silently falling back to a
+    /// different ambient source.
+    pub fn with_authorization(self, authorization: Authorization) -> Self {
+        let attach = |slot: Option<ScopedCommandSpec>| {
+            slot.map(|spec| spec.with_authorization(authorization.clone()))
+        };
+        Self {
+            syntax: attach(self.syntax),
+            typecheck: attach(self.typecheck),
+            build: attach(self.build),
+            tests: attach(self.tests),
+            fuzz: attach(self.fuzz),
+            differential: attach(self.differential),
+            equivalence: attach(self.equivalence),
+            benchmark: attach(self.benchmark),
+        }
+    }
+
+    /// Bind every command that has no policy binding yet to the workspace rooted
+    /// at `root`, so each spawn is checked against the trusted grant set and the
+    /// repository's narrowing of the program allow-list.
+    ///
+    /// Commands that already carry a root keep theirs: a project configuration
+    /// entry sets it explicitly, and a per-command root is narrower than the
+    /// workspace default.
+    pub fn with_policy_root(self, root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        let attach = |slot: Option<ScopedCommandSpec>| {
+            slot.map(|spec| {
+                if spec.policy_root.is_none() {
+                    spec.with_policy_root(root.clone())
+                } else {
+                    spec
+                }
+            })
+        };
+        Self {
+            syntax: attach(self.syntax),
+            typecheck: attach(self.typecheck),
+            build: attach(self.build),
+            tests: attach(self.tests),
+            fuzz: attach(self.fuzz),
+            differential: attach(self.differential),
+            equivalence: attach(self.equivalence),
+            benchmark: attach(self.benchmark),
+        }
+    }
+
+    /// Inherit one workspace's repository restriction across every command slot.
+    ///
+    /// Like [`Self::with_authorization`], this is stamped by the caller that knows
+    /// which workspace the plan is being run for; the plan itself is assembled
+    /// from repository configuration and never carries a policy of its own.
+    pub fn with_repository_policy(self, policy: RepositoryPolicy) -> Self {
+        let attach = |slot: Option<ScopedCommandSpec>| {
+            slot.map(|spec| {
+                if spec.repository_policy.is_none() {
+                    spec.with_repository_policy(policy.clone())
+                } else {
+                    spec
+                }
+            })
+        };
+        Self {
+            syntax: attach(self.syntax),
+            typecheck: attach(self.typecheck),
+            build: attach(self.build),
+            tests: attach(self.tests),
+            fuzz: attach(self.fuzz),
+            differential: attach(self.differential),
+            equivalence: attach(self.equivalence),
+            benchmark: attach(self.benchmark),
+        }
+    }
 }
 
 impl VerificationPipeline {
-    pub async fn run(&self, plan: VerificationPlan) -> VerificationResult {
-        let syntax = self.run_optional(plan.syntax).await;
-        let typecheck = self.run_optional(plan.typecheck).await;
-        let build = self.run_optional(plan.build).await;
-        let tests = self.run_optional(plan.tests).await;
-        let fuzz = self.run_optional(plan.fuzz).await;
-        let differential = self.run_optional(plan.differential).await;
-        let equivalence = self.run_optional(plan.equivalence).await;
-        let benchmark = self.run_optional(plan.benchmark).await;
-        VerificationResult {
+    pub async fn run_detailed(&self, plan: ScopedVerificationPlan) -> DetailedVerificationResult {
+        let syntax = self.run_optional_detailed(plan.syntax).await;
+        let typecheck = self.run_optional_detailed(plan.typecheck).await;
+        let build = self.run_optional_detailed(plan.build).await;
+        let tests = self.run_optional_detailed(plan.tests).await;
+        let fuzz = self.run_optional_detailed(plan.fuzz).await;
+        let differential = self.run_optional_detailed(plan.differential).await;
+        let equivalence = self.run_optional_detailed(plan.equivalence).await;
+        let benchmark = self.run_optional_detailed(plan.benchmark).await;
+        DetailedVerificationResult {
             syntax,
             typecheck,
             build,
@@ -133,56 +483,148 @@ impl VerificationPipeline {
         }
     }
 
-    pub async fn run_optional(&self, command: Option<CommandSpec>) -> VerificationCheck {
+    pub async fn run_optional_detailed(
+        &self,
+        command: Option<ScopedCommandSpec>,
+    ) -> DetailedVerificationCheck {
         match command {
-            None => VerificationCheck {
-                status: VerificationStatus::Skipped,
-                message: Some("no verifier configured".to_owned()),
-                duration_ms: None,
-                command: None,
-            },
+            None => DetailedVerificationCheck::skipped("no verifier configured"),
             Some(command) => {
                 let command_line = command.command_line();
-                match self.run_command(command).await {
+                match self.run_scoped_command(command).await {
                     Ok(result) if result.success() => {
                         let summary = summarize_process(&result);
-                        VerificationCheck {
+                        DetailedVerificationCheck {
                             status: VerificationStatus::Passed,
                             message: Some(summary),
                             duration_ms: Some(result.elapsed.as_millis()),
                             command: Some(command_line),
+                            exit_code: result.exit_code.or(Some(0)),
+                            reason: None,
                         }
                     }
                     Ok(result) => {
                         let summary = summarize_process(&result);
-                        VerificationCheck {
+                        DetailedVerificationCheck {
                             status: VerificationStatus::Failed,
                             message: Some(summary),
                             duration_ms: Some(result.elapsed.as_millis()),
                             command: Some(command_line),
+                            exit_code: result.exit_code,
+                            reason: result.timed_out.then(|| "timeout".to_owned()),
                         }
                     }
-                    Err(error) => VerificationCheck {
-                        status: VerificationStatus::Unavailable,
-                        message: Some(error.to_string()),
-                        duration_ms: None,
-                        command: Some(command_line),
-                    },
+                    Err(error) => {
+                        let cancelled = matches!(
+                            error.failure(),
+                            Some(crate::VerificationFailure::Cancelled { .. })
+                        );
+                        let reason = match error.failure() {
+                            Some(VerificationFailure::Denied { .. }) => "denied",
+                            Some(VerificationFailure::Cancelled { .. }) => "cancelled",
+                            _ => "unavailable",
+                        };
+                        DetailedVerificationCheck {
+                            status: if cancelled {
+                                VerificationStatus::Failed
+                            } else {
+                                VerificationStatus::Unavailable
+                            },
+                            message: Some(error.to_string()),
+                            duration_ms: None,
+                            command: Some(command_line),
+                            exit_code: None,
+                            reason: Some(reason.to_owned()),
+                        }
+                    }
                 }
             }
         }
     }
 
-    pub async fn run_command(&self, spec: CommandSpec) -> Result<ProcessResult, VerificationError> {
+    pub async fn run_scoped_command(
+        &self,
+        spec: ScopedCommandSpec,
+    ) -> Result<ProcessResult, VerificationError> {
+        if spec.cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(VerificationError::from(
+                crate::VerificationFailure::Cancelled { label: spec.label },
+            ));
+        }
+        // ADR-0014 decisions 1 and 2: an unbound spec is refused instead of run
+        // unchecked, and the working directory has to be inside the root that the
+        // grant is about. Both sides are resolved first because on Windows
+        // `canonicalize` yields a verbatim spelling while callers usually hold the
+        // plain one; comparing the two would report an inside directory as escaping.
+        let root = spec
+            .policy_root
+            .as_ref()
+            .ok_or_else(|| VerificationError::from(crate::VerificationFailure::Denied {
+                code: "CF_POLICY_ROOT_MISSING".to_owned(),
+                message: format!(
+                    "no workspace root was declared for {}; refusing to spawn against no policy root",
+                    spec.label
+                ),
+            }))?;
+        let root = root.canonicalize().map_err(|source| {
+            VerificationError::from(crate::VerificationFailure::Denied {
+                code: "CF_POLICY_ROOT_MISSING".to_owned(),
+                message: format!(
+                    "policy root {} cannot be resolved: {source}",
+                    root.display()
+                ),
+            })
+        })?;
+        let cwd = spec.cwd.canonicalize().map_err(|source| {
+            VerificationError::from(crate::VerificationFailure::Denied {
+                code: "CF_PATH_ESCAPE".to_owned(),
+                message: format!(
+                    "working directory {} cannot be resolved: {source}",
+                    spec.cwd.display()
+                ),
+            })
+        })?;
+        if !codeforge_protocol::path::path_within(&root, &cwd) {
+            return Err(VerificationError::from(
+                crate::VerificationFailure::Denied {
+                    code: "CF_PATH_ESCAPE".to_owned(),
+                    message: format!(
+                        "working directory {} is outside the policy root {}",
+                        spec.cwd.display(),
+                        root.display()
+                    ),
+                },
+            ));
+        }
+        let engine = match &spec.authorization {
+            Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
+            None => PolicyEngine::new(),
+        };
+        if let Err(denied) = engine.require_with_repository(
+            &root,
+            spec.policy_level,
+            Some(&spec.program),
+            spec.repository_policy.as_ref(),
+        ) {
+            return Err(VerificationError::from(
+                crate::VerificationFailure::Denied {
+                    code: denied.code.to_owned(),
+                    message: denied.message,
+                },
+            ));
+        }
         let started = Instant::now();
         let mut command = Command::new(&spec.program);
         command
             .args(&spec.args)
-            .current_dir(&spec.cwd)
+            .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        command.env_clear();
         for (key, value) in &spec.env {
             command.env(key, value);
         }
@@ -207,23 +649,41 @@ impl VerificationPipeline {
                 read_limited(stderr, output_limit)
             )
         };
-        let (status, stdout, stderr, timed_out, output_truncated) =
-            match tokio::time::timeout(spec.timeout, execution).await {
-                Ok(result) => {
-                    let (status, (stdout, out_cut), (stderr, err_cut)) = result?;
-                    (Some(status), stdout, stderr, false, out_cut || err_cut)
+        let cancellation = spec.cancellation.clone();
+        let label = spec.label.clone();
+        let outcome = tokio::select! {
+            biased;
+            r = tokio::time::timeout(spec.timeout, execution) => r,
+            () = poll_cancellation(cancellation.as_ref()) => {
+                // Same termination path as a timeout: kill the whole tree, then
+                // reap within a grace window so the child cannot linger.
+                if let Some(pid) = child.id() {
+                    let _ = kill_tree(pid);
                 }
-                Err(_) => {
-                    // The direct child is killed; inherited descendants are not an
-                    // OS sandbox. Never accept incomplete output as verification.
-                    child.start_kill()?;
-                    let status = tokio::time::timeout(Duration::from_secs(1), child.wait())
-                        .await
-                        .ok()
-                        .transpose()?;
-                    (status, String::new(), String::new(), true, true)
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+                return Err(VerificationError::from(VerificationFailure::Cancelled { label }));
+            }
+        };
+        let (status, stdout, stderr, timed_out, output_truncated) = match outcome {
+            Ok(result) => {
+                let (status, (stdout, out_cut), (stderr, err_cut)) = result?;
+                (Some(status), stdout, stderr, false, out_cut || err_cut)
+            }
+            Err(_) => {
+                // Terminate the whole tree, not just the direct child. The
+                // direct child is the root of a process group on unix; on
+                // Windows taskkill /T walks the child tree. Never accept
+                // incomplete output as verification.
+                if let Some(pid) = child.id() {
+                    let _ = kill_tree(pid);
                 }
-            };
+                let status = tokio::time::timeout(Duration::from_secs(1), child.wait())
+                    .await
+                    .ok()
+                    .transpose()?;
+                (status, String::new(), String::new(), true, true)
+            }
+        };
 
         Ok(ProcessResult {
             exit_code: status.and_then(|status| status.code()),
@@ -259,6 +719,54 @@ where
     Ok((String::from_utf8_lossy(&output).into_owned(), truncated))
 }
 
+/// Poll the shared flag every ~20 ms. Not an `async` notification primitive,
+/// but sufficient for the process-tree kill deadline and cheap relative to the
+/// child we are supervising.
+async fn poll_cancellation(token: Option<&CancellationToken>) {
+    let Some(token) = token else {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    };
+    while !token.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// Cleanup for a child this pipeline already spawned, on the cancel/timeout path.
+// It stays a raw spawn rather than going through `run_scoped_command` on purpose:
+// ADR-0014 decision 5 keeps process-group termination and `PATH` resolution out
+// of the policy engine, and routing the cleanup through policy would let a
+// refusal leave the child running — defeating the cancellation guarantee. The
+// program is fixed (`taskkill`, a Windows system tool) and the pid comes from
+// our own child, so neither is attacker-chosen.
+#[cfg(windows)]
+fn kill_tree(pid: u32) -> std::io::Result<()> {
+    let output = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "taskkill failed to terminate the process tree",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn kill_tree(pid: u32) -> std::io::Result<()> {
+    let result = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn summarize_process(result: &ProcessResult) -> String {
     let mut summary = if result.timed_out {
         "timed out".to_owned()
@@ -284,6 +792,22 @@ fn summarize_process(result: &ProcessResult) -> String {
 mod tests {
     use super::*;
 
+    /// A host-session grant that really admits `program` inside `root`.
+    ///
+    /// ADR-0014 decision 1 closed the "omit the root and no policy runs at all"
+    /// path, so a test that needs a live process has to declare both the root and
+    /// the grant. Keep the program string identical to what `ScopedCommandSpec::new`
+    /// records (`Into<PathBuf>` then `to_string_lossy`) because the allow-list
+    /// compares those strings exactly.
+    fn host_grant(root: &std::path::Path, program: &str) -> Authorization {
+        Authorization::for_workspace(
+            GrantSource::HostSession,
+            root,
+            [PermissionLevel::Execute],
+            [program],
+        )
+    }
+
     #[test]
     #[ignore = "subprocess fixture"]
     #[allow(clippy::zombie_processes)] // Fixture must exit before its pipe-holding child.
@@ -308,20 +832,30 @@ mod tests {
 
     #[tokio::test]
     async fn deadline_includes_inherited_output_pipes() {
-        let spec = CommandSpec::new(
-            std::env::current_exe().expect("test exe"),
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = std::env::current_exe()
+            .expect("test exe")
+            .to_string_lossy()
+            .into_owned();
+        let spec = ScopedCommandSpec::new(
+            &exe,
             [
                 "--exact",
                 "tests::inherited_pipe_helper",
                 "--ignored",
                 "--nocapture",
             ],
-            std::env::current_dir().expect("cwd"),
+            dir.path(),
         )
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(dir.path(), &exe))
         .env("CODEFORGE_PIPE_TEST", "parent")
         .timeout(Duration::from_millis(500));
         let started = Instant::now();
-        let result = VerificationPipeline.run_command(spec).await.expect("run");
+        let result = VerificationPipeline
+            .run_scoped_command(spec)
+            .await
+            .expect("run");
         assert!(result.timed_out);
         assert!(result.output_truncated);
         assert!(!result.success());
@@ -330,25 +864,501 @@ mod tests {
 
     #[tokio::test]
     async fn captures_successful_process() {
-        let spec = CommandSpec::new(
-            "rustc",
-            ["--version"],
-            std::env::current_dir().expect("cwd"),
-        )
-        .timeout(Duration::from_secs(10));
-        let result = VerificationPipeline.run_command(spec).await.expect("run");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = ScopedCommandSpec::new("rustc", ["--version"], dir.path())
+            .with_policy_root(dir.path())
+            .with_authorization(host_grant(dir.path(), "rustc"))
+            .timeout(Duration::from_secs(10));
+        let result = VerificationPipeline
+            .run_scoped_command(spec)
+            .await
+            .expect("run");
         assert!(result.success());
         assert!(result.stdout.contains("rustc"));
     }
 
+    #[test]
+    #[ignore = "environment fixture"]
+    fn environment_fixture() {
+        if let Ok(path) = std::env::var("CODEFORGE_ENV_OUTPUT") {
+            let mut vars = std::env::vars()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>();
+            vars.sort();
+            std::fs::write(path, vars.join("\n")).expect("write env dump");
+        }
+    }
+
+    #[tokio::test]
+    async fn child_environment_is_limited_to_allowlist_and_explicit_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = temp.path().join("env.txt");
+        let output_value = output.to_string_lossy().into_owned();
+        let mut expected = inherited_environment_allowlist()
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>();
+        expected.push(format!("CODEFORGE_ENV_OUTPUT={output_value}"));
+        expected.sort();
+
+        let exe = std::env::current_exe()
+            .expect("test exe")
+            .to_string_lossy()
+            .into_owned();
+        let spec = ScopedCommandSpec::new(
+            &exe,
+            [
+                "--exact",
+                "tests::environment_fixture",
+                "--ignored",
+                "--nocapture",
+            ],
+            temp.path(),
+        )
+        .with_policy_root(temp.path())
+        .with_authorization(host_grant(temp.path(), &exe))
+        .env("CODEFORGE_ENV_OUTPUT", output_value)
+        .timeout(Duration::from_secs(10));
+        let result = VerificationPipeline
+            .run_scoped_command(spec)
+            .await
+            .expect("run");
+        assert!(result.success(), "{}", result.stderr);
+
+        let raw = std::fs::read_to_string(&output).expect("env dump");
+        let mut actual = raw.lines().map(str::to_owned).collect::<Vec<_>>();
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
     #[tokio::test]
     async fn reports_missing_executable_as_unavailable() {
-        let spec = CommandSpec::new(
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = ScopedCommandSpec::new(
             "codeforge-executable-that-does-not-exist",
             std::iter::empty::<&str>(),
-            std::env::current_dir().expect("cwd"),
-        );
-        let result = VerificationPipeline.run_optional(Some(spec)).await;
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(
+            dir.path(),
+            "codeforge-executable-that-does-not-exist",
+        ));
+        let result = VerificationPipeline.run_optional_detailed(Some(spec)).await;
         assert_eq!(result.status, VerificationStatus::Unavailable);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("unavailable"),
+            "a program that cannot start must not be reported as a policy refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_root_default_denies_execution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = ScopedCommandSpec::new("cargo", std::iter::empty::<&str>(), dir.path())
+            .with_policy_root(dir.path())
+            .with_authorization(Authorization::empty());
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
+            other => panic!("expected denied, got {other:?}"),
+        };
+        assert_eq!(
+            error, "CF_POLICY_DENIED",
+            "an ungranted level must be refused as a level denial"
+        );
+    }
+
+    /// Criterion A-3 at the real spawn boundary: the allow-list admits exactly
+    /// the programs the host named, and nothing else reaches `Command::spawn`.
+    #[tokio::test]
+    async fn trusted_grant_admits_listed_program_and_refuses_others() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+        let authorization = Authorization::for_workspace(
+            GrantSource::HostSession,
+            dir.path(),
+            [PermissionLevel::Execute],
+            [rustc.clone()],
+        );
+        let pipeline = VerificationPipeline;
+        let allowed = ScopedCommandSpec::new(&rustc, ["--version"], dir.path())
+            .with_policy_root(dir.path())
+            .with_authorization(authorization.clone());
+        let result = pipeline
+            .run_scoped_command(allowed)
+            .await
+            .expect("allow-listed program must actually run");
+        assert_eq!(
+            result.exit_code,
+            Some(0),
+            "listed program output: {}",
+            result.stdout
+        );
+
+        let refused = ScopedCommandSpec::new(
+            "codeforge-executable-that-does-not-exist",
+            std::iter::empty::<&str>(),
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(authorization);
+        let error = match pipeline.run_scoped_command(refused).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
+            other => panic!("expected off-list denial, got {other:?}"),
+        };
+        assert_eq!(
+            error, "CF_POLICY_COMMAND_DENIED",
+            "an off-list program must be refused by the allow-list, not by the level"
+        );
+    }
+
+    /// ADR-0014 decision 1: a spec that never declared a policy root is refused
+    /// outright rather than run with the policy engine skipped. The program name
+    /// is deliberately one that cannot start, so a leaked `None`-root branch would
+    /// surface as a spawn/`Unavailable` error instead of the distinct refusal code.
+    #[tokio::test]
+    async fn missing_policy_root_is_refused_not_unchecked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = ScopedCommandSpec::new(
+            "codeforge-executable-that-does-not-exist",
+            std::iter::empty::<&str>(),
+            dir.path(),
+        )
+        .with_authorization(Authorization::for_workspace(
+            GrantSource::HostSession,
+            dir.path(),
+            [PermissionLevel::Execute],
+            ["codeforge-executable-that-does-not-exist"],
+        ));
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
+            other => panic!("expected a root-missing refusal, got {other:?}"),
+        };
+        assert_eq!(
+            error, "CF_POLICY_ROOT_MISSING",
+            "an unbound spec must be refused with its own code, not run unchecked"
+        );
+    }
+
+    /// ADR-0014 decision 2: the working directory is checked against the resolved
+    /// policy root, and a root spelled plainly still admits a canonicalized cwd.
+    #[tokio::test]
+    async fn cwd_outside_the_policy_root_is_refused() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let root = parent.path().join("ws");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+
+        // cwd = the parent directory, which exists but is outside the root.
+        let escaping = ScopedCommandSpec::new(
+            "codeforge-executable-that-does-not-exist",
+            std::iter::empty::<&str>(),
+            parent.path(),
+        )
+        .with_policy_root(&root)
+        .with_authorization(Authorization::for_workspace(
+            GrantSource::HostSession,
+            &root,
+            [PermissionLevel::Execute],
+            ["*"],
+        ));
+        let error = match VerificationPipeline.run_scoped_command(escaping).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
+            other => panic!("expected a path-escape refusal, got {other:?}"),
+        };
+        assert_eq!(
+            error, "CF_PATH_ESCAPE",
+            "a cwd outside the policy root must never reach spawn"
+        );
+
+        // A cwd genuinely inside the root still runs, even though the caller
+        // holds the plain spelling while canonicalize yields the verbatim form.
+        let inside = ScopedCommandSpec::new(
+            std::env::current_exe().expect("test exe"),
+            [
+                "--exact",
+                "tests::environment_fixture",
+                "--ignored",
+                "--nocapture",
+            ],
+            root.canonicalize().expect("canonical root"),
+        )
+        .with_policy_root(&root)
+        .with_authorization(host_grant(
+            &root,
+            &std::env::current_exe().expect("test exe").to_string_lossy(),
+        ));
+        let result = VerificationPipeline
+            .run_scoped_command(inside)
+            .await
+            .expect("a canonical cwd inside a plainly-spelled root is allowed");
+        assert!(result.success(), "{}", result.stderr);
+    }
+
+    /// Criterion A-1: a repository config that grants itself `Execute` and lists
+    /// a program must still be refused, because repository policy is a
+    /// restriction layer only.
+    #[tokio::test]
+    async fn repository_policy_cannot_authorize_its_own_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
+        std::fs::write(
+            dir.path().join(".codeforge").join("policy.toml"),
+            "allowed_programs = [\"cargo\"]\n\n[permissions]\nexecute = true\n",
+        )
+        .expect("policy");
+        let spec = ScopedCommandSpec::new("cargo", std::iter::empty::<&str>(), dir.path())
+            .with_policy_root(dir.path())
+            .with_authorization(Authorization::empty());
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
+            other => panic!("expected self-grant refusal, got {other:?}"),
+        };
+        assert_eq!(error, "CF_POLICY_DENIED");
+    }
+
+    /// Criterion A-5: the repository may narrow a trusted grant but never widen it.
+    #[tokio::test]
+    async fn repository_allowlist_narrows_a_trusted_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".codeforge")).expect("mkdir");
+        std::fs::write(
+            dir.path().join(".codeforge").join("policy.toml"),
+            "allowed_programs = [\"cargo\"]\n",
+        )
+        .expect("policy");
+        let authorization = Authorization::for_workspace(
+            GrantSource::HostSession,
+            dir.path(),
+            [PermissionLevel::Execute],
+            ["*"],
+        );
+        let refused = ScopedCommandSpec::new(
+            "codeforge-executable-that-does-not-exist",
+            std::iter::empty::<&str>(),
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(authorization);
+        let error = match VerificationPipeline.run_scoped_command(refused).await {
+            Err(e) => match e.failure() {
+                Some(VerificationFailure::Denied { code, .. }) => code.clone(),
+                other => panic!("expected denial, got {other:?}"),
+            },
+            other => panic!("expected repository narrowing, got {other:?}"),
+        };
+        assert_eq!(error, "CF_POLICY_COMMAND_DENIED");
+    }
+
+    #[test]
+    #[ignore = "tree-kill fixture"]
+    #[allow(clippy::zombie_processes)] // Fixture tree is killed by the timeout under test.
+    fn tree_kill_fixture() {
+        match std::env::var("CODEFORGE_TREE_ROLE").as_deref() {
+            Ok("leaf") => {
+                let pidfile = std::env::var("CODEFORGE_PIDFILE").expect("pidfile");
+                std::process::Command::new(std::env::current_exe().expect("test exe"))
+                    .args([
+                        "--exact",
+                        "tests::tree_kill_fixture",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env("CODEFORGE_TREE_ROLE", "grandchild")
+                    .env("CODEFORGE_PIDFILE", pidfile)
+                    .spawn()
+                    .expect("grandchild");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            Ok("grandchild") => {
+                let pidfile = std::env::var("CODEFORGE_PIDFILE").expect("pidfile");
+                std::fs::write(pidfile, std::process::id().to_string()).expect("pidfile");
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_token_short_circuits_spawn() {
+        let token = CancellationToken::new();
+        token.cancel();
+        // Deliberately an unbound spec: the token must win before the ADR-0014
+        // root refusal, otherwise "cancelled" is indistinguishable from "denied".
+        let spec = ScopedCommandSpec::new(
+            "rustc",
+            ["--version"],
+            std::env::current_dir().expect("cwd"),
+        )
+        .with_cancellation(token);
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
+            Err(err) => err,
+            Ok(result) => panic!("expected cancellation before spawn, got {result:?}"),
+        };
+        assert!(matches!(
+            error.failure(),
+            Some(crate::VerificationFailure::Cancelled { .. })
+        ));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let check = VerificationPipeline
+            .run_optional_detailed(Some(
+                ScopedCommandSpec::new("rustc", ["--version"], dir.path())
+                    .with_policy_root(dir.path())
+                    .with_authorization(host_grant(dir.path(), "rustc"))
+                    .with_cancellation(CancellationToken::new()),
+            ))
+            .await;
+        assert_eq!(check.reason, None, "an uncancelled token is a normal run");
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_child_and_marks_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = CancellationToken::new();
+        #[cfg(windows)]
+        let spec = ScopedCommandSpec::new(
+            "powershell",
+            ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
+            dir.path(),
+        )
+        .label("sleepy-child")
+        .timeout(Duration::from_secs(60))
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(dir.path(), "powershell"))
+        .with_cancellation(token.clone());
+        #[cfg(unix)]
+        let spec = ScopedCommandSpec::new("sh", ["-c", "sleep 30"], dir.path())
+            .label("sleepy-child")
+            .timeout(Duration::from_secs(60))
+            .with_policy_root(dir.path())
+            .with_authorization(host_grant(dir.path(), "sh"))
+            .with_cancellation(token.clone());
+
+        let killer = {
+            let token = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                token.cancel();
+            })
+        };
+        let started = Instant::now();
+        let error = match VerificationPipeline.run_scoped_command(spec).await {
+            Err(err) => err,
+            Ok(result) => panic!("expected cancellation to abort child, got {result:?}"),
+        };
+        killer.await.expect("killer task");
+        assert!(matches!(
+            error.failure(),
+            Some(crate::VerificationFailure::Cancelled { .. })
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancellation must not wait for the 60s timeout, took {:?}",
+            started.elapsed()
+        );
+
+        let check = VerificationPipeline
+            .run_optional_detailed(Some(
+                ScopedCommandSpec::new("rustc", ["--version"], dir.path())
+                    .timeout(Duration::from_secs(60))
+                    .with_policy_root(dir.path())
+                    .with_authorization(host_grant(dir.path(), "rustc"))
+                    .with_cancellation(token),
+            ))
+            .await;
+        assert_eq!(check.status, VerificationStatus::Failed);
+        assert_eq!(check.reason.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn timeout_terminates_descendant_process_tree() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let pidfile = temp.path().join("grandchild.pid");
+        let exe = std::env::current_exe()
+            .expect("test exe")
+            .to_string_lossy()
+            .into_owned();
+        let spec = ScopedCommandSpec::new(
+            &exe,
+            [
+                "--exact",
+                "tests::tree_kill_fixture",
+                "--ignored",
+                "--nocapture",
+            ],
+            temp.path(),
+        )
+        .with_policy_root(temp.path())
+        .with_authorization(host_grant(temp.path(), &exe))
+        .env("CODEFORGE_TREE_ROLE", "leaf")
+        .env("CODEFORGE_PIDFILE", pidfile.to_string_lossy().into_owned())
+        .timeout(Duration::from_millis(800));
+        let result = VerificationPipeline
+            .run_scoped_command(spec)
+            .await
+            .expect("run");
+        assert!(result.timed_out);
+        assert!(result.output_truncated);
+        let pid = wait_for_pidfile(&pidfile).await;
+        assert!(
+            wait_until_gone(pid, Duration::from_secs(5)).await,
+            "descendant pid {pid} survived the timeout"
+        );
+    }
+
+    async fn wait_for_pidfile(path: &std::path::Path) -> u32 {
+        for _ in 0..50 {
+            if let Ok(content) = std::fs::read_to_string(path)
+                && let Ok(pid) = content.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("grandchild pidfile never appeared: {}", path.display());
+    }
+
+    async fn wait_until_gone(pid: u32, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if !process_alive(pid) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    fn process_alive(pid: u32) -> bool {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}")])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
 }

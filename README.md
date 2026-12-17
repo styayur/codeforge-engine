@@ -139,18 +139,26 @@ full verification policy. [SARIF](docs/SARIF.md) covers external evidence limits
 
 ## Security model
 
-No account, telemetry, hosted service or model is required. Local tool discovery
+No account, telemetry, hosted service or model is required. Writing files,
+spawning verification commands and publishing are denied by default; they are
+granted only by the host, through session environment or a trusted configuration
+file outside the workspace. A policy file checked into the repository you open
+can tighten those limits and nothing else, so cloning a project never hands it
+your execution authority. Local tool discovery
 may execute version probes. External commands inherit host permissions and
 environment; timeout/output bounds are not an OS sandbox. Reports can contain
 paths, source and tool output, so review them before sharing. GitHub publication
-is explicit through Fleet PR mode. See [Security](docs/SECURITY.md) and
-[vulnerability reporting](SECURITY.md).
+is explicit through Fleet PR mode. See [Security](docs/SECURITY.md),
+[Genesis security model](docs/genesis/SECURITY_MODEL.md) and
+[ADR-0006](docs/genesis/adr/ADR-0006-trusted-authorization-sources.md) for the
+authorization sources, and [vulnerability reporting](SECURITY.md).
 
 ## Engine extensions and development
 
 Reuse native parsers and the existing protocol, process runner and transaction
-boundaries. [Plugins](docs/PLUGINS.md) distinguishes manifest validation from
-actual process isolation; arbitrary manifest installation is not a complete SDK.
+boundaries. [Engine extensions and adapters](docs/PLUGINS.md) explain that adding
+a tool means extending `codeforge-engines`; declaring a tool authorizes nothing by
+itself and there is no arbitrary-plugin SDK.
 [Development](docs/DEVELOPMENT.md) lists CI checks, and
 [Roadmap](docs/ROADMAP.md) separates release gates from future work.
 

@@ -9,7 +9,7 @@ use codeforge_fleet::{
     Doctor, FleetCommand as FleetOperation, FleetConfig, FleetRunOptions, FleetRunner,
 };
 use codeforge_protocol::{
-    Capability, FindingDisposition, Language, Severity, diagnostics_to_sarif,
+    CancellationToken, Capability, FindingDisposition, Language, Severity, diagnostics_to_sarif,
 };
 use serde::Serialize;
 
@@ -411,17 +411,18 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+    let cancellation = spawn_ctrl_c_cancellation();
     let result = match cli.command {
         Command::Scan(args) => scan(args).await,
-        Command::Lint(args) | Command::Review(args) => review(args).await,
+        Command::Lint(args) | Command::Review(args) => review(args, cancellation.clone()).await,
         Command::Beautify(args) => beautify(args).await,
-        Command::Refactor(args) => refactor(args).await,
-        Command::Apply(args) => apply(args).await,
+        Command::Refactor(args) => refactor(args, cancellation.clone()).await,
+        Command::Apply(args) => apply(args, cancellation.clone()).await,
         Command::Undo(args) => undo(args).await,
         Command::History(args) => history(args).await,
-        Command::Optimize(args) => optimize(args).await,
-        Command::Verify(args) => verify(args).await,
-        Command::Benchmark(args) => benchmark(args).await,
+        Command::Optimize(args) => optimize(args, cancellation.clone()).await,
+        Command::Verify(args) => verify(args, cancellation.clone()).await,
+        Command::Benchmark(args) => benchmark(args, cancellation.clone()).await,
         Command::Doctor(args) => doctor(args).await,
         Command::Baseline(args) => baseline(args).await,
         Command::Stats(args) => stats(args).await,
@@ -458,6 +459,29 @@ fn import_sarif(args: ImportSarifArgs) -> Result<()> {
     print_json(&report)
 }
 
+/// Cancel `token` once `signal` completes. The signal source is generic so a
+/// unit test can inject a controlled future instead of a real Ctrl-C (ADR-0023
+/// decision 3): the wiring that matters is "signal fires => token cancelled".
+/// The signal's own value is irrelevant (`ctrl_c()` resolves to a `Result`).
+async fn cancel_token_on<F, T>(token: CancellationToken, signal: F)
+where
+    F: std::future::Future<Output = T>,
+{
+    signal.await;
+    token.cancel();
+}
+
+/// Spawn the real Ctrl-C source for a CLI run. Returns the token the command
+/// handlers must observe; the spawned task cancels it on Ctrl-C (ADR-0023).
+fn spawn_ctrl_c_cancellation() -> CancellationToken {
+    let token = CancellationToken::new();
+    let signal_token = token.clone();
+    tokio::spawn(async move {
+        cancel_token_on(signal_token, tokio::signal::ctrl_c()).await;
+    });
+    token
+}
+
 async fn codeql(args: CodeqlArgs) -> Result<()> {
     let report = codeforge_core::external::analyze_codeql(
         &args.program,
@@ -483,7 +507,11 @@ async fn impact(args: ImpactArgs) -> Result<()> {
 
 fn exit_code_for(error: &anyhow::Error) -> u8 {
     let message = error.to_string().to_ascii_lowercase();
-    if message.contains("configuration") || message.contains("fleet.toml") {
+    if message.contains("was cancelled") || message.contains("cancelled") {
+        // A user interruption is distinct from a verification failure (2): the
+        // operation was stopped on purpose, not because it failed (ADR-0023).
+        7
+    } else if message.contains("configuration") || message.contains("fleet.toml") {
         3
     } else if message.contains("verification") {
         2
@@ -552,14 +580,19 @@ async fn scan(args: CommonArgs) -> Result<()> {
     Ok(())
 }
 
-async fn review(args: CommonArgs) -> Result<()> {
+async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
     let report = if args.include_fixtures {
         engine
-            .review_including_non_production(review_options(&args))
+            .review_including_non_production_with_cancellation(
+                review_options(&args),
+                cancellation.clone(),
+            )
             .await?
     } else {
-        engine.review(review_options(&args)).await?
+        engine
+            .review_with_cancellation(review_options(&args), cancellation.clone())
+            .await?
     };
     let diagnostics = filter_diagnostics(report.diagnostics, &args.engines);
     if args.queue {
@@ -693,9 +726,11 @@ fn review_queue(
     Ok(())
 }
 
-async fn refactor(args: CommonArgs) -> Result<()> {
+async fn refactor(args: CommonArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
-    let report = engine.review(review_options(&args)).await?;
+    let report = engine
+        .review_with_cancellation(review_options(&args), cancellation)
+        .await?;
     let diagnostics = filter_diagnostics(report.diagnostics, &args.engines)
         .into_iter()
         .filter(|diagnostic| !diagnostic.fixes.is_empty())
@@ -727,17 +762,20 @@ async fn refactor(args: CommonArgs) -> Result<()> {
     Ok(())
 }
 
-async fn apply(args: ApplyArgs) -> Result<()> {
+async fn apply(args: ApplyArgs, cancellation: CancellationToken) -> Result<()> {
     if args.force && !args.apply {
         anyhow::bail!("--force requires --apply");
     }
     let engine = open(&args.path)?;
     let report = engine
-        .review(ReviewOptions {
-            languages: Vec::new(),
-            changed_only: false,
-            include_external: args.external,
-        })
+        .review_with_cancellation(
+            ReviewOptions {
+                languages: Vec::new(),
+                changed_only: false,
+                include_external: args.external,
+            },
+            cancellation.clone(),
+        )
         .await?;
     let matches = report
         .diagnostics
@@ -816,7 +854,12 @@ async fn apply(args: ApplyArgs) -> Result<()> {
         diagnostic.rule_id,
         diagnostic.file.display()
     );
-    let transaction = engine.apply_preview(&preview.preview, title, args.force)?;
+    let transaction = engine.apply_preview_with_cancellation(
+        &preview.preview,
+        title,
+        args.force,
+        cancellation,
+    )?;
     if args.json {
         print_json(&serde_json::json!({
             "diagnostic": diagnostic,
@@ -900,9 +943,9 @@ fn print_patch(patch: &codeforge_protocol::Patch) {
     }
 }
 
-async fn optimize(args: CommonArgs) -> Result<()> {
+async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
-    let report = engine.optimize().await?;
+    let report = engine.optimize_with_cancellation(cancellation).await?;
     if args.json {
         print_json(&report)?;
     } else {
@@ -934,9 +977,9 @@ async fn optimize(args: CommonArgs) -> Result<()> {
     Ok(())
 }
 
-async fn verify(args: CommonArgs) -> Result<()> {
+async fn verify(args: CommonArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
-    let result = engine.verify(true).await?;
+    let result = engine.verify_with_cancellation(true, cancellation).await?;
     if args.json {
         print_json(&result)?;
     } else {
@@ -949,9 +992,11 @@ async fn verify(args: CommonArgs) -> Result<()> {
     Ok(())
 }
 
-async fn benchmark(args: BenchmarkArgs) -> Result<()> {
+async fn benchmark(args: BenchmarkArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
-    let snapshot = engine.benchmark(args.samples).await?;
+    let snapshot = engine
+        .benchmark_with_cancellation(args.samples, cancellation)
+        .await?;
     if args.json {
         print_json(&snapshot)?;
     } else {
@@ -1714,4 +1759,58 @@ impl SeverityLabel for codeforge_protocol::Diagnostic {
             Severity::Hint => "hint",
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ADR-0023 decision 3: the signal source is injectable, so the wiring
+    // "signal fires => token cancelled" is pinned without a real Ctrl-C.
+    #[tokio::test]
+    async fn a_fired_signal_cancels_the_token() {
+        let token = CancellationToken::new();
+        // A signal that resolves right away stands in for a fired Ctrl-C.
+        cancel_token_on(token.clone(), async { Ok::<(), ()>(()) }).await;
+        assert!(
+            token.is_cancelled(),
+            "a completed signal must cancel the token"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unfired_signal_leaves_the_token_running() {
+        let token = CancellationToken::new();
+        let pending = std::future::pending::<()>();
+        // A signal that never fires must not cancel; bound it so the test ends.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(20), {
+            cancel_token_on(token.clone(), pending)
+        })
+        .await;
+        assert!(!token.is_cancelled(), "no signal means no cancellation");
+    }
+
+    // ADR-0023 decision 2: a user interruption is distinct from a verification
+    // failure, so the cancelled branch must precede the "verification" branch.
+    #[test]
+    fn a_cancelled_operation_maps_to_its_own_exit_code() {
+        let cancelled = anyhow::anyhow!("verification build was cancelled before completion");
+        assert_eq!(
+            exit_code_for(&cancelled),
+            7,
+            "a cancellation must not be reported as a verification failure (2)"
+        );
+        let verification_failure = anyhow::anyhow!("verification failed: tests did not pass");
+        assert_eq!(exit_code_for(&verification_failure), 2);
+    }
+
+    // NOTE: "a fired token cancels an in-flight verify" is deliberately not
+    // tested here. The token is only consulted where the pipeline spawns real
+    // work (`run_command` checks it before each spawn); an empty workspace has
+    // no files and no configured verifier, so `verify_with_cancellation`
+    // honestly returns `syntax: Passed` ("0 source files parsed") rather than a
+    // cancellation. That cancellation behavior is proven at its own layer
+    // (`codeforge-verification` `pre_cancelled_token_short_circuits_spawn`,
+    // `codeforge-mcp` `stdio_cancellation`); the CLI's own contribution is the
+    // signal->token wiring above plus the exit-code mapping, both pinned here.
 }

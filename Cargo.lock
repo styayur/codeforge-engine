@@ -509,7 +509,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codeforge-baseline"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "chrono",
  "codeforge-protocol",
@@ -523,21 +523,22 @@ dependencies = [
 
 [[package]]
 name = "codeforge-benchmark"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "chrono",
+ "codeforge-engines",
+ "codeforge-git",
  "codeforge-protocol",
  "codeforge-verification",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
 name = "codeforge-cli"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -556,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-core"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "async-trait",
  "codeforge-benchmark",
@@ -582,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-desktop"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "codeforge-baseline",
  "codeforge-core",
@@ -601,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-diagnostics"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "codeforge-protocol",
  "serde",
@@ -610,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-engines"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "async-trait",
  "codeforge-protocol",
@@ -635,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-fleet"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -661,56 +662,78 @@ dependencies = [
 
 [[package]]
 name = "codeforge-git"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "codeforge-protocol",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
+]
+
+[[package]]
+name = "codeforge-mcp"
+version = "2.0.0-rc.4"
+dependencies = [
+ "codeforge-core",
+ "codeforge-engines",
+ "codeforge-git",
+ "codeforge-protocol",
+ "codeforge-transform",
+ "codeforge-verification",
+ "codeforge-workspace",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "toml 1.1.6+spec-1.1.0",
+ "uuid",
 ]
 
 [[package]]
 name = "codeforge-plugin"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "codeforge-protocol",
  "semver",
  "serde",
  "thiserror 2.0.21",
  "toml 1.1.6+spec-1.1.0",
- "tracing",
 ]
 
 [[package]]
 name = "codeforge-protocol"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "time",
+ "toml 1.1.6+spec-1.1.0",
  "uuid",
 ]
 
 [[package]]
 name = "codeforge-scheduler"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
 [[package]]
 name = "codeforge-transform"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "chrono",
  "codeforge-protocol",
+ "codeforge-workspace",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -723,27 +746,26 @@ dependencies = [
 
 [[package]]
 name = "codeforge-verification"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "codeforge-protocol",
- "serde",
+ "libc",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
 name = "codeforge-workspace"
-version = "1.1.1"
+version = "2.0.0-rc.4"
 dependencies = [
  "codeforge-protocol",
  "ignore",
- "serde",
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -972,7 +994,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4421,7 +4443,6 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "futures-util",
  "pin-project-lite",
  "tokio",
 ]

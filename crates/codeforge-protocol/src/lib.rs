@@ -14,6 +14,45 @@ use uuid::Uuid;
 
 pub type Result<T, E = ProtocolError> = std::result::Result<T, E>;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
+    pub priority: i32,
+    pub status: TaskStatus,
+    pub submitted_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+    TimedOut,
+}
+
+pub mod path;
+pub mod policy;
+pub mod spawn;
+
+pub use cancellation::CancellationToken;
+
+mod cancellation;
+mod timestamp;
+
+pub use timestamp::{Timestamp, TimestampParseError};
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
     #[error("unsupported language: {0}")]
@@ -849,6 +888,15 @@ impl VerificationCheck {
             command: None,
         }
     }
+
+    pub fn skipped(message: impl Into<String>) -> Self {
+        Self {
+            status: VerificationStatus::Skipped,
+            message: Some(message.into()),
+            duration_ms: None,
+            command: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -879,11 +927,28 @@ impl Default for VerificationResult {
 }
 
 impl VerificationResult {
+    /// Whether this result satisfies the implicit apply gate.
+    ///
+    /// Syntax, build and tests are required: each must be `Passed`, or
+    /// explicitly `Skipped` by an operator who consciously declined the check.
+    /// `NotRun` and `Unavailable` never satisfy a required slot. The optional
+    /// slots (typecheck, fuzz, differential, equivalence, benchmark) only veto
+    /// on `Failed`.
     pub fn accepted(&self) -> bool {
         self.syntax.status == VerificationStatus::Passed
-            && self.build.status != VerificationStatus::Failed
-            && self.tests.status != VerificationStatus::Failed
+            && matches!(
+                self.build.status,
+                VerificationStatus::Passed | VerificationStatus::Skipped
+            )
+            && matches!(
+                self.tests.status,
+                VerificationStatus::Passed | VerificationStatus::Skipped
+            )
+            && self.typecheck.status != VerificationStatus::Failed
+            && self.fuzz.status != VerificationStatus::Failed
+            && self.differential.status != VerificationStatus::Failed
             && self.equivalence.status != VerificationStatus::Failed
+            && self.benchmark.status != VerificationStatus::Failed
     }
 
     pub fn evidence_level(&self) -> EvidenceLevel {
@@ -901,8 +966,238 @@ impl VerificationResult {
             EvidenceLevel::Unverified
         }
     }
+
+    /// Every evidence category as its own entry, with the verification slot that
+    /// produced it.
+    ///
+    /// [`Self::evidence_level`] folds all of these into one label by precedence,
+    /// which ADR-0005 decision 1 forbids for any reported conclusion: it turns an
+    /// unverified run into `Compiled`. This method never folds — a slot feeding a
+    /// category gets its own entry, and categories no slot produces are listed
+    /// with the reason they are absent, so a consumer can see what was *not*
+    /// verified instead of inferring it.
+    pub fn categories(&self) -> Vec<CategoryEvidence> {
+        DetailedVerificationResult::from(self.clone()).categories()
+    }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailedVerificationCheck {
+    pub status: VerificationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// Exit code of the executed command. `None` when no process ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Stable outcome token binding the check to an execution: `timeout`,
+    /// `unavailable`, `denied`, or `cancelled`. `None` for a plain run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl DetailedVerificationCheck {
+    pub fn not_run() -> Self {
+        Self {
+            status: VerificationStatus::NotRun,
+            message: None,
+            duration_ms: None,
+            command: None,
+            exit_code: None,
+            reason: None,
+        }
+    }
+
+    pub fn passed(message: impl Into<String>, duration_ms: u128) -> Self {
+        Self {
+            status: VerificationStatus::Passed,
+            message: Some(message.into()),
+            duration_ms: Some(duration_ms),
+            command: None,
+            exit_code: Some(0),
+            reason: None,
+        }
+    }
+
+    pub fn failed(message: impl Into<String>, duration_ms: u128) -> Self {
+        Self {
+            status: VerificationStatus::Failed,
+            message: Some(message.into()),
+            duration_ms: Some(duration_ms),
+            command: None,
+            exit_code: None,
+            reason: None,
+        }
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: VerificationStatus::Unavailable,
+            message: Some(message.into()),
+            duration_ms: None,
+            command: None,
+            exit_code: None,
+            reason: Some("unavailable".to_owned()),
+        }
+    }
+
+    pub fn skipped(message: impl Into<String>) -> Self {
+        Self {
+            status: VerificationStatus::Skipped,
+            message: Some(message.into()),
+            duration_ms: None,
+            command: None,
+            exit_code: None,
+            reason: Some("skipped".to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailedVerificationResult {
+    pub syntax: DetailedVerificationCheck,
+    pub typecheck: DetailedVerificationCheck,
+    pub build: DetailedVerificationCheck,
+    pub tests: DetailedVerificationCheck,
+    pub fuzz: DetailedVerificationCheck,
+    pub differential: DetailedVerificationCheck,
+    pub equivalence: DetailedVerificationCheck,
+    pub benchmark: DetailedVerificationCheck,
+}
+
+impl Default for DetailedVerificationResult {
+    fn default() -> Self {
+        Self {
+            syntax: DetailedVerificationCheck::not_run(),
+            typecheck: DetailedVerificationCheck::not_run(),
+            build: DetailedVerificationCheck::not_run(),
+            tests: DetailedVerificationCheck::not_run(),
+            fuzz: DetailedVerificationCheck::not_run(),
+            differential: DetailedVerificationCheck::not_run(),
+            equivalence: DetailedVerificationCheck::not_run(),
+            benchmark: DetailedVerificationCheck::not_run(),
+        }
+    }
+}
+
+impl DetailedVerificationResult {
+    pub fn accepted(&self) -> bool {
+        VerificationResult::from(self.clone()).accepted()
+    }
+    pub fn evidence_level(&self) -> EvidenceLevel {
+        VerificationResult::from(self.clone()).evidence_level()
+    }
+    pub fn categories(&self) -> Vec<CategoryEvidence> {
+        let mut entries = Vec::with_capacity(EvidenceCategory::ALL.len() + 2);
+        let mut from_slot =
+            |category: EvidenceCategory, slot: &str, check: &DetailedVerificationCheck| {
+                entries.push(CategoryEvidence {
+                    category,
+                    slot: Some(slot.to_owned()),
+                    status: check.status,
+                    reason: check.reason.clone(),
+                });
+            };
+        from_slot(EvidenceCategory::StaticAnalysis, "syntax", &self.syntax);
+        from_slot(
+            EvidenceCategory::StaticAnalysis,
+            "typecheck",
+            &self.typecheck,
+        );
+        from_slot(EvidenceCategory::StaticAnalysis, "fuzz", &self.fuzz);
+        from_slot(EvidenceCategory::CompilerVerified, "build", &self.build);
+        from_slot(EvidenceCategory::TestVerified, "tests", &self.tests);
+        from_slot(
+            EvidenceCategory::DifferentialVerified,
+            "differential",
+            &self.differential,
+        );
+        from_slot(
+            EvidenceCategory::EquivalenceVerified,
+            "equivalence",
+            &self.equivalence,
+        );
+        from_slot(
+            EvidenceCategory::BenchmarkEvidence,
+            "benchmark",
+            &self.benchmark,
+        );
+        entries.push(CategoryEvidence::unproduced(
+            EvidenceCategory::Heuristic,
+            "no verification slot produces heuristic evidence; heuristic provenance \
+             is reported by the analysis tools that produced it",
+        ));
+        if !entries
+            .iter()
+            .any(|entry| entry.status == VerificationStatus::Passed)
+        {
+            entries.push(CategoryEvidence::unproduced(
+                EvidenceCategory::Unverified,
+                "no verification slot reported a pass",
+            ));
+        }
+        entries
+    }
+}
+
+impl From<VerificationCheck> for DetailedVerificationCheck {
+    fn from(value: VerificationCheck) -> Self {
+        Self {
+            status: value.status,
+            message: value.message,
+            duration_ms: value.duration_ms,
+            command: value.command,
+            reason: match value.status {
+                VerificationStatus::Skipped => Some("skipped".into()),
+                VerificationStatus::Unavailable => Some("unavailable".into()),
+                _ => None,
+            },
+            exit_code: None,
+        }
+    }
+}
+impl From<VerificationResult> for DetailedVerificationResult {
+    fn from(value: VerificationResult) -> Self {
+        Self {
+            syntax: value.syntax.into(),
+            typecheck: value.typecheck.into(),
+            build: value.build.into(),
+            tests: value.tests.into(),
+            fuzz: value.fuzz.into(),
+            differential: value.differential.into(),
+            equivalence: value.equivalence.into(),
+            benchmark: value.benchmark.into(),
+        }
+    }
+}
+
+impl From<DetailedVerificationCheck> for VerificationCheck {
+    fn from(value: DetailedVerificationCheck) -> Self {
+        Self {
+            status: value.status,
+            message: value.message,
+            duration_ms: value.duration_ms,
+            command: value.command,
+        }
+    }
+}
+impl From<DetailedVerificationResult> for VerificationResult {
+    fn from(value: DetailedVerificationResult) -> Self {
+        Self {
+            syntax: value.syntax.into(),
+            typecheck: value.typecheck.into(),
+            build: value.build.into(),
+            tests: value.tests.into(),
+            fuzz: value.fuzz.into(),
+            differential: value.differential.into(),
+            equivalence: value.equivalence.into(),
+            benchmark: value.benchmark.into(),
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationEvidence {
     pub syntax: VerificationStatus,
@@ -947,6 +1242,12 @@ impl VerificationEvidence {
     }
 }
 
+/// A single folded label, kept only for existing consumers.
+///
+/// [`VerificationResult::evidence_level`] picks one of these by precedence, which
+/// reports an unverified run as `Compiled`. ADR-0005 decision 1 forbids that as a
+/// reported conclusion and ADR-0010 decision 1 keeps the type but removes it as
+/// the export's measure: report [`VerificationResult::categories`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EvidenceLevel {
@@ -956,6 +1257,66 @@ pub enum EvidenceLevel {
     Compiled,
     Heuristic,
     Unverified,
+}
+
+/// The evidence categories of ADR-0005 decision 1. They are never folded into one
+/// another, ranked against each other, or substituted for one another:
+/// `BenchmarkEvidence` says nothing about correctness and correctness says nothing
+/// about benchmarks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceCategory {
+    Heuristic,
+    StaticAnalysis,
+    CompilerVerified,
+    TestVerified,
+    DifferentialVerified,
+    EquivalenceVerified,
+    BenchmarkEvidence,
+    Unverified,
+}
+
+impl EvidenceCategory {
+    /// Every category in a fixed order, so that a report can list the full set and
+    /// name the categories that are missing instead of omitting them.
+    pub const ALL: [EvidenceCategory; 8] = [
+        EvidenceCategory::Heuristic,
+        EvidenceCategory::StaticAnalysis,
+        EvidenceCategory::CompilerVerified,
+        EvidenceCategory::TestVerified,
+        EvidenceCategory::DifferentialVerified,
+        EvidenceCategory::EquivalenceVerified,
+        EvidenceCategory::BenchmarkEvidence,
+        EvidenceCategory::Unverified,
+    ];
+}
+
+/// One evidence category as produced by one verification slot, or explicitly
+/// marked as not produced by any slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryEvidence {
+    pub category: EvidenceCategory,
+    /// The slot that produced this entry. `None` when no slot produces the
+    /// category, in which case `reason` says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    pub status: VerificationStatus,
+    /// Why the entry carries this status: the execution reason token
+    /// (`timeout`/`unavailable`/`denied`/`cancelled`) when a slot produced it, or
+    /// the absence explanation when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl CategoryEvidence {
+    fn unproduced(category: EvidenceCategory, reason: impl Into<String>) -> Self {
+        Self {
+            category,
+            slot: None,
+            status: VerificationStatus::NotRun,
+            reason: Some(reason.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1062,34 +1423,6 @@ const fn default_sample_count() -> usize {
 
 fn default_timestamp() -> DateTime<Utc> {
     Utc::now()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskRecord {
-    pub id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<Language>,
-    pub priority: i32,
-    pub status: TaskStatus,
-    pub submitted_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Queued,
-    Running,
-    Completed,
-    Cancelled,
-    Failed,
-    TimedOut,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1539,6 +1872,34 @@ pub struct TransactionRecord {
     pub benchmarks: Vec<BenchmarkResult>,
     pub files: Vec<TransactionFile>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredTransactionRecord {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub title: String,
+    pub patch: Patch,
+    pub verification: VerificationResult,
+    pub benchmarks: Vec<BenchmarkResult>,
+    pub files: Vec<TransactionFile>,
+    /// SHA-256 over the canonical JSON of this record with `integrity` unset.
+    /// Present on records written after the integrity gate landed; legacy
+    /// records without it are accepted but not verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
+}
+impl From<StoredTransactionRecord> for TransactionRecord {
+    fn from(value: StoredTransactionRecord) -> Self {
+        Self {
+            id: value.id,
+            created_at: value.created_at,
+            title: value.title,
+            patch: value.patch,
+            verification: value.verification,
+            benchmarks: value.benchmarks,
+            files: value.files,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionFile {
@@ -1981,6 +2342,278 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timestamp_json_keeps_utc_and_grouped_fractional_precision() {
+        for (input, expected) in [
+            ("2026-12-16T12:34:56Z", "2026-12-16T12:34:56Z"),
+            ("2026-12-16T12:34:56.000000000Z", "2026-12-16T12:34:56Z"),
+            ("2026-12-16T12:34:56.1Z", "2026-12-16T12:34:56.100Z"),
+            ("2026-12-16T12:34:56.120000Z", "2026-12-16T12:34:56.120Z"),
+            ("2026-12-16T12:34:56.1234Z", "2026-12-16T12:34:56.123400Z"),
+            ("2026-12-16T12:34:56.123456Z", "2026-12-16T12:34:56.123456Z"),
+            (
+                "2026-12-16T12:34:56.1234567Z",
+                "2026-12-16T12:34:56.123456700Z",
+            ),
+            (
+                "2026-12-16T12:34:56.123456789Z",
+                "2026-12-16T12:34:56.123456789Z",
+            ),
+            (
+                "2026-12-16T12:34:56.000000001Z",
+                "2026-12-16T12:34:56.000000001Z",
+            ),
+            ("2026-12-16T12:34:56+00:00", "2026-12-16T12:34:56Z"),
+            ("2026-12-16T20:34:56+08:00", "2026-12-16T12:34:56Z"),
+            ("2026-12-16T07:34:56-05:00", "2026-12-16T12:34:56Z"),
+            ("2026-12-17T00:34:56+12:00", "2026-12-16T12:34:56Z"),
+            ("2016-12-31T23:59:60Z", "2016-12-31T23:59:60Z"),
+            ("2016-12-31T23:59:60.123000Z", "2016-12-31T23:59:60.123Z"),
+            ("-0001-01-01T00:00:00Z", "-0001-01-01T00:00:00Z"),
+            ("+10000-01-01T00:00:00Z", "+10000-01-01T00:00:00Z"),
+        ] {
+            let snapshot: ToolchainSnapshot = serde_json::from_value(serde_json::json!({
+                "captured_at": input, "entries": [],
+            }))
+            .expect("timestamp");
+            let value = serde_json::to_value(snapshot).expect("serialize");
+            assert_eq!(value["captured_at"], expected, "input: {input}");
+        }
+        for input in [
+            "not-a-date",
+            "2026-13-16T12:34:56Z",
+            "2026-12-16T12:34:56",
+            "2026-12-16T12:34:56+25:00",
+        ] {
+            assert!(
+                serde_json::from_value::<ToolchainSnapshot>(serde_json::json!({
+                    "captured_at": input, "entries": [],
+                }))
+                .is_err(),
+                "input: {input}"
+            );
+        }
+        for value in [
+            serde_json::json!({"entries": []}),
+            serde_json::json!({"captured_at": null, "entries": []}),
+        ] {
+            assert!(serde_json::from_value::<ToolchainSnapshot>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn baseline_timestamp_options_and_utc_normalization_are_stable() {
+        let mut value = serde_json::json!({
+            "fingerprint": "fixed", "rule_id": "TEST", "path": "src/main.rs",
+            "disposition": "accepted", "first_seen": "2026-12-16T20:34:56.12+08:00",
+        });
+        for last_reviewed in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("2026-12-16T07:34:56.1234-05:00")),
+        ] {
+            if let Some(timestamp) = last_reviewed {
+                value["last_reviewed"] = timestamp;
+            } else {
+                value
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("last_reviewed");
+            }
+            let entry: BaselineEntry = serde_json::from_value(value.clone()).expect("entry");
+            let baseline = BaselineFile {
+                schema_version: 1,
+                codeforge_version: "2.0.0-rc.4".to_owned(),
+                entries: vec![entry.clone()],
+            };
+            let wire = serde_json::to_value(baseline).expect("serialize");
+            assert_eq!(wire["entries"][0]["first_seen"], "2026-12-16T12:34:56.120Z");
+            if entry.last_reviewed.is_some() {
+                assert_eq!(
+                    wire["entries"][0]["last_reviewed"],
+                    "2026-12-16T12:34:56.123400Z"
+                );
+            } else {
+                assert!(wire["entries"][0].get("last_reviewed").is_none());
+            }
+        }
+        for field in ["first_seen", "last_reviewed"] {
+            let mut invalid = value.clone();
+            invalid[field] = serde_json::json!("invalid timestamp");
+            assert!(serde_json::from_value::<BaselineEntry>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn benchmark_timestamp_default_is_for_absence_not_null() {
+        let timing = TimingSummary::from_samples("ms", vec![1.0]);
+        let mut value = serde_json::json!({
+            "metric": "elapsed", "before": timing, "after": timing,
+            "delta_percent": 0.0, "environment": {},
+        });
+        let before = Utc::now();
+        let result: BenchmarkResult = serde_json::from_value(value.clone()).expect("default");
+        let after = Utc::now();
+        assert!((before..=after).contains(&result.timestamp));
+        value["timestamp"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<BenchmarkResult>(value.clone()).is_err());
+        value["timestamp"] = serde_json::json!("2026-12-16T20:34:56.1234567+08:00");
+        let result: BenchmarkResult = serde_json::from_value(value).expect("timestamp");
+        assert_eq!(
+            serde_json::to_value(result).expect("serialize")["timestamp"],
+            "2026-12-16T12:34:56.123456700Z"
+        );
+    }
+
+    #[test]
+    fn diagnostic_and_fleet_timestamps_share_json_but_not_cli_utc_spelling() {
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-12-16T20:34:56.1234+08:00")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        let diagnostic = Diagnostic::new(
+            "test",
+            Language::Rust,
+            "TEST",
+            Severity::Warning,
+            DiagnosticCategory::Correctness,
+            Confidence::High,
+            PathBuf::from("src/main.rs"),
+            SourceRange::new(0, 1, 1, 1, 1, 2).expect("range"),
+            "fixture",
+        );
+        let mut value = serde_json::to_value(diagnostic).expect("serialize");
+        assert!(value.get("reviewed_at").is_none());
+        value["reviewed_at"] = serde_json::Value::Null;
+        let diagnostic: Diagnostic = serde_json::from_value(value.clone()).expect("null review");
+        assert!(diagnostic.reviewed_at.is_none());
+        value["reviewed_at"] = serde_json::json!("2026-12-16T20:34:56.1234+08:00");
+        let diagnostic: Diagnostic = serde_json::from_value(value).expect("reviewed");
+        assert_eq!(
+            serde_json::to_value(diagnostic).expect("serialize")["reviewed_at"],
+            "2026-12-16T12:34:56.123400Z"
+        );
+        let mut fleet = FleetRunSummary::from_repositories(
+            "fixed",
+            "fixture",
+            timestamp,
+            PathBuf::from("report"),
+            Vec::new(),
+        );
+        fleet.finished_at = timestamp;
+        let value = serde_json::to_value(fleet).expect("serialize");
+        assert_eq!(value["started_at"], "2026-12-16T12:34:56.123400Z");
+        assert_eq!(value["finished_at"], "2026-12-16T12:34:56.123400Z");
+        assert_eq!(timestamp.to_rfc3339(), "2026-12-16T12:34:56.123400+00:00");
+    }
+
+    #[test]
+    fn verification_categories_list_every_category_with_status() {
+        let categories = VerificationResult::default().categories();
+        for expected in EvidenceCategory::ALL {
+            assert!(
+                categories.iter().any(|entry| entry.category == expected),
+                "category {expected:?} must be listed even when nothing produced it"
+            );
+        }
+        let slot_entries = categories
+            .iter()
+            .filter(|entry| entry.slot.is_some())
+            .count();
+        assert_eq!(
+            slot_entries, 8,
+            "every verification slot contributes its own entry, unfolded"
+        );
+        let unproduced: Vec<&CategoryEvidence> = categories
+            .iter()
+            .filter(|entry| entry.slot.is_none())
+            .collect();
+        assert_eq!(
+            unproduced
+                .iter()
+                .map(|entry| entry.category)
+                .collect::<Vec<_>>(),
+            vec![EvidenceCategory::Heuristic, EvidenceCategory::Unverified],
+            "only Heuristic and Unverified have no verification slot"
+        );
+        for entry in unproduced {
+            assert_eq!(entry.status, VerificationStatus::NotRun);
+            assert!(
+                entry.reason.is_some(),
+                "an absent category must say why instead of being omitted"
+            );
+        }
+    }
+
+    #[test]
+    fn categories_keep_slots_separate_where_evidence_level_folds_them() {
+        let result = VerificationResult {
+            build: VerificationCheck::passed("cargo check", 12),
+            ..VerificationResult::default()
+        };
+        assert_eq!(
+            result.evidence_level(),
+            EvidenceLevel::Compiled,
+            "the folded label still exists for existing consumers"
+        );
+        let categories = result.categories();
+        let by_slot = |slot: &str| {
+            categories
+                .iter()
+                .find(|entry| entry.slot.as_deref() == Some(slot))
+                .unwrap_or_else(|| panic!("missing slot {slot}"))
+        };
+        assert_eq!(
+            by_slot("build").category,
+            EvidenceCategory::CompilerVerified
+        );
+        assert_eq!(by_slot("build").status, VerificationStatus::Passed);
+        assert_eq!(
+            by_slot("tests").category,
+            EvidenceCategory::TestVerified,
+            "the absent category is listed rather than omitted"
+        );
+        assert_eq!(
+            by_slot("tests").status,
+            VerificationStatus::NotRun,
+            "a passed build must not be read as a passed test suite"
+        );
+        assert!(
+            !categories
+                .iter()
+                .any(|entry| entry.category == EvidenceCategory::Unverified),
+            "Unverified is listed only when no slot passed, never alongside a pass"
+        );
+    }
+
+    #[test]
+    fn category_evidence_serialises_with_stable_wire_names() {
+        let result = VerificationResult {
+            syntax: VerificationCheck::passed("tree-sitter", 3),
+            ..VerificationResult::default()
+        };
+        let wire = serde_json::to_value(result.categories()).expect("serialize");
+        let entries = wire.as_array().expect("array");
+        let syntax = entries
+            .iter()
+            .find(|entry| entry["slot"] == serde_json::json!("syntax"))
+            .expect("syntax entry");
+        assert_eq!(syntax["category"], serde_json::json!("static_analysis"));
+        assert_eq!(syntax["status"], serde_json::json!("passed"));
+        assert!(
+            syntax.get("reason").is_none(),
+            "a plain run carries no execution reason"
+        );
+        let benchmark = entries
+            .iter()
+            .find(|entry| entry["category"] == serde_json::json!("benchmark_evidence"))
+            .expect("benchmark entry");
+        assert_eq!(benchmark["status"], serde_json::json!("not_run"));
+        assert_eq!(
+            benchmark["category"],
+            serde_json::json!("benchmark_evidence")
+        );
+    }
+
+    #[test]
     fn language_detection_handles_common_extensions() {
         assert_eq!(Language::from_extension("py"), Some(Language::Python));
         assert_eq!(Language::from_extension("tsx"), Some(Language::TypeScript));
@@ -2111,5 +2744,37 @@ mod tests {
         assert_eq!(summary.finding_status, FindingStatus::Findings);
         assert_eq!(summary.source_findings, 3);
         assert_eq!(summary.tool_gaps.len(), 1);
+    }
+
+    #[test]
+    fn accepted_requires_positive_evidence_for_required_slots() {
+        let mut result = VerificationResult::default();
+        assert!(!result.accepted(), "all NotRun must not be accepted");
+
+        result.syntax = VerificationCheck::passed("ok", 1);
+        assert!(
+            !result.accepted(),
+            "NotRun build/tests must not satisfy required slots"
+        );
+
+        result.build = VerificationCheck::unavailable("no cargo");
+        result.tests = VerificationCheck::skipped("no tests");
+        assert!(
+            !result.accepted(),
+            "Unavailable build must not satisfy the gate"
+        );
+
+        result.build = VerificationCheck::skipped("operator declined build");
+        result.tests = VerificationCheck::skipped("operator declined tests");
+        assert!(
+            result.accepted(),
+            "explicit Skipped required slots plus passed syntax are accepted"
+        );
+
+        result.tests = VerificationCheck::passed("all tests pass", 42);
+        assert!(result.accepted());
+
+        result.equivalence = VerificationCheck::failed("not equivalent", 1);
+        assert!(!result.accepted(), "Failed optional slot vetoes the gate");
     }
 }

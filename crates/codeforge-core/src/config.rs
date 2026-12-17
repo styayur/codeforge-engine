@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use codeforge_verification::CommandSpec;
+use codeforge_verification::ScopedCommandSpec;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -40,16 +40,40 @@ impl CodeForgeConfig {
         toml::from_str(&content).map_err(|source| ConfigError::Parse { path, source })
     }
 
-    pub fn command(&self, root: &Path, id: &str) -> Option<CommandSpec> {
-        self.commands.get(id).map(|command| {
-            let cwd = if command.cwd.is_absolute() {
-                command.cwd.clone()
-            } else {
-                root.join(&command.cwd)
-            };
-            CommandSpec::new(&command.program, command.args.iter().cloned(), cwd)
-                .label(id)
-                .timeout(Duration::from_secs(command.timeout_secs.max(1)))
+    pub fn command(&self, root: &Path, id: &str) -> Option<codeforge_verification::CommandSpec> {
+        self.scoped_command(root, id).map(Into::into)
+    }
+    pub fn scoped_command(&self, root: &Path, id: &str) -> Option<ScopedCommandSpec> {
+        self.commands.get(id).and_then(|command| {
+            // `.codeforge.toml` ships with the repository being analyzed and is
+            // untrusted: an absolute or parent-relative cwd could direct a run
+            // outside the workspace, so such entries are ignored. A path-shaped
+            // program is ignored for the same reason in reverse — it would point
+            // the run at repository content (or at a tree above the workspace)
+            // instead of a host-installed tool. Bare names stay allowed because
+            // the spawn resolves them from `PATH` and the policy gate then matches
+            // them against the trusted allow-list, which only the host controls.
+            // Commands that get through are still bound to the repository policy
+            // layer so the spawn path re-checks Execute authorization and the
+            // program allow-list.
+            if command.cwd.is_absolute()
+                || command
+                    .cwd
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return None;
+            }
+            if command.program.contains('/') || command.program.contains('\\') {
+                return None;
+            }
+            let cwd = root.join(&command.cwd);
+            Some(
+                ScopedCommandSpec::new(&command.program, command.args.iter().cloned(), cwd)
+                    .label(id)
+                    .with_policy_root(root.to_path_buf())
+                    .timeout(Duration::from_secs(command.timeout_secs.max(1))),
+            )
         })
     }
 }
@@ -76,5 +100,70 @@ impl From<std::io::Error> for ConfigError {
             path: PathBuf::from(".codeforge.toml"),
             source,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(cwd: &str) -> CommandConfig {
+        CommandConfig {
+            program: "example".to_owned(),
+            args: Vec::new(),
+            cwd: PathBuf::from(cwd),
+            timeout_secs: 10,
+        }
+    }
+
+    #[test]
+    fn ignores_absolute_and_parent_relative_cwd() {
+        let absolute = if cfg!(windows) { "C:\\tmp" } else { "/tmp" };
+        let config = CodeForgeConfig {
+            commands: BTreeMap::from([
+                ("absolute".to_owned(), entry(absolute)),
+                ("parent".to_owned(), entry("../..")),
+                ("inside".to_owned(), entry("src")),
+            ]),
+        };
+        let root = Path::new("/workspace");
+        assert!(config.scoped_command(root, "absolute").is_none());
+        assert!(config.scoped_command(root, "parent").is_none());
+
+        let spec = config.scoped_command(root, "inside").expect("inside cwd");
+        assert_eq!(spec.cwd, root.join("src"));
+    }
+
+    #[test]
+    fn ignores_repository_designated_program_paths() {
+        let with_program = |program: &str| CommandConfig {
+            program: program.to_owned(),
+            args: Vec::new(),
+            cwd: PathBuf::from("."),
+            timeout_secs: 10,
+        };
+        let config = CodeForgeConfig {
+            commands: BTreeMap::from([
+                ("relative".to_owned(), with_program("./planted-tool")),
+                ("windows".to_owned(), with_program(".\\planted-tool.exe")),
+                ("escaped".to_owned(), with_program("../outside-tool")),
+                ("absolute".to_owned(), with_program("/usr/local/bin/tool")),
+                ("bare".to_owned(), with_program("cargo")),
+            ]),
+        };
+        let root = Path::new("/workspace");
+        for id in ["relative", "windows", "escaped", "absolute"] {
+            assert!(
+                config.scoped_command(root, id).is_none(),
+                "{id}: a path-shaped program must not reach a ScopedCommandSpec"
+            );
+        }
+
+        let spec = config.scoped_command(root, "bare").expect("bare program");
+        assert_eq!(
+            spec.policy_root(),
+            Some(root),
+            "even a bare name is bound to the workspace policy root"
+        );
     }
 }

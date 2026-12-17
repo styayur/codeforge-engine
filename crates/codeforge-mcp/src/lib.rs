@@ -1,0 +1,476 @@
+//! CodeForge MCP: a newline-delimited JSON-RPC 2.0 stdio server exposing the
+//! CodeForge tool surface to external AI agents.
+
+mod envelope;
+pub mod jsonrpc;
+mod ledger;
+mod policy;
+mod registry;
+pub mod tools;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use codeforge_protocol::CancellationToken;
+use serde_json::{Value, json};
+
+use crate::jsonrpc::{Request, error, success};
+use crate::tools::McpServer;
+
+/// The only protocol revision this server names. It is a *legacy* revision
+/// (`2025-11-25` and earlier use an `initialize` handshake); `server/discover`
+/// and per-request `_meta` versioning belong to modern revisions and are not
+/// implemented. See `docs/genesis/adr/ADR-0008-mcp-protocol-version-support.md`.
+pub const PROTOCOL_VERSION: &str = "2024-11-05";
+pub const SERVER_NAME: &str = "codeforge-mcp";
+
+/// Cancellations remembered for a request that has not registered its token yet.
+const MAX_CANCEL_TOMBSTONES: usize = 128;
+
+pub use jsonrpc::{run_stdio, run_stream};
+
+pub struct Server {
+    tools: McpServer,
+    inflight: Arc<Mutex<HashMap<Value, CancellationToken>>>,
+    cancelled: Arc<Mutex<(HashSet<Value>, VecDeque<Value>)>>,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Server {
+    pub fn new() -> Self {
+        Self {
+            tools: McpServer::new(),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            cancelled: Arc::new(Mutex::new((HashSet::new(), VecDeque::new()))),
+        }
+    }
+
+    pub async fn handle(&self, request: Request) -> Option<Value> {
+        match request.method.as_str() {
+            "notifications/cancelled" => {
+                self.cancel_notification(&request);
+                None
+            }
+            "notifications/initialized" => None,
+            _ if request.is_notification() => {
+                // Every other method must answer, so an id-less message cannot be
+                // served. Running a write whose result nobody can read would be
+                // worse than ignoring it, and JSON-RPC says to ignore it.
+                None
+            }
+            "initialize" => Some(self.initialize(request)),
+            "ping" => Some(success(request.id.unwrap_or(Value::Null), json!({}))),
+            "tools/list" => Some(self.tools_list(request)),
+            "tools/call" => Some(self.tools_call(request).await),
+            _ => Some(error(
+                request.id.unwrap_or(Value::Null),
+                -32601,
+                "Method not found",
+                None,
+            )),
+        }
+    }
+
+    fn cancel_notification(&self, request: &Request) {
+        // CN-01 transport hook: `notifications/cancelled` carries the request id
+        // we must abort. Tools that observe the token will see `is_cancelled`
+        // flip; those that do not are unaffected.
+        let Some(id) = request
+            .params
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|params| params.get("requestId"))
+            .filter(|id| !id.is_null())
+            .cloned()
+        else {
+            return;
+        };
+        let token = self
+            .inflight
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&id));
+        match token {
+            Some(token) => token.cancel(),
+            // Either the request has not started, in which case the tombstone
+            // aborts it at registration, or it already finished, in which case
+            // the tombstone is inert until it ages out.
+            None => self.remember_cancellation(&id),
+        }
+    }
+
+    fn remember_cancellation(&self, id: &Value) {
+        let Ok(mut guard) = self.cancelled.lock() else {
+            return;
+        };
+        if !guard.0.insert(id.clone()) {
+            return;
+        }
+        guard.1.push_back(id.clone());
+        while guard.1.len() > MAX_CANCEL_TOMBSTONES {
+            if let Some(stale) = guard.1.pop_front() {
+                guard.0.remove(&stale);
+            }
+        }
+    }
+
+    fn take_cancellation(&self, id: &Value) -> bool {
+        let Ok(mut guard) = self.cancelled.lock() else {
+            return false;
+        };
+        if !guard.0.remove(id) {
+            return false;
+        }
+        if let Some(position) = guard.1.iter().position(|entry| entry == id) {
+            guard.1.remove(position);
+        }
+        true
+    }
+
+    /// Publishes a token under `id` before honouring any pending cancellation so
+    /// neither message order can strand a running request.
+    fn register(&self, id: &Value) -> CancellationToken {
+        let token = CancellationToken::new();
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.insert(id.clone(), token.clone());
+        }
+        if self.take_cancellation(id) {
+            token.cancel();
+        }
+        token
+    }
+
+    fn unregister(&self, id: &Value) {
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.remove(id);
+        }
+    }
+
+    fn initialize(&self, request: Request) -> Value {
+        let id = request.id.unwrap_or(Value::Null);
+        let params = request
+            .params
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let client_info = params.get("clientInfo").cloned().unwrap_or(Value::Null);
+        success(
+            id,
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": { "tools": { "listChanged": true } },
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "title": "CodeForge MCP",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "_meta": { "client_info": client_info },
+            }),
+        )
+    }
+
+    fn tools_list(&self, request: Request) -> Value {
+        let id = request.id.unwrap_or(Value::Null);
+        let tools = registry::tool_definitions()
+            .iter()
+            .map(|definition| definition.to_json())
+            .collect::<Vec<_>>();
+        success(
+            id,
+            json!({
+                "resultType": "complete",
+                "ttlMs": 60_000,
+                // The list is static and caller-independent, so it carries no
+                // per-caller data; `public` is the only accurate scope value.
+                "cacheScope": "public",
+                "tools": tools,
+            }),
+        )
+    }
+
+    async fn tools_call(&self, request: Request) -> Value {
+        let id = request.id.clone().unwrap_or(Value::Null);
+        let Some(params) = request.params.as_ref().and_then(Value::as_object) else {
+            return error(
+                id,
+                -32602,
+                "Invalid params",
+                Some(json!({"expected": ["name", "arguments"]})),
+            );
+        };
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return error(
+                id,
+                -32602,
+                "Invalid params",
+                Some(json!({"expected": "name"})),
+            );
+        };
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let request_id = params
+            .get("_meta")
+            .and_then(|meta| meta.get("request_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        let token = self.register(&id);
+        let started = std::time::Instant::now();
+        let outcome = self
+            .tools
+            .handle_tool_with_context(name, &arguments, Some(token.clone()), Some(&request_id))
+            .await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        self.unregister(&id);
+
+        let (text, is_error) = match outcome {
+            Ok((data, capability, warnings, truncated, evidence)) => (
+                envelope::success(
+                    &request_id,
+                    name,
+                    data,
+                    capability,
+                    warnings,
+                    truncated,
+                    evidence,
+                ),
+                false,
+            ),
+            Err(tool_error) => (envelope::failure(&request_id, name, tool_error), true),
+        };
+
+        success(
+            id,
+            json!({
+                "resultType": "complete",
+                "_meta": {
+                    "request_id": request_id,
+                    "duration_ms": duration_ms,
+                },
+                "content": [ { "type": "text", "text": serde_json::to_string(&text).unwrap_or_else(|_| "{}".to_owned()) } ],
+                "isError": is_error,
+            }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cancel(id: Value) -> Request {
+        Request {
+            id: None,
+            method: "notifications/cancelled".to_owned(),
+            params: Some(json!({ "requestId": id, "reason": "user aborted" })),
+        }
+    }
+
+    fn initialize_declaring(version: Option<&str>) -> Request {
+        let mut params = json!({
+            "clientInfo": { "name": "compat-probe", "version": "0" }
+        });
+        if let Some(version) = version {
+            params["protocolVersion"] = json!(version);
+        }
+        Request {
+            id: Some(json!(1)),
+            method: "initialize".to_owned(),
+            params: Some(params),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_notification_fires_registered_token() {
+        // CN-01 transport: an inflight request registered under `id` must be
+        // cancelled when a `notifications/cancelled` for the same id arrives.
+        let server = Server::new();
+        let id = json!(42);
+        let token = server.register(&id);
+        assert!(!token.is_cancelled());
+        server.handle(cancel(id.clone())).await;
+        assert!(token.is_cancelled(), "notification must cancel the token");
+        assert!(
+            server
+                .inflight
+                .lock()
+                .expect("inflight lock")
+                .get(&id)
+                .is_none(),
+            "notification must drop the entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_earlier_than_registration_is_not_lost() {
+        // The transport queues a request on a permit, so a client that aborts
+        // immediately can cancel an id that has not registered a token yet. The
+        // tombstone must hand that request an already-fired token.
+        let server = Server::new();
+        let id = json!("queued-1");
+        assert!(server.handle(cancel(id.clone())).await.is_none());
+        let token = server.register(&id);
+        assert!(
+            token.is_cancelled(),
+            "a cancellation that arrived first must still abort the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_without_an_id_cancels_nothing() {
+        let server = Server::new();
+        let id = json!(7);
+        let token = server.register(&id);
+        server
+            .handle(Request {
+                id: None,
+                method: "notifications/cancelled".to_owned(),
+                params: Some(json!({ "requestId": Value::Null })),
+            })
+            .await;
+        assert!(
+            !token.is_cancelled(),
+            "a null requestId must not address a real request"
+        );
+        server.handle(cancel(json!(null))).await;
+        assert!(!server.register(&json!(99)).is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn request_only_methods_arriving_as_notifications_are_ignored() {
+        // No id means no answer is possible, so nothing that writes or spends a
+        // budget may run; only the notification methods are served that way.
+        let server = Server::new();
+        for method in [
+            "initialize",
+            "ping",
+            "tools/list",
+            "tools/call",
+            "unknown/method",
+        ] {
+            let request = Request {
+                id: None,
+                method: method.to_owned(),
+                params: Some(json!({ "name": "change_apply", "arguments": {} })),
+            };
+            assert!(
+                server.handle(request).await.is_none(),
+                "{method} as a notification must not produce a response"
+            );
+        }
+        assert!(
+            server
+                .handle(Request {
+                    id: None,
+                    method: "notifications/initialized".to_owned(),
+                    params: None,
+                })
+                .await
+                .is_none()
+        );
+    }
+
+    /// ADR-0008 decision 2: this is a legacy-only server, so the legacy revision
+    /// semantics apply -- it names the revision it supports and lets the client
+    /// decide whether to continue. Answering `-32022` here would instead make a
+    /// probing client classify the server as modern and stop falling back.
+    #[tokio::test]
+    async fn initialize_names_the_single_supported_revision_for_every_client_version() {
+        let server = Server::new();
+        for declared in [
+            Some(PROTOCOL_VERSION),
+            Some("2025-06-18"),
+            Some("2025-11-25"),
+            Some("2026-07-28"),
+            Some("1900-01-01"),
+            None,
+        ] {
+            let response = server
+                .handle(initialize_declaring(declared))
+                .await
+                .expect("initialize must be answered");
+            assert!(
+                response.get("error").is_none(),
+                "a client-declared version must not produce a protocol error, got {response}"
+            );
+            assert_eq!(
+                response["result"]["protocolVersion"],
+                json!(PROTOCOL_VERSION),
+                "the supported revision is the only one this server names"
+            );
+        }
+    }
+
+    /// ADR-0008 decision 4: the era determination is what makes a dual-era client
+    /// fall back to `initialize`. The spec treats a *recognised modern* error as
+    /// "modern server, retry instead of falling back" and everything else as
+    /// "legacy server", so this `-32601` is load-bearing. Implementing
+    /// `server/discover` flips the classification, hence this test has to be
+    /// rewritten deliberately rather than drifting.
+    #[tokio::test]
+    async fn an_unimplemented_server_discover_keeps_clients_on_the_legacy_path() {
+        let server = Server::new();
+        let response = server
+            .handle(Request {
+                id: Some(json!(7)),
+                method: "server/discover".to_owned(),
+                params: Some(json!({
+                    "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+                })),
+            })
+            .await
+            .expect("an unknown method must still be answered");
+        assert_eq!(
+            response["error"]["code"],
+            json!(-32601),
+            "a recognised modern error would make probing clients treat this server as modern"
+        );
+    }
+
+    /// A strict client deserialises `cacheScope` as an enum, so an out-of-set
+    /// value fails the whole `tools/list` response rather than one field. This
+    /// pins conformance to PROTOCOL_DESIGN §2.2 (`public`/`private` only); the
+    /// server previously emitted `"session"`, which no client accepts.
+    #[tokio::test]
+    async fn tools_list_carries_a_spec_valid_cache_scope() {
+        let server = Server::new();
+        let response = server
+            .handle(Request {
+                id: Some(json!(2)),
+                method: "tools/list".to_owned(),
+                params: Some(json!({})),
+            })
+            .await
+            .expect("tools/list must be answered");
+        let result = &response["result"];
+        assert_eq!(result["resultType"], json!("complete"));
+        assert!(
+            matches!(
+                result["cacheScope"].as_str(),
+                Some("public") | Some("private")
+            ),
+            "cacheScope must be one of the two spec values, got {}",
+            result["cacheScope"]
+        );
+        assert!(
+            result["ttlMs"].as_u64().is_some(),
+            "ttlMs must be an unsigned integer, got {}",
+            result["ttlMs"]
+        );
+        assert!(
+            result["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the advertised tool list must not be empty"
+        );
+    }
+}

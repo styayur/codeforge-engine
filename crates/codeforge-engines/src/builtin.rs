@@ -879,29 +879,40 @@ fn go_rule(source: &str, node: Node<'_>) -> Option<Finding> {
     match node.kind() {
         "call_expression" if text.starts_with("strings.Index(") => {
             let parent = node.parent()?;
-            let parent_text = node_text(source, parent);
-            if parent.kind() == "binary_expression" && (parent_text.contains(">= 0") || parent_text.contains(">=0")) {
-                let args = text
-                    .strip_prefix("strings.Index(")?
-                    .strip_suffix(')')?;
-                Some(Finding {
-                    rule_id: "GO-PERFORMANCE-001".to_owned(),
-                    severity: Severity::Info,
-                    category: DiagnosticCategory::Performance,
-                    confidence: Confidence::High,
-                    message: "Use strings.Contains for substring presence".to_owned(),
-                    explanation: "`strings.Index(s, sub) >= 0` computes an index that is not otherwise used.".to_owned(),
-                    start_byte: parent.start_byte(),
-                    end_byte: parent.end_byte(),
-                    fix: Some(FixSpec {
-                        replacement: format!("strings.Contains({args})"),
-                        safe: true,
-                        title: "Use strings.Contains".to_owned(),
-                    }),
-                })
-            } else {
-                None
+            if parent.kind() != "binary_expression" {
+                return None;
             }
+            let operator = node_text(source, parent.child_by_field_name("operator")?);
+            if operator.trim() != ">=" {
+                return None;
+            }
+            let left = parent.child_by_field_name("left")?;
+            if left.kind() != "call_expression" || !node_text(source, left).starts_with("strings.Index(") {
+                return None;
+            }
+            // Only the exact presence check rewrites safely. A threshold like
+            // `>= 0x10` compares a real index and must not be flattened.
+            if node_text(source, parent.child_by_field_name("right")?).trim() != "0" {
+                return None;
+            }
+            let args = text
+                .strip_prefix("strings.Index(")?
+                .strip_suffix(')')?;
+            Some(Finding {
+                rule_id: "GO-PERFORMANCE-001".to_owned(),
+                severity: Severity::Info,
+                category: DiagnosticCategory::Performance,
+                confidence: Confidence::High,
+                message: "Use strings.Contains for substring presence".to_owned(),
+                explanation: "`strings.Index(s, sub) >= 0` computes an index that is not otherwise used.".to_owned(),
+                start_byte: parent.start_byte(),
+                end_byte: parent.end_byte(),
+                fix: Some(FixSpec {
+                    replacement: format!("strings.Contains({args})"),
+                    safe: true,
+                    title: "Use strings.Contains".to_owned(),
+                }),
+            })
         }
         "call_expression" if text.starts_with("panic(") => Some(Finding {
             rule_id: "GO-RUNTIME-001".to_owned(),
@@ -1062,5 +1073,43 @@ mod tests {
         assert!(!finding.safe_fix_available);
         assert_eq!(finding.confidence, Confidence::Medium);
         assert_eq!(finding.fixes[0].edits[0].replacement, "items.is_empty()");
+    }
+
+    #[test]
+    fn go_presence_check_rewrites_exact_zero_comparison() {
+        let source =
+            "package p\n\nfunc check(s string) bool {\n\treturn strings.Index(s, \"x\") >= 0\n}\n";
+        let findings = analyze_source("go-builtin", Language::Go, Path::new("example.go"), source);
+        let findings: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "GO-PERFORMANCE-001")
+            .collect();
+        assert_eq!(findings.len(), 1);
+        let finding = findings[0];
+        assert!(
+            finding.safe_fix_available,
+            "exact `>= 0` presence checks are safely rewritten"
+        );
+        assert_eq!(
+            finding.fixes[0].edits[0].replacement,
+            "strings.Contains(s, \"x\")"
+        );
+    }
+
+    #[test]
+    fn go_presence_check_does_not_rewrite_index_threshold() {
+        for source in [
+            "package p\n\nfunc check(s string) bool {\n\treturn strings.Index(s, \"x\") >= 0x10\n}\n",
+            "package p\n\nfunc check(s string) bool {\n\treturn strings.Index(s, \"x\") > -1\n}\n",
+            "package p\n\nfunc check(s string) int {\n\treturn strings.Index(s, \"x\")\n}\n",
+            "package p\n\nfunc check(s string) bool {\n\treturn 0 <= strings.Index(s, \"x\")\n}\n",
+        ] {
+            let findings =
+                analyze_source("go-builtin", Language::Go, Path::new("example.go"), source);
+            assert!(
+                !findings.iter().any(|f| f.rule_id == "GO-PERFORMANCE-001"),
+                "{source}"
+            );
+        }
     }
 }

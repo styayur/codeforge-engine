@@ -2,7 +2,9 @@
 name = "codeforge-fleet"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Repository fleet orchestration for CodeForge Engine"
 repository.workspace = true
 

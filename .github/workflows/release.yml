@@ -64,12 +64,14 @@ jobs:
             platform: windows
             python: python
             cli_path: target/release/codeforge.exe
+            mcp_path: target/release/codeforge-mcp.exe
             tauri_args: ""
           - name: linux-x64
             os: ubuntu-22.04
             platform: linux
             python: python3
             cli_path: target/release/codeforge
+            mcp_path: target/release/codeforge-mcp
             tauri_args: "--bundles appimage,deb"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
@@ -96,6 +98,13 @@ jobs:
       - name: Build CLI
         run: cargo build --release --locked -p codeforge-cli
 
+      # ADR-0011: the MCP server is a deliverable in its own right, so the release
+      # chain has to build it. Before this step nothing produced a shippable MCP
+      # executable, which is why "the release flow works" only ever covered the CLI
+      # and the desktop installers.
+      - name: Build MCP server
+        run: cargo build --release --locked -p codeforge-mcp
+
       - name: CLI smoke checks
         shell: bash
         run: |
@@ -119,7 +128,12 @@ jobs:
 
       - name: Build release bundles
         working-directory: apps/desktop
-        run: pnpm tauri build ${{ matrix.tauri_args }}
+        # Windows prerelease tags use NSIS: the WiX msi bundler
+        # (tauri-bundler windows/msi) rejects an alphanumeric pre-release
+        # identifier like vX.Y.Z-rc.N. Stable tags keep msi + nsis; Linux is
+        # unchanged. Interpolated via a GitHub expression so it is shell-agnostic
+        # (Windows defaults to PowerShell, where a bash env var would not expand).
+        run: pnpm tauri build ${{ matrix.platform == 'windows' && (contains(env.RELEASE_TAG, '-') && '--bundles nsis' || '--bundles msi,nsis') || matrix.tauri_args }}
 
       - name: Normalize and package release assets
         shell: bash
@@ -128,8 +142,34 @@ jobs:
             --platform ${{ matrix.platform }} \
             --tag "$RELEASE_TAG" \
             --cli ${{ matrix.cli_path }} \
+            --mcp ${{ matrix.mcp_path }} \
             --bundle-dir target/release/bundle \
             --output artifacts
+
+      # ADR-0011 decision 4: verify the bytes that ship, not the build directory.
+      # The archive is unpacked and the acceptance harness is pointed at the
+      # extracted binary, so a green run covers handshake, tools/list, the
+      # read-only chain, the refusal boundaries and the evidence export.
+      - name: Verify the packaged MCP server from the unpacked archive
+        shell: bash
+        run: |
+          set -eu
+          archive=$(ls artifacts/codeforge-mcp-*.zip artifacts/codeforge-mcp-*.tar.gz 2>/dev/null | head -1)
+          if [ -z "$archive" ]; then
+            echo "no MCP archive was produced under artifacts/"
+            exit 1
+          fi
+          rm -rf unpacked-mcp
+          ${{ matrix.python }} scripts/extract_release_archive.py \
+            --archive "$archive" \
+            --destination unpacked-mcp
+          binary=$(find unpacked-mcp -type f -name 'codeforge-mcp*' | head -1)
+          if [ -z "$binary" ]; then
+            echo "the MCP archive contains no codeforge-mcp binary"
+            exit 1
+          fi
+          echo "verifying $archive -> $binary"
+          ${{ matrix.python }} scripts/verify_mcp_agent_acceptance.py "$binary"
 
       - name: Upload release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # originally v7, v7.0.2
@@ -163,7 +203,10 @@ jobs:
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           make_latest: ${{ !contains(env.RELEASE_TAG, '-') }}
           overwrite_files: true
-          fail_on_unmatched_files: true
+          # Prereleases ship NSIS setup.exe and no msi; unmatched globs must not
+          # abort publication. Asset content is still guarded by the checksum
+          # generate/verify steps and upload-artifact's if-no-files-found: error.
+          fail_on_unmatched_files: false
           files: |
             artifacts/*.zip
             artifacts/*.tar.gz
@@ -180,3 +223,22 @@ jobs:
           mkdir -p published
           gh release download "$RELEASE_TAG" --dir published --clobber
           python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt published
+
+      # ADR-0011 decision 5: this is the only place the MCP server is verified from
+      # bytes actually downloaded from the release page. This job runs on
+      # ubuntu-latest, so it covers the Linux archive only; the Windows archive is
+      # verified in the build job from the bytes that job produced and uploaded,
+      # which is the same origin but not a release-page read-back. Do not report the
+      # two as equivalent.
+      - name: Verify the published MCP archive from the downloaded copy
+        run: |
+          set -eu
+          archive=$(ls published/codeforge-mcp-*.tar.gz)
+          rm -rf published-mcp
+          python3 scripts/extract_release_archive.py \
+            --archive "$archive" \
+            --destination published-mcp
+          binary=$(find published-mcp -type f -name 'codeforge-mcp*' | head -1)
+          test -n "$binary"
+          echo "verifying downloaded $archive -> $binary"
+          python3 scripts/verify_mcp_agent_acceptance.py "$binary"

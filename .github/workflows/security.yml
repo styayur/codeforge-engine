@@ -6,6 +6,11 @@ on:
   pull_request:
   schedule:
     - cron: "17 4 * * 1"
+  # The push trigger above matches `main` only, and a `pull_request` run audits the
+  # merge ref rather than the branch head, so a feature branch's own lockfile and
+  # deny config are otherwise never checked before merge. This makes the branch head
+  # auditable on demand.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,6 +28,20 @@ jobs:
         run: cargo install cargo-audit --locked
       - name: Audit Rust dependencies
         run: cargo audit
+
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      # Version-pinned: deny.toml is written for the 0.22 schema, and an older
+      # cargo-deny reads the `[advisories]` keys with different meanings.
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+      - name: Check advisory, license, ban and source policy
+        run: cargo deny check
 
   frontend-audit:
     runs-on: ubuntu-latest

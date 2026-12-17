@@ -305,7 +305,7 @@ fn read_source(root: &Path, relative: &Path) -> Result<String, CoreError> {
         ));
     }
     let path = root.join(relative).canonicalize()?;
-    if !path.starts_with(root) {
+    if !codeforge_protocol::path::path_within(root, &path) {
         return Err(CoreError::InvalidProject(
             "context path escapes repository".into(),
         ));

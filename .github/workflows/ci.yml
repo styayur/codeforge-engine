@@ -102,6 +102,119 @@ jobs:
         working-directory: apps/desktop
         run: pnpm tauri build --no-bundle
 
+  # ADR-0011 + the real-toolchain track: ship the MCP server (release build) the
+  # same way a release does, unpack the archive into an independent directory, and
+  # drive the unpacked binary through handshake/tools-list, the server-side
+  # success flow and the real Cargo project flow. A green run here is exactly the
+  # "acceptance from the candidate archive" evidence the release pipeline relies
+  # on, produced on the construction branch without entering any publish step.
+  mcp-archive:
+    name: MCP archive ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            platform: linux
+            python: python3
+            mcp_path: target/release/codeforge-mcp
+          - name: windows-x64
+            os: windows-latest
+            platform: windows
+            python: python
+            mcp_path: target/release/codeforge-mcp.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # originally v2, v2.9.3
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # originally v7, v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Build release MCP server
+        run: cargo build --release --locked -p codeforge-mcp
+
+      - name: Package the MCP archive
+        shell: bash
+        run: |
+          ${{ matrix.python }} scripts/package_release_assets.py \
+            --platform ${{ matrix.platform }} \
+            --tag v0.0.0-ci \
+            --mcp ${{ matrix.mcp_path }} \
+            --output artifacts \
+            --mcp-only
+
+      - name: Verify the unpacked MCP archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(artifacts/codeforge-mcp-*.zip artifacts/codeforge-mcp-*.tar.gz)
+          if [ "${#archives[@]}" -ne 1 ]; then echo "expected exactly one MCP archive under artifacts/"; exit 1; fi
+          archive=${archives[0]}
+          rm -rf unpacked-mcp acceptance
+          ${{ matrix.python }} scripts/extract_release_archive.py --archive "$archive" --destination unpacked-mcp
+          binary=$(find unpacked-mcp -type f -name 'codeforge-mcp*' -print -quit)
+          test -n "$binary"
+          if [ "${{ matrix.platform }}" = linux ]; then
+            test -x "$binary" || { echo "Linux MCP binary is not executable: $binary"; exit 1; }
+          fi
+          mkdir -p acceptance
+          echo "verifying $archive -> $binary"
+          ${{ matrix.python }} -X utf8 scripts/verify_mcp_agent_acceptance.py "$binary" 2>&1 | tee acceptance/agent_acceptance.log
+          ${{ matrix.python }} -X utf8 scripts/verify_server_side_success_flow.py "$binary" 2>&1 | tee acceptance/server_side_success.log
+          ${{ matrix.python }} -X utf8 scripts/verify_real_toolchain_success_flow.py "$binary" --bundle-output acceptance/evidence-bundle.zip 2>&1 | tee acceptance/real_toolchain_success.log
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # originally v7, v7.0.2
+        if: always()
+        with:
+          name: mcp-archive-${{ matrix.name }}
+          path: |
+            artifacts/codeforge-mcp-*.zip
+            artifacts/codeforge-mcp-*.tar.gz
+            acceptance/*.log
+            acceptance/evidence-bundle.zip
+          if-no-files-found: error
+
+  evidence-transfer:
+    name: Evidence transfer ${{ matrix.os }}
+    needs: mcp-archive
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: mcp-archive-*
+          path: transferred
+      - name: Rehash both original evidence bundles without regeneration
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 scripts/verify_transferred_evidence.py \
+            transferred/mcp-archive-linux-x64/acceptance/evidence-bundle.zip \
+            transferred/mcp-archive-windows-x64/acceptance/evidence-bundle.zip \
+            | tee evidence-transfer.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: evidence-transfer-${{ runner.os }}
+          path: evidence-transfer.log
+          if-no-files-found: error
+
   msrv:
     name: Rust 1.90 MSRV
     runs-on: ubuntu-latest

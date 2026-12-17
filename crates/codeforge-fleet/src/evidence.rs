@@ -58,7 +58,20 @@ impl EvidenceWriter {
     }
 
     pub fn write(&self, input: EvidenceInput) -> Result<WrittenEvidence, FleetError> {
-        let report_dir = self.root.join(&input.id);
+        // The id is text, not a validated component: it is built by joining a run id to
+        // a repository name, and that name falls back to the config spelling when the
+        // directory name is not UTF-8. `Path::join` with an absolute argument discards
+        // the report root outright and `..` walks out of it, so the fragment goes
+        // through the shared boundary type before anything is created. A reserved
+        // Windows device name is refused for the same reason: `reports\CON` is a write
+        // to a console, not to a file.
+        let relative = codeforge_protocol::path::RelativePath::parse(Path::new(&input.id))
+            .map_err(|error| path_rejected(&input.id, error))?;
+        let report_dir =
+            codeforge_protocol::path::WorkspacePath::bind_pending(&self.root, &relative)
+                .map_err(|error| path_rejected(&input.id, error))?
+                .absolute()
+                .to_path_buf();
         std::fs::create_dir_all(&report_dir)?;
         let evidence = VerificationEvidence::from_result(&input.after);
         let bundle = EvidenceBundle {
@@ -147,11 +160,25 @@ impl EvidenceWriter {
         }
         let mut reports = std::fs::read_dir(&self.root)?
             .filter_map(Result::ok)
-            .map(|entry| entry.path())
+            // `DirEntry::file_type` reports the entry's own type without
+            // following, so a symlinked directory entry is rejected here. The
+            // later `report.json` probe and `metadata` call both follow symlinks,
+            // which would otherwise let a link inside the evidence root return a
+            // path the root does not really contain (PB-07b read-side).
+            .filter_map(|entry| match entry.file_type() {
+                Ok(file_type) if file_type.is_symlink() => None,
+                _ => Some(entry.path()),
+            })
             .filter(|path| path.join("report.json").is_file())
+            .filter_map(|path| {
+                std::fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .map(|modified| (modified, path))
+            })
             .collect::<Vec<_>>();
-        reports.sort();
-        Ok(reports.pop())
+        reports.sort_by_key(|(modified, _)| *modified);
+        Ok(reports.pop().map(|(_, path)| path))
     }
 }
 
@@ -228,7 +255,7 @@ fn render_markdown(
 
 fn render_verification(result: &VerificationResult) -> String {
     [
-        ("Format", &result.syntax),
+        ("Syntax", &result.syntax),
         ("Typecheck", &result.typecheck),
         ("Build", &result.build),
         ("Tests", &result.tests),
@@ -253,6 +280,13 @@ fn render_patch(patch: &Patch) -> String {
     output
 }
 
+fn path_rejected(id: &str, error: codeforge_protocol::path::PathBoundary) -> FleetError {
+    FleetError::from(crate::FleetFailure::EvidencePathRejected {
+        id: id.to_owned(),
+        reason: error.to_string(),
+    })
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
     let parent = path.parent().ok_or_else(|| {
         FleetError::Io(std::io::Error::new(
@@ -261,6 +295,17 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
         ))
     })?;
     std::fs::create_dir_all(parent)?;
+    // The write site must not follow a symlinked ancestor: a link planted in the
+    // target directory (or above it) would redirect the evidence write outside
+    // the report root. `bind_pending` only proves lexical containment, so the
+    // ancestor walk is this writer's own gate, matching the workspace writer's
+    // link-ancestor check (ADR-0013 decision 4, path.rs `bind_pending`).
+    if has_symlink_ancestor(parent) {
+        return Err(FleetError::Io(std::io::Error::other(format!(
+            "evidence path has a symlinked ancestor: {}",
+            path.display()
+        ))));
+    }
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -268,9 +313,48 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
             .unwrap_or("report"),
         uuid::Uuid::new_v4()
     ));
-    std::fs::write(&temporary, bytes)?;
+    {
+        // `create_new` rather than `create`: the temp name carries a uuid, so a
+        // collision means something already planted this path, which must not be
+        // silently truncated.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+    }
+    // TX-03: verify the fsynced bytes match what we intended to write before
+    // renaming the temp file into place, so a truncated or corrupted write
+    // cannot silently enter the evidence archive.
+    let roundtrip = std::fs::read(&temporary)?;
+    if roundtrip != bytes {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(FleetError::Io(std::io::Error::other(format!(
+            "evidence write roundtrip mismatch for {}",
+            path.display()
+        ))));
+    }
     std::fs::rename(&temporary, path)?;
     Ok(())
+}
+
+/// True if any ancestor directory of `path` (up to the filesystem root) is a
+/// symlink. `symlink_metadata` does not follow the link, so this catches a link
+/// planted in the target directory or above it before a write redirects outside
+/// the report root.
+fn has_symlink_ancestor(path: &Path) -> bool {
+    let mut current = path;
+    loop {
+        match std::fs::symlink_metadata(current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            _ => {}
+        }
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -278,9 +362,7 @@ mod tests {
     use super::*;
     use codeforge_protocol::{VerificationCheck, VerificationStatus};
 
-    #[test]
-    fn writes_complete_evidence_bundle() {
-        let temp = tempfile::tempdir().expect("tempdir");
+    fn input(id: &str, temp: &Path) -> EvidenceInput {
         let baseline = VerificationResult {
             syntax: VerificationCheck::passed("ok", 1),
             ..VerificationResult::default()
@@ -291,35 +373,149 @@ mod tests {
             ..VerificationResult::default()
         };
         let snapshot = EvidenceSnapshot {
-            repository: temp.path().to_path_buf(),
+            repository: temp.to_path_buf(),
             diagnostics: 0,
             verification: baseline.clone(),
             files: Vec::new(),
             note: "snapshot".to_owned(),
         };
+        EvidenceInput {
+            id: id.to_owned(),
+            repository: temp.to_path_buf(),
+            commit: Some("abc".to_owned()),
+            branch: Some("main".to_owned()),
+            risk: RiskLevel::Low,
+            transformation_classes: vec![TransformationClass::StyleOnly],
+            baseline,
+            after,
+            benchmark: None,
+            patch: None,
+            diagnostics: Vec::new(),
+            before_snapshot: snapshot.clone(),
+            after_snapshot: snapshot,
+            toolchain: ToolchainSnapshot::default(),
+        }
+    }
+
+    #[test]
+    fn writes_complete_evidence_bundle() {
+        let temp = tempfile::tempdir().expect("tempdir");
         let writer = EvidenceWriter::new(temp.path().join("reports"));
-        let written = writer
-            .write(EvidenceInput {
-                id: "run-1".to_owned(),
-                repository: temp.path().to_path_buf(),
-                commit: Some("abc".to_owned()),
-                branch: Some("main".to_owned()),
-                risk: RiskLevel::Low,
-                transformation_classes: vec![TransformationClass::StyleOnly],
-                baseline,
-                after,
-                benchmark: None,
-                patch: None,
-                diagnostics: Vec::new(),
-                before_snapshot: snapshot.clone(),
-                after_snapshot: snapshot,
-                toolchain: ToolchainSnapshot::default(),
-            })
-            .expect("evidence");
+        let written = writer.write(input("run-1", temp.path())).expect("evidence");
         assert_eq!(written.bundle.evidence.tested, VerificationStatus::Passed);
         assert!(written.report_markdown.is_file());
         assert!(written.sarif.is_file());
         assert!(written.patch_diff.is_file());
         assert!(written.tools_json.is_file());
+    }
+
+    /// PB-07b: an evidence id is text that later becomes a directory fragment. Joined
+    /// unchecked, an absolute spelling discards the report root entirely and `..` walks
+    /// out of it, so a repository-controlled name chooses where fleet evidence lands.
+    #[test]
+    fn evidence_ids_cannot_name_a_directory_outside_the_report_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let writer = EvidenceWriter::new(temp.path().join("reports"));
+        let root_of_everything = temp.path().join("elsewhere");
+        let root_of_everything = root_of_everything.to_string_lossy().into_owned();
+
+        let escaping: Vec<&str> = vec!["../leaked", "..", "", &root_of_everything];
+        #[cfg(windows)]
+        let escaping: Vec<&str> = escaping.into_iter().chain(["CON"]).collect();
+
+        for id in escaping {
+            let error = writer
+                .write(input(id, temp.path()))
+                .err()
+                .unwrap_or_else(|| panic!("{id:?} must not be accepted as a report directory"));
+            match error.failure() {
+                Some(crate::FleetFailure::EvidencePathRejected { id: named, .. }) => {
+                    assert_eq!(named, id, "the refusal names the id it rejected");
+                }
+                other => panic!("{id:?} rejected with the wrong variant: {other:?}"),
+            }
+        }
+
+        assert!(
+            !temp.path().join("reports").exists(),
+            "a refusal must not create the report root it never wrote to"
+        );
+        assert!(
+            !temp.path().join("leaked").exists(),
+            "nothing may be written beside the report root"
+        );
+    }
+
+    #[test]
+    fn latest_uses_modification_time_not_lexical_order() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let writer = EvidenceWriter::new(temp.path().join("reports"));
+        writer.write(input("z-old", temp.path())).expect("old");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let newer = writer.write(input("a-new", temp.path())).expect("new");
+        let latest = writer.latest().expect("latest").expect("some");
+        assert_eq!(latest, newest_report_dir(&newer));
+    }
+
+    fn newest_report_dir(written: &WrittenEvidence) -> PathBuf {
+        written
+            .report_markdown
+            .parent()
+            .expect("report parent")
+            .to_path_buf()
+    }
+
+    /// PB-07b write-side: `bind_pending` is purely lexical, so it cannot see a
+    /// directory link planted at the report directory itself. The writer's own
+    /// link-ancestor walk is the only gate. A junction (Windows, no elevation) or
+    /// symlink (unix) at the report dir must redirect nothing outside. Mirrors
+    /// `workspace::tests::write_artifact_rejects_a_linked_directory_pointing_outside`.
+    #[test]
+    fn evidence_write_refuses_a_report_directory_that_is_a_link_to_outside() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("reports");
+        std::fs::create_dir_all(&root).expect("report root");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        let id = "run-linked";
+        create_directory_link(&root.join(id), &outside);
+
+        let writer = EvidenceWriter::new(root);
+        let error = writer
+            .write(input(id, temp.path()))
+            .expect_err("a linked report directory must not redirect the write outside");
+        assert!(
+            matches!(error, FleetError::Io(_)),
+            "the link-ancestor walk refuses with an Io error, got {error:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("outside")
+                .next()
+                .is_none(),
+            "nothing may be created at the link target"
+        );
+    }
+
+    fn create_directory_link(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("mklink /J");
+            assert!(
+                status.success(),
+                "junction creation failed for {}; the test cannot pass vacuously",
+                link.display()
+            );
+        }
     }
 }

@@ -2,18 +2,21 @@
 name = "codeforge-benchmark"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description.workspace = true
 repository.workspace = true
 
 [dependencies]
+codeforge-engines.workspace = true
+codeforge-git.workspace = true
 codeforge-protocol.workspace = true
 codeforge-verification.workspace = true
 chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

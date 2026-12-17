@@ -12,6 +12,7 @@ use codeforge_protocol::{
     TransformationClass, VerificationResult, VerificationStatus,
 };
 use codeforge_transform::{ApplyOptions, PreparedChange, TransactionManager};
+use codeforge_verification::{Authorization, RepositoryPolicy};
 use sha2::Digest;
 use tokio::sync::{Mutex, Semaphore};
 use tracing::Instrument;
@@ -319,11 +320,15 @@ fn missing_tool_gaps(context: &RepoExecutionContext, languages: &[Language]) -> 
 #[derive(Debug, Clone)]
 pub struct DefaultRepoExecutor {
     _tools: Arc<ToolRegistry>,
+    authorization: Authorization,
 }
 
 impl DefaultRepoExecutor {
     pub fn new(tools: Arc<ToolRegistry>) -> Self {
-        Self { _tools: tools }
+        Self {
+            _tools: tools,
+            authorization: Authorization::ambient(),
+        }
     }
 }
 
@@ -347,8 +352,8 @@ impl RepoOperationExecutor for DefaultRepoExecutor {
         match context.options.command {
             FleetCommand::Audit | FleetCommand::Report => audit(context, false).await,
             FleetCommand::Review => audit(context, true).await,
-            FleetCommand::Format => transform_format(context).await,
-            FleetCommand::Refactor => transform_refactor(context).await,
+            FleetCommand::Format => transform_format(context, &self.authorization).await,
+            FleetCommand::Refactor => transform_refactor(context, &self.authorization).await,
             FleetCommand::Optimize => optimize(context).await,
             FleetCommand::Verify => verify(context).await,
         }
@@ -369,8 +374,8 @@ async fn audit(
         })
         .await?;
     let diagnostics = filter_unavailable_heuristic_diagnostics(review.diagnostics, &context);
-    let branch = git_branch(&context.repository.path);
-    let commit = git_commit(&context.repository.path);
+    let branch = codeforge_git::branch_sync(&context.repository.path);
+    let commit = codeforge_git::head_sync(&context.repository.path);
     let verification = VerificationResult::default();
     let snapshot = EvidenceSnapshot {
         repository: context.repository.path.clone(),
@@ -475,7 +480,6 @@ async fn verify(context: RepoExecutionContext) -> Result<RepoRunSummary, FleetEr
     let written = write_evidence(
         &context,
         verification.clone(),
-        VerificationResult::default(),
         verification.clone(),
         None,
         None,
@@ -526,7 +530,6 @@ async fn optimize(context: RepoExecutionContext) -> Result<RepoRunSummary, Fleet
     let written = write_evidence(
         &context,
         report.verification.clone(),
-        VerificationResult::default(),
         report.verification.clone(),
         benchmark.clone(),
         patch,
@@ -554,7 +557,10 @@ async fn optimize(context: RepoExecutionContext) -> Result<RepoRunSummary, Fleet
     ))
 }
 
-async fn transform_format(context: RepoExecutionContext) -> Result<RepoRunSummary, FleetError> {
+async fn transform_format(
+    context: RepoExecutionContext,
+    authorization: &Authorization,
+) -> Result<RepoRunSummary, FleetError> {
     let engine = CodeForgeEngine::open(&context.repository.path)?;
     let detected = ProjectDetector::detect(&context.repository.path)?;
     let mut plans = Vec::new();
@@ -594,7 +600,7 @@ async fn transform_format(context: RepoExecutionContext) -> Result<RepoRunSummar
             message: "no formatter adapter is available for this repository".to_owned(),
         });
     }
-    let result = run_formatter_pipeline(context, detected.profile, plans).await?;
+    let result = run_formatter_pipeline(context, detected.profile, plans, authorization).await?;
     Ok(result)
 }
 
@@ -602,10 +608,17 @@ async fn run_formatter_pipeline(
     context: RepoExecutionContext,
     profile: ProjectProfile,
     plans: Vec<crate::tools::ToolPlan>,
+    authorization: &Authorization,
 ) -> Result<RepoRunSummary, FleetError> {
     let sandbox = codeforge_core::Sandbox::create(&context.repository.path)?;
     let sandbox_root = sandbox.root().to_path_buf();
-    let runner = ToolRunner::default();
+    // The sandbox copy carries no `.codeforge`, so the repository's own ceiling has
+    // to be named explicitly or it silently stops applying to the run that decides
+    // what gets written back (ADR-0017 decision 1).
+    let repository_policy = RepositoryPolicy::load(&context.repository.path);
+    let runner = ToolRunner::default()
+        .with_policy_root(sandbox_root.clone())
+        .with_repository_policy(repository_policy.clone());
     let mut tool_messages = Vec::new();
     for plan in plans {
         let mut sandbox_plan = plan;
@@ -683,8 +696,13 @@ async fn run_formatter_pipeline(
     }
 
     let baseline = engine_verification(&context.repository.path).await?;
-    let sandbox_verification =
-        verify_sandbox_with_transformations(&sandbox_root, &transformations, &baseline).await?;
+    let sandbox_verification = verify_sandbox_result(
+        &context.repository.name,
+        &sandbox_root,
+        &source_preview,
+        repository_policy,
+    )
+    .await?;
     let status = if verification_passes(&context.config, &sandbox_verification) {
         RepoRunStatus::Findings
     } else {
@@ -707,7 +725,6 @@ async fn run_formatter_pipeline(
     let written = write_evidence(
         &context,
         baseline.clone(),
-        sandbox_verification.clone(),
         sandbox_verification.clone(),
         None,
         Some(source_preview.patch.clone()),
@@ -732,10 +749,11 @@ async fn run_formatter_pipeline(
         };
         if let Some(branch) = &branch {
             PrManager
-                .create_branch(
+                .create_branch_authorized(
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
+                    authorization,
                 )
                 .await?;
         }
@@ -750,7 +768,7 @@ async fn run_formatter_pipeline(
         )?;
         if let Some(branch) = branch {
             let outcome = PrManager
-                .publish(
+                .publish_authorized(
                     &context.repository.path,
                     &branch,
                     &source_preview
@@ -767,6 +785,7 @@ async fn run_formatter_pipeline(
                             sandbox_verification.evidence_level()
                         ),
                     },
+                    authorization,
                 )
                 .await?;
             message.push_str(&format!("; PR outcome: {outcome:?}"));
@@ -796,7 +815,10 @@ async fn run_formatter_pipeline(
     })
 }
 
-async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSummary, FleetError> {
+async fn transform_refactor(
+    context: RepoExecutionContext,
+    authorization: &Authorization,
+) -> Result<RepoRunSummary, FleetError> {
     let detected = ProjectDetector::detect(&context.repository.path)?;
     let diagnostics =
         engine_diagnostics(&context.repository.path, context.options.include_external).await?;
@@ -874,7 +896,10 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
         Vec::new(),
         ApplyOptions { force: true },
     )?;
-    let sandbox_verification = CodeForgeEngine::open(sandbox.root())?.verify(true).await?;
+    let sandbox_verification = CodeForgeEngine::open(sandbox.root())?
+        .with_repository_policy(RepositoryPolicy::load(&context.repository.path))
+        .verify(true)
+        .await?;
     let status = if verification_passes(&context.config, &sandbox_verification) {
         RepoRunStatus::Findings
     } else {
@@ -895,7 +920,6 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
     let written = write_evidence(
         &context,
         baseline.clone(),
-        sandbox_verification.clone(),
         sandbox_verification.clone(),
         None,
         Some(source_preview.patch.clone()),
@@ -918,10 +942,11 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
         });
         if let Some(branch) = &branch {
             PrManager
-                .create_branch(
+                .create_branch_authorized(
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
+                    authorization,
                 )
                 .await?;
         }
@@ -936,7 +961,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
         )?;
         if let Some(branch) = branch {
             let outcome = PrManager
-                .publish(
+                .publish_authorized(
                     &context.repository.path,
                     &branch,
                     &source_preview
@@ -958,6 +983,7 @@ async fn transform_refactor(context: RepoExecutionContext) -> Result<RepoRunSumm
                             sandbox_verification.evidence_level()
                         ),
                     },
+                    authorization,
                 )
                 .await?;
             message.push_str(&format!("; PR outcome: {outcome:?}"));
@@ -1073,23 +1099,53 @@ async fn engine_diagnostics(
         .diagnostics)
 }
 
-async fn verify_sandbox_with_transformations(
+/// The sandbox already holds the formatter output, so the previewed edits must not be
+/// replayed onto it; verify as-is once its bytes are proven to match the source apply.
+async fn verify_sandbox_result(
+    repository: &str,
     sandbox_root: &Path,
-    transformations: &[Transformation],
-    baseline: &VerificationResult,
+    preview: &PreparedChange,
+    repository_policy: RepositoryPolicy,
 ) -> Result<VerificationResult, FleetError> {
-    let manager = TransactionManager::new(sandbox_root)?;
-    let preview = manager.preview(transformations)?;
-    if !preview.files.is_empty() {
-        manager.apply(
-            &preview,
-            "fleet formatter sandbox",
-            baseline.clone(),
-            Vec::new(),
-            ApplyOptions { force: true },
-        )?;
+    ensure_sandbox_matches_preview(repository, sandbox_root, preview)?;
+    Ok(CodeForgeEngine::open(sandbox_root)?
+        .with_repository_policy(repository_policy)
+        .verify(true)
+        .await?)
+}
+
+fn ensure_sandbox_matches_preview(
+    repository: &str,
+    sandbox_root: &Path,
+    preview: &PreparedChange,
+) -> Result<(), FleetError> {
+    for file in &preview.files {
+        let refusal = |reason: String| FleetError::TransformationFailed {
+            repository: repository.to_owned(),
+            reason,
+        };
+        let target =
+            codeforge_protocol::path::WorkspacePath::bind(sandbox_root, &file.relative_path)
+                .map_err(|error| {
+                    refusal(format!(
+                        "sandbox edit target {} is unusable: {error}",
+                        file.relative_path.display()
+                    ))
+                })?;
+        let actual = std::fs::read_to_string(target.absolute()).map_err(|error| {
+            refusal(format!(
+                "sandbox edit target {} cannot be read: {error}",
+                file.relative_path.display()
+            ))
+        })?;
+        if actual != file.after {
+            return Err(refusal(format!(
+                "sandbox file {} drifted from the previewed formatter output",
+                file.relative_path.display()
+            )));
+        }
     }
-    Ok(CodeForgeEngine::open(sandbox_root)?.verify(true).await?)
+    Ok(())
 }
 
 fn verification_passes(config: &FleetConfig, result: &VerificationResult) -> bool {
@@ -1324,18 +1380,30 @@ fn workspace_files(root: &Path, language: Language) -> Vec<PathBuf> {
     )
 }
 
+/// Rewrites arguments naming a file in the repository under test so the tool
+/// reaches the sandbox copy instead.
+///
+/// The containment test and the stripped tail come from one predicate, which the
+/// previous `Path::starts_with` + `strip_prefix(..).unwrap_or(path)` pair did not
+/// guarantee: its byte-exact comparison left a differently-cased Windows spelling
+/// aimed at the live tree, and an argument carrying `..` was rewritten onto a
+/// sandbox path that resolved straight back out of the sandbox.
 fn replace_paths(command: &[String], source_root: &Path, sandbox_root: &Path) -> Vec<String> {
     command
         .iter()
         .map(|argument| {
             let path = Path::new(argument);
-            if path.is_absolute() && path.starts_with(source_root) {
-                sandbox_root
-                    .join(path.strip_prefix(source_root).unwrap_or(path))
-                    .to_string_lossy()
-                    .into_owned()
+            let relative = if path.is_absolute() {
+                codeforge_protocol::path::relative_within(source_root, path)
             } else {
-                argument.clone()
+                None
+            };
+            match relative {
+                Some(relative) => sandbox_root
+                    .join(relative.to_pathbuf())
+                    .to_string_lossy()
+                    .into_owned(),
+                None => argument.clone(),
             }
         })
         .collect()
@@ -1345,8 +1413,7 @@ fn replace_paths(command: &[String], source_root: &Path, sandbox_root: &Path) ->
 fn write_evidence(
     context: &RepoExecutionContext,
     baseline: VerificationResult,
-    _after: VerificationResult,
-    evidence_after: VerificationResult,
+    after: VerificationResult,
     benchmark: Option<codeforge_protocol::BenchmarkResult>,
     patch: Option<Patch>,
     diagnostics: Vec<codeforge_protocol::Diagnostic>,
@@ -1357,8 +1424,8 @@ fn write_evidence(
     EvidenceWriter::new(context.report_dir.clone()).write(EvidenceInput {
         id: format!("{}-{}", context.run_id, context.repository.name),
         repository: context.repository.path.clone(),
-        commit: git_commit(&context.repository.path),
-        branch: git_branch(&context.repository.path),
+        commit: codeforge_git::head_sync(&context.repository.path),
+        branch: codeforge_git::branch_sync(&context.repository.path),
         risk: classes
             .iter()
             .map(|class| class.default_risk())
@@ -1366,7 +1433,7 @@ fn write_evidence(
             .unwrap_or(RiskLevel::Low),
         transformation_classes: classes,
         baseline,
-        after: evidence_after,
+        after,
         benchmark,
         patch,
         diagnostics,
@@ -1382,32 +1449,6 @@ fn append_messages(base: &str, messages: Vec<String>) -> String {
     } else {
         format!("{base}; tools: {}", messages.join(" | "))
     }
-}
-
-fn git_branch(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["-C"])
-        .arg(root)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-fn git_commit(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["-C"])
-        .arg(root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn write_run_summary(
@@ -1472,6 +1513,74 @@ mod tests {
     use codeforge_protocol::{FleetRunStatus, RepoRunStatus};
 
     #[test]
+    fn replace_paths_only_rewrites_arguments_inside_the_repository() {
+        // Windows reports a bare `/repo` as drive-relative rather than absolute, so
+        // the fixture is spelled the way each platform writes an absolute path.
+        let absolute = |parts: &[&str]| -> String {
+            let root = if cfg!(windows) {
+                PathBuf::from(r"C:\")
+            } else {
+                PathBuf::from("/")
+            };
+            parts
+                .iter()
+                .fold(root, |mut path, part| {
+                    path.push(part);
+                    path
+                })
+                .to_string_lossy()
+                .into_owned()
+        };
+        let source = PathBuf::from(absolute(&["repo"]));
+        let sandbox = PathBuf::from(absolute(&["sandbox"]));
+        let rewrite = |args: &[String]| replace_paths(args, &source, &sandbox);
+        let plain =
+            |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() };
+        assert_eq!(
+            rewrite(&plain(&["--stdin", "src/main.rs"])),
+            ["--stdin", "src/main.rs"]
+        );
+        assert_eq!(
+            rewrite(&plain(&[&absolute(&["repo", "src", "main.rs"])])),
+            [sandbox
+                .join("src")
+                .join("main.rs")
+                .to_string_lossy()
+                .into_owned()]
+        );
+        assert_eq!(
+            rewrite(&plain(&[&absolute(&["repo"]), &absolute(&["repo"])])),
+            [absolute(&["repo"]).as_str(), absolute(&["repo"]).as_str()]
+        );
+        // A sibling that merely shares the leading characters is not inside.
+        assert_eq!(
+            rewrite(&plain(&[&absolute(&["repo-evil", "x"])])),
+            [absolute(&["repo-evil", "x"]).as_str()]
+        );
+        // `..` is left untouched rather than rewritten onto an escaping path.
+        let sep = std::path::MAIN_SEPARATOR;
+        let escaped = format!("{}{}..{}outside", absolute(&["repo"]), sep, sep);
+        assert_eq!(rewrite(&plain(&[&escaped])), [escaped.as_str()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_paths_matches_a_differently_cased_windows_spelling() {
+        let rewritten = replace_paths(
+            &[r"e:\github\repo\src\main.rs".to_owned()],
+            Path::new(r"E:\GitHub\repo"),
+            Path::new(r"E:\tmp\sandbox"),
+        );
+        assert_eq!(
+            rewritten,
+            [Path::new(r"E:\tmp\sandbox")
+                .join(r"src\main.rs")
+                .to_string_lossy()
+                .into_owned()]
+        );
+    }
+
+    #[test]
     fn application_gate_requires_positive_evidence() {
         let config = FleetConfig::default();
         let mut result = VerificationResult::default();
@@ -1499,6 +1608,58 @@ mod tests {
         assert!(verification_passes(&relaxed, &result));
         result.tests.status = VerificationStatus::Failed;
         assert!(!verification_passes(&relaxed, &result));
+    }
+
+    #[test]
+    fn sandbox_verification_refuses_a_replayed_formatter_edit() {
+        let repo = tempfile::tempdir().expect("repo");
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        // The formatter grows the file, which is what makes a replay silently in-range.
+        let original = "pub fn messy(a:i32,b:i32)->i32{a+b}\n";
+        let formatted = "pub fn messy(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+        let relative = PathBuf::from("src").join("lib.rs");
+        std::fs::create_dir_all(repo.path().join("src")).expect("repo src");
+        std::fs::create_dir_all(sandbox.path().join("src")).expect("sandbox src");
+        std::fs::write(repo.path().join(&relative), original).expect("write repo");
+        std::fs::write(sandbox.path().join(&relative), formatted).expect("write sandbox");
+
+        let transformations = transformations_for_changed_files(
+            repo.path(),
+            sandbox.path(),
+            std::slice::from_ref(&relative),
+            TransformationClass::StyleOnly,
+        )
+        .expect("formatter transformations");
+        let preview = TransactionManager::new(repo.path())
+            .expect("repo manager")
+            .preview(&transformations)
+            .expect("repo preview");
+        assert_eq!(preview.files[0].after, formatted);
+        ensure_sandbox_matches_preview("fixture", sandbox.path(), &preview)
+            .expect("a sandbox holding the formatter output is the post-apply state");
+
+        let replay = TransactionManager::new(sandbox.path())
+            .expect("sandbox manager")
+            .preview(&transformations)
+            .expect("replaying a whole-file edit onto the sandbox stays in range");
+        assert_ne!(
+            replay.files[0].after, formatted,
+            "the replay must visibly corrupt the sandbox"
+        );
+        std::fs::write(sandbox.path().join(&relative), &replay.files[0].after)
+            .expect("write replay");
+        let refusal = ensure_sandbox_matches_preview("fixture", sandbox.path(), &preview)
+            .expect_err("a replayed sandbox must not be verified as the applied state");
+        assert!(
+            matches!(&refusal, FleetError::TransformationFailed { repository, .. } if repository == "fixture"),
+            "{refusal}"
+        );
+        assert!(refusal.to_string().contains("drifted"), "{refusal}");
+
+        std::fs::remove_file(sandbox.path().join(&relative)).expect("remove sandbox file");
+        let refusal = ensure_sandbox_matches_preview("fixture", sandbox.path(), &preview)
+            .expect_err("a sandbox target that no longer resolves must be refused");
+        assert!(refusal.to_string().contains("unusable"), "{refusal}");
     }
 
     #[tokio::test]

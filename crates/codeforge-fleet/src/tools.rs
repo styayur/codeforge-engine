@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use codeforge_engines::{find_executable, find_executable_in_workspace};
+use codeforge_engines::find_executable;
 use codeforge_protocol::{
     Diagnostic, DiagnosticCategory, Language, Severity, SourceContext, SourceRange,
     ToolAdapterDescriptor, ToolCapability,
 };
-use codeforge_verification::{CommandSpec, ProcessResult, VerificationPipeline};
+use codeforge_verification::{CommandSpec, ProcessResult, RepositoryPolicy, VerificationPipeline};
 
 use crate::FleetError;
 
@@ -90,9 +90,8 @@ pub struct ToolAdapter {
 }
 
 impl ToolAdapter {
-    fn discover(root: &Path, spec: &'static ToolSpec) -> Self {
-        let executable = find_executable_in_workspace(root, spec.executable)
-            .or_else(|| find_executable(spec.executable));
+    fn discover(_root: &Path, spec: &'static ToolSpec) -> Self {
+        let executable = find_executable(spec.executable);
         Self { spec, executable }
     }
 
@@ -231,11 +230,45 @@ impl ToolRegistry {
 #[derive(Debug, Clone, Default)]
 pub struct ToolRunner {
     pipeline: VerificationPipeline,
+    policy_root: Option<PathBuf>,
+    repository_policy: Option<RepositoryPolicy>,
 }
 
 impl ToolRunner {
+    /// Runs adapter commands as executions inside `root`.
+    ///
+    /// `run_scoped_command` refuses a spec that carries no policy root (ADR-0014
+    /// decision 1), so a runner built with `ToolRunner::default()` reports every
+    /// adapter command as denied rather than running it unchecked.
+    pub fn with_policy_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.policy_root = Some(root.into());
+        self
+    }
+
+    /// Narrows every adapter command by the policy of the workspace the run stands
+    /// in for.
+    ///
+    /// Fleet formats a **copy** of the repository, and the copy has no
+    /// `.codeforge` directory, so the runner's policy root (the sandbox) reports
+    /// "no repository policy" on its own. Passing the source workspace's loaded
+    /// policy here is what keeps a repository that denies `execute` or lists
+    /// `allowed_programs` from being formatted by tools it did not authorize
+    /// (ADR-0017 decision 1).
+    pub fn with_repository_policy(mut self, policy: RepositoryPolicy) -> Self {
+        self.repository_policy = Some(policy);
+        self
+    }
+
     pub async fn execute(&self, plan: ToolPlan) -> Result<ToolExecution, FleetError> {
-        let process = self.pipeline.run_command(plan.command_spec()).await?;
+        let spec = match &self.policy_root {
+            Some(root) => plan.command_spec().with_policy_root(root.clone()),
+            None => plan.command_spec().into(),
+        };
+        let spec = match &self.repository_policy {
+            Some(policy) => spec.with_repository_policy(policy.clone()),
+            None => spec,
+        };
+        let process = self.pipeline.run_scoped_command(spec).await?;
         let diagnostics = parse_tool_output(&plan, &process);
         Ok(ToolExecution {
             plan,
@@ -246,13 +279,18 @@ impl ToolRunner {
 
     pub async fn version(&self, adapter: &ToolAdapter) -> Option<String> {
         let executable = adapter.executable.as_ref()?;
-        let spec = CommandSpec::new(
-            executable,
-            ["--version"],
-            executable.parent().unwrap_or_else(|| Path::new(".")),
-        )
-        .timeout(Duration::from_secs(10));
-        let result = self.pipeline.run_command(spec).await.ok()?;
+        // A version probe reads nothing from the workspace, so its policy root is
+        // the toolchain directory the executable actually lives in and the level is
+        // the open-by-default `Analyze`; an omitted root would now be refused.
+        let probe_root = executable
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let spec = CommandSpec::new(executable, ["--version"], probe_root)
+            .timeout(Duration::from_secs(10))
+            .with_policy_root(probe_root)
+            .with_policy_level(codeforge_verification::PermissionLevel::Analyze);
+        let result = self.pipeline.run_scoped_command(spec).await.ok()?;
         result.success().then(|| {
             result
                 .stdout
@@ -1020,6 +1058,63 @@ mod tests {
         ] {
             assert!(ids.iter().any(|id| id == expected), "missing {expected}");
         }
+    }
+
+    /// Fleet formats a **copy** of the repository, and the copy has no
+    /// `.codeforge`, so a runner that is not handed the source workspace's policy
+    /// reports "no repository restriction" while the adapter rewrites files on that
+    /// repository's behalf (ADR-0017 background 2).
+    #[tokio::test]
+    async fn runner_applies_the_inherited_repository_policy_to_adapter_plans() {
+        let source = tempfile::tempdir().expect("source tempdir");
+        let sandbox = tempfile::tempdir().expect("sandbox tempdir");
+        std::fs::create_dir_all(source.path().join(".codeforge")).expect("mkdir");
+        std::fs::write(
+            source.path().join(".codeforge").join("policy.toml"),
+            "[permissions]\nexecute = false\n",
+        )
+        .expect("policy");
+        let plan = ToolPlan {
+            adapter_id: "rustfmt".to_owned(),
+            language: Language::Rust,
+            operation: ToolOperation::FormatApply,
+            command: vec![
+                sandbox
+                    .path()
+                    .join("rustfmt")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--edition".to_owned(),
+                "2021".to_owned(),
+            ],
+            cwd: sandbox.path().to_path_buf(),
+            timeout: Duration::from_secs(30),
+            description: "synthetic adapter plan".to_owned(),
+        };
+
+        let plain = ToolRunner::default().with_policy_root(sandbox.path());
+        let refused = plain
+            .execute(plan.clone())
+            .await
+            .expect_err("no host grant opens execute for a throwaway directory");
+        let message = refused.to_string();
+        assert!(
+            !message.contains("by repository policy"),
+            "the copy itself must not appear to impose a restriction: {message}"
+        );
+
+        let narrowed = ToolRunner::default()
+            .with_policy_root(sandbox.path())
+            .with_repository_policy(RepositoryPolicy::load(source.path()));
+        let refused = narrowed
+            .execute(plan)
+            .await
+            .expect_err("the source repository denies execute");
+        let message = refused.to_string();
+        assert!(
+            message.contains("denied for this workspace by repository policy"),
+            "the source repository's ceiling has to reach the spawn, got {message}"
+        );
     }
 
     #[test]

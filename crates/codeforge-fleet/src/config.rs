@@ -114,13 +114,22 @@ impl FleetConfig {
                 return Err(FleetError::MissingRepository(path));
             }
             let canonical = path.canonicalize()?;
-            if !canonical.starts_with(&self.resolved_workspace_root) {
+            if !codeforge_protocol::path::path_within(&self.resolved_workspace_root, &canonical) {
                 return Err(FleetError::RepositoryOutsideWorkspace(canonical));
             }
             let name = canonical
                 .file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or(configured)
+                .or_else(|| {
+                    // Reached when the real directory name is not UTF-8. The config
+                    // spelling cannot be used verbatim because this name later becomes a
+                    // directory fragment under the report root, and `vendor/sub` would
+                    // then create (or escape) more than one level.
+                    Path::new(configured)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                })
+                .unwrap_or("repository")
                 .to_owned();
             if expected.contains(name.as_str()) || expected.contains(configured.as_str()) {
                 repositories.push(ResolvedRepository {

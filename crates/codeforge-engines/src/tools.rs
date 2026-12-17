@@ -337,21 +337,18 @@ impl DiscoveredTool {
     }
 }
 
-pub fn discover_tools(workspace_root: &Path) -> Vec<DiscoveredTool> {
+pub fn discover_tools(_workspace_root: &Path) -> Vec<DiscoveredTool> {
     tool_definitions()
         .iter()
         .cloned()
         .map(|definition| {
+            // Executables are resolved from the system PATH only. Discoverable
+            // binaries inside the workspace (node_modules/.bin, venv, tools) are
+            // untrusted and must not be executed, so they are never searched.
             let executable = definition
                 .executables
                 .iter()
-                .find_map(|name| find_executable_in_workspace(workspace_root, name))
-                .or_else(|| {
-                    definition
-                        .executables
-                        .iter()
-                        .find_map(|name| find_executable(name))
-                });
+                .find_map(|name| find_executable(name));
             DiscoveredTool {
                 definition,
                 executable,
@@ -360,6 +357,7 @@ pub fn discover_tools(workspace_root: &Path) -> Vec<DiscoveredTool> {
         .collect()
 }
 
+/// Discovery only. The execution path must never trust repository-local tools.
 pub fn find_executable_in_workspace(workspace_root: &Path, name: &str) -> Option<PathBuf> {
     let extensions = executable_extensions();
     let directories = [
