@@ -37,7 +37,6 @@ Use a fresh reader to check installation, maturity, evidence and security claims
 
 ## Existing CI
 
-Run the checks in [Development](DEVELOPMENT.md) and the original PR workflows,
-including CodeForge Regression Gate. Do not change a baseline, fixture, test or
+Run the checks in [Development](DEVELOPMENT.md) and the original PR workflows. Do not change a baseline, fixture, test or
 core logic to make a documentation-only check pass. Record unresolved failures
 and release blockers in [Release preparation](RELEASE_PREPARATION.md).
