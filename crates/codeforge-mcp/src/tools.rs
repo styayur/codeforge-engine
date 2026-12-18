@@ -1163,6 +1163,17 @@ impl McpServer {
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("inline");
+        let max_retained_bytes = arguments
+            .get("max_retained_bytes")
+            .map(|value| {
+                value.as_u64().filter(|_| kind == "path").ok_or_else(|| {
+                    ToolError::invalid_input(
+                        "CF_EVIDENCE_QUOTA_OPTIONS",
+                        "max_retained_bytes requires path export and a nonnegative integer",
+                    )
+                })
+            })
+            .transpose()?;
         if kind == "path" {
             self.policy.require(&root, PermissionLevel::Write, None)?;
         } else {
@@ -1331,55 +1342,21 @@ impl McpServer {
                 });
             }
 
-            let mut index = Vec::new();
-            let mut paths = Vec::new();
-            let mut hashes = Vec::new();
-            let mut duplicate = true;
-            for (position, (name, content)) in artifacts.iter().enumerate() {
-                let relative =
-                    Path::new(".codeforge")
-                        .join("evidence")
-                        .join(content_addressed_name(
-                            name,
-                            &hash_bytes(content.as_bytes()),
-                        ));
-                let written = match writer.write_artifact(&relative, content.as_bytes()) {
-                    Ok(written) => written,
-                    // Decision 5's recovery contract: a partial failure has to say
-                    // which artifacts landed and which did not, so the caller can
-                    // retry without re-reading the directory and guessing.
-                    Err(error) => {
-                        return Err(workspace_error(error).with_details(json!({
-                            "written": index,
-                            "pending": artifacts[position..]
-                                .iter()
-                                .map(|(pending_name, _)| pending_name.as_str())
-                                .collect::<Vec<_>>(),
-                        })));
-                    }
-                };
-                duplicate &= !written.written;
-                let file_name = written
-                    .relative_path
-                    .file_name()
-                    .map(|value| value.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| written.relative_path.to_string_lossy().into_owned());
+            let relative_dir = Path::new(".codeforge/evidence");
+            let mut index = Vec::with_capacity(artifacts.len());
+            let mut planned = Vec::with_capacity(artifacts.len());
+            for (name, content) in &artifacts {
+                let hash = hash_bytes(content.as_bytes());
+                let file_name = content_addressed_name(name, &hash);
+                let relative = relative_dir.join(&file_name);
                 index.push(json!({
-                    // `name` is relative to the evidence directory, which is where the
-                    // manifest lives, so a later recheck resolves it without needing to
-                    // know the workspace layout.
                     "name": file_name,
-                    "relative_path": portable_relative(&written.relative_path),
+                    "relative_path": portable_relative(&relative),
                     "logical_name": name,
-                    "sha256": written.hash,
-                    "bytes": written.bytes,
+                    "sha256": hash,
+                    "bytes": content.len(),
                 }));
-                paths.push(written.path.absolute().to_path_buf());
-                hashes.push(json!({
-                    "artifact": name,
-                    "sha256": written.hash,
-                    "written_as": portable_relative(&written.relative_path),
-                }));
+                planned.push((relative, content.as_bytes()));
             }
             let bundle_hash = bundle_hash(&index);
             let generated_at = manifest_timestamp();
@@ -1404,10 +1381,41 @@ impl McpServer {
             });
             let manifest_bytes = serde_json::to_string_pretty(&manifest)
                 .map_err(|error| ToolError::internal(error.to_string()))?;
-            let manifest_relative = Path::new(".codeforge").join("evidence").join(format!(
+            let manifest_relative = relative_dir.join(format!(
                 "manifest-{}.json",
                 &hash_bytes(manifest_bytes.as_bytes())[..12]
             ));
+            if let Some(limit) = max_retained_bytes {
+                check_evidence_quota(
+                    &evidence_dir,
+                    limit,
+                    planned
+                        .iter()
+                        .map(|(relative, bytes)| (relative.as_path(), *bytes))
+                        .chain(std::iter::once((
+                            manifest_relative.as_path(),
+                            manifest_bytes.as_bytes(),
+                        ))),
+                )?;
+            }
+            let mut paths = Vec::new();
+            let mut hashes = Vec::new();
+            let mut duplicate = true;
+            for (position, (relative, bytes)) in planned.into_iter().enumerate() {
+                let written = writer.write_artifact(&relative, bytes).map_err(|error| {
+                    workspace_error(error).with_details(json!({
+                        "written": index[..position],
+                        "pending": artifacts[position..].iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                    }))
+                })?;
+                duplicate &= !written.written;
+                paths.push(written.path.absolute().to_path_buf());
+                hashes.push(json!({
+                    "artifact": index[position]["logical_name"],
+                    "sha256": written.hash,
+                    "written_as": portable_relative(&written.relative_path),
+                }));
+            }
             let manifest_written =
                 match writer.write_artifact(&manifest_relative, manifest_bytes.as_bytes()) {
                     Ok(written) => written,
@@ -2015,6 +2023,75 @@ fn recheck_previous_manifest(
         }
     }
     Ok((prev_hash, mismatches, true))
+}
+
+fn check_evidence_quota<'a>(
+    evidence_dir: &Path,
+    limit: u64,
+    planned: impl Iterator<Item = (&'a Path, &'a [u8])>,
+) -> Result<(), ToolError> {
+    let unreadable = |error: std::io::Error| {
+        ToolError::new(
+            "CF_EVIDENCE_QUOTA_UNREADABLE",
+            ErrorKind::Conflict,
+            "cannot measure evidence occupancy",
+        )
+        .with_details(json!({"reason": error.to_string(), "written": []}))
+    };
+    let mut occupied_bytes = 0u128;
+    match std::fs::read_dir(evidence_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(unreadable)?;
+                let ty = entry.file_type().map_err(unreadable)?;
+                if !ty.is_file() || ty.is_symlink() {
+                    return Err(unreadable(std::io::Error::other(
+                        "evidence contains a non-regular entry",
+                    )));
+                }
+                occupied_bytes += u128::from(entry.metadata().map_err(unreadable)?.len());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(unreadable(error)),
+    }
+    let mut projected_bytes = occupied_bytes;
+    for (relative, bytes) in planned {
+        let name = relative.file_name().expect("planned evidence filename");
+        let path = evidence_dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if !metadata.is_file()
+                    || metadata.file_type().is_symlink()
+                    || metadata.len() != bytes.len() as u64
+                    || std::fs::read(&path).map_err(unreadable)? != bytes
+                {
+                    return Err(ToolError::new(
+                        "CF_EVIDENCE_QUOTA_CONFLICT", ErrorKind::Conflict,
+                        "capped export will not replace different bytes at an existing evidence path",
+                    ).with_details(json!({"artifact": name.to_string_lossy(), "written": []})));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                projected_bytes += bytes.len() as u128;
+            }
+            Err(error) => return Err(unreadable(error)),
+        }
+    }
+    if projected_bytes > u128::from(limit) {
+        return Err(ToolError::new(
+            "CF_EVIDENCE_QUOTA_EXCEEDED",
+            ErrorKind::Conflict,
+            "the export would exceed max_retained_bytes; no evidence was written or removed",
+        )
+        .with_details(json!({
+            "limit_bytes": limit,
+            "occupied_bytes": u64::try_from(occupied_bytes).unwrap_or(u64::MAX),
+            "projected_bytes": u64::try_from(projected_bytes).unwrap_or(u64::MAX),
+            "written": [],
+        })));
+    }
+    Ok(())
 }
 
 fn render_artifacts(
@@ -4012,6 +4089,21 @@ mod tests {
             "the export rewrites the artifact from the content it was given"
         );
         assert_eq!(third["signature"], "absent");
+    }
+
+    #[test]
+    fn evidence_quota_counts_a_duplicate_once_and_includes_the_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("existing.json"), b"12345").expect("fixture");
+        let planned = [
+            (Path::new("existing.json"), b"12345".as_slice()),
+            (Path::new("manifest-next.json"), b"{}".as_slice()),
+        ];
+        assert!(check_evidence_quota(dir.path(), 7, planned.into_iter()).is_ok());
+        let error =
+            check_evidence_quota(dir.path(), 6, planned.into_iter()).expect_err("over budget");
+        assert_eq!(error.code, "CF_EVIDENCE_QUOTA_EXCEEDED");
+        assert!(!dir.path().join("manifest-next.json").exists());
     }
 
     #[test]

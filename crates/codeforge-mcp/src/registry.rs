@@ -301,6 +301,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                     "root": root_property(),
                     "format": { "type": "string", "enum": ["json", "sarif", "markdown"] },
                     "mode": { "type": "string", "enum": ["share"], "description": "Requires inline JSON and Read. Share only data.share_summary, not the MCP transcript. No file writes or credential scan." },
+                    "max_retained_bytes": { "type": "integer", "minimum": 0, "description": "Optional per-call limit for path exports, including files already present and the next manifest. No automatic deletion; existing different bytes are not replaced when capped." },
                     "destination": {
                         "type": "object",
                         "description": "Where the bundle goes. `inline` (the default) returns it in the response and needs Read; `path` writes under `.codeforge/evidence/` and needs Write.",

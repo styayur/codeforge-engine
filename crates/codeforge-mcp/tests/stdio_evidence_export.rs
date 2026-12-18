@@ -551,6 +551,80 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capped_export_counts_disk_history_after_restart_and_refuses_overwrites() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let mut first = Session::spawn(root).await;
+    first.initialize().await;
+    let mut args =
+        json!({ "root": root, "destination": { "kind": "path" }, "max_retained_bytes": 0 });
+    let response = first.call("evidence_export", args.clone(), None).await;
+    assert_eq!(
+        payload(&response)["error"]["code"],
+        "CF_EVIDENCE_QUOTA_EXCEEDED"
+    );
+    assert!(!evidence_dir(root).exists());
+    args["max_retained_bytes"] = json!(1_000_000);
+    let original = first.call_ok("evidence_export", args.clone(), None).await;
+    first.close_input().await;
+    let files = std::fs::read_dir(evidence_dir(root))
+        .expect("evidence")
+        .map(|entry| {
+            let path = entry.expect("entry").path();
+            let bytes = std::fs::read(&path).expect("bytes");
+            (path, bytes)
+        })
+        .collect::<Vec<_>>();
+    let occupancy = files
+        .iter()
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum::<u64>();
+    args["max_retained_bytes"] = json!(occupancy);
+    let mut second = Session::spawn(root).await;
+    second.initialize().await;
+    let response = second.call("evidence_export", args.clone(), None).await;
+    let err = &payload(&response)["error"];
+    assert_eq!(err["code"], "CF_EVIDENCE_QUOTA_EXCEEDED");
+    assert_eq!(err["details"]["occupied_bytes"], occupancy);
+    assert!(
+        err["details"]["projected_bytes"]
+            .as_u64()
+            .expect("projected bytes")
+            > occupancy
+    );
+    assert_eq!(
+        std::fs::read_dir(evidence_dir(root))
+            .expect("evidence")
+            .count(),
+        files.len()
+    );
+    for (path, bytes) in files {
+        assert_eq!(std::fs::read(path).expect("unchanged evidence"), bytes);
+    }
+    args["max_retained_bytes"] = json!(1_000_000);
+    let reused = second.call_ok("evidence_export", args.clone(), None).await;
+    assert_eq!(reused["duplicate"], true);
+    assert_eq!(
+        reused["manifest"]["prev_hash"],
+        original["manifest"]["bundle_hash"]
+    );
+    let artifact =
+        evidence_dir(root).join(original["artifacts"][0]["name"].as_str().expect("name"));
+    std::fs::write(&artifact, b"fixture mutation").expect("fixture mutation");
+    let response = second.call("evidence_export", args, None).await;
+    assert_eq!(
+        payload(&response)["error"]["code"],
+        "CF_EVIDENCE_QUOTA_CONFLICT"
+    );
+    assert_eq!(
+        std::fs::read(artifact).expect("retained bytes"),
+        b"fixture mutation"
+    );
+    assert_eq!(manifests(root).len(), 2);
+    second.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn path_export_does_not_confuse_unreadable_history_with_an_empty_chain() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
