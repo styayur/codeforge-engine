@@ -1326,8 +1326,12 @@ impl McpServer {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(workspace_error(error.into())),
             }
-            let (prev_hash, mismatches, has_previous) = recheck_previous_manifest(&evidence_dir)?;
-            let content_integrity = match (has_previous, mismatches.is_empty()) {
+            let HistoryRecheck {
+                prev_hash,
+                mismatches,
+                previous_timestamp,
+            } = recheck_previous_manifest(&evidence_dir)?;
+            let content_integrity = match (previous_timestamp.is_some(), mismatches.is_empty()) {
                 (false, _) => "unverified",
                 (true, true) => "verified",
                 (true, false) => "corrupted",
@@ -1359,7 +1363,7 @@ impl McpServer {
                 planned.push((relative, content.as_bytes()));
             }
             let bundle_hash = bundle_hash(&index);
-            let generated_at = manifest_timestamp();
+            let generated_at = next_manifest_timestamp(manifest_timestamp(), previous_timestamp)?;
             let manifest = json!({
                 "schema_version": 2,
                 "generated_at": generated_at,
@@ -1895,15 +1899,31 @@ fn manifest_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
+fn next_manifest_timestamp(now: u64, previous: Option<u64>) -> Result<u64, ToolError> {
+    match previous {
+        Some(previous) if previous >= now => previous.checked_add(1).ok_or_else(|| {
+            ToolError::new(
+                "CF_EVIDENCE_HISTORY_INVALID",
+                ErrorKind::Conflict,
+                "the previous manifest timestamp cannot be advanced",
+            )
+        }),
+        _ => Ok(now),
+    }
+}
+
+#[derive(Default)]
+struct HistoryRecheck {
+    prev_hash: Option<String>,
+    mismatches: Vec<Value>,
+    previous_timestamp: Option<u64>,
+}
+
 /// Finds the manifest an export chains onto and rechecks the artifacts it recorded.
-///
-/// Returns `(previous bundle hash, mismatches, whether a manifest exists at all)`.
 /// No manifest means the first export: there is nothing to compare against, so
 /// integrity can only be `unverified`. Computing a fresh hash is not the same claim
 /// as matching one that was written earlier.
-fn recheck_previous_manifest(
-    evidence_dir: &Path,
-) -> Result<(Option<String>, Vec<Value>, bool), ToolError> {
+fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, ToolError> {
     let unreadable = |name: Option<&str>, reason: String| {
         ToolError::new(
             "CF_EVIDENCE_HISTORY_UNREADABLE",
@@ -1915,7 +1935,7 @@ fn recheck_previous_manifest(
     let entries = match std::fs::read_dir(evidence_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((None, Vec::new(), false));
+            return Ok(HistoryRecheck::default());
         }
         Err(error) => return Err(unreadable(None, error.to_string())),
     };
@@ -1959,8 +1979,8 @@ fn recheck_previous_manifest(
             latest = Some((at, name, value));
         }
     }
-    let Some((_, _, manifest)) = latest else {
-        return Ok((None, Vec::new(), false));
+    let Some((previous_timestamp, _, manifest)) = latest else {
+        return Ok(HistoryRecheck::default());
     };
     let prev_hash = manifest
         .get("bundle_hash")
@@ -1971,11 +1991,11 @@ fn recheck_previous_manifest(
         .and_then(Value::as_array)
         .filter(|entries| !entries.is_empty())
     else {
-        return Ok((
+        return Ok(HistoryRecheck {
             prev_hash,
-            vec![json!({"error": "missing artifact index"})],
-            true,
-        ));
+            mismatches: vec![json!({"error": "missing artifact index"})],
+            previous_timestamp: Some(previous_timestamp),
+        });
     };
     let mut mismatches = Vec::new();
     for (index, artifact) in recorded.iter().enumerate() {
@@ -2002,7 +2022,11 @@ fn recheck_previous_manifest(
             })),
         }
     }
-    Ok((prev_hash, mismatches, true))
+    Ok(HistoryRecheck {
+        prev_hash,
+        mismatches,
+        previous_timestamp: Some(previous_timestamp),
+    })
 }
 
 fn read_recorded_artifact(
@@ -4103,6 +4127,20 @@ mod tests {
     }
 
     #[test]
+    fn manifest_publication_order_survives_frozen_and_backwards_clocks() {
+        assert_eq!(next_manifest_timestamp(100, None).unwrap(), 100);
+        assert_eq!(next_manifest_timestamp(100, Some(100)).unwrap(), 101);
+        assert_eq!(next_manifest_timestamp(90, Some(101)).unwrap(), 102);
+        assert_eq!(next_manifest_timestamp(103, Some(102)).unwrap(), 103);
+        assert_eq!(
+            next_manifest_timestamp(90, Some(u64::MAX))
+                .unwrap_err()
+                .code,
+            "CF_EVIDENCE_HISTORY_INVALID"
+        );
+    }
+
+    #[test]
     fn a_present_directory_is_not_a_readable_evidence_artifact() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("artifact.json")).expect("directory fixture");
@@ -4142,9 +4180,12 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (_, mismatches, has_manifest) =
-            recheck_previous_manifest(dir.path()).expect("read manifest");
-        assert!(has_manifest);
+        let HistoryRecheck {
+            mismatches,
+            previous_timestamp,
+            ..
+        } = recheck_previous_manifest(dir.path()).expect("read manifest");
+        assert!(previous_timestamp.is_some());
         assert_eq!(mismatches.len(), 2);
         assert_eq!(mismatches[0]["artifact"], "removed.json");
         assert_eq!(mismatches[0]["status"], "missing");
@@ -4154,9 +4195,12 @@ mod tests {
         assert_eq!(mismatches[1]["error"], "incomplete artifact reference");
 
         std::fs::write(manifest, b"{\"artifacts\": []}").unwrap();
-        let (_, mismatches, has_manifest) =
-            recheck_previous_manifest(dir.path()).expect("read manifest");
-        assert!(has_manifest);
+        let HistoryRecheck {
+            mismatches,
+            previous_timestamp,
+            ..
+        } = recheck_previous_manifest(dir.path()).expect("read manifest");
+        assert!(previous_timestamp.is_some());
         assert_eq!(mismatches, vec![json!({"error": "missing artifact index"})]);
     }
 
@@ -4196,10 +4240,16 @@ mod tests {
         )
         .expect("write manifest");
 
-        let (prev_hash, mismatches, has_manifest) =
-            recheck_previous_manifest(&evidence_dir).expect("read manifest");
+        let HistoryRecheck {
+            prev_hash,
+            mismatches,
+            previous_timestamp,
+        } = recheck_previous_manifest(&evidence_dir).expect("read manifest");
         assert_eq!(prev_hash.as_deref(), Some("b1"));
-        assert!(has_manifest, "a readable manifest means a prior export");
+        assert!(
+            previous_timestamp.is_some(),
+            "a readable manifest means a prior export"
+        );
         assert_eq!(
             mismatches.len(),
             2,

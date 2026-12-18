@@ -480,6 +480,10 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
         "the artifacts the first manifest recorded are still on disk unchanged"
     );
     assert_eq!(second["duplicate"], json!(true));
+    assert!(
+        second["generated_at"].as_u64().expect("second stamp")
+            > exported["generated_at"].as_u64().expect("first stamp")
+    );
     assert_eq!(
         second["manifest"]["prev_hash"], manifest["bundle_hash"],
         "the second manifest must chain onto the first"
