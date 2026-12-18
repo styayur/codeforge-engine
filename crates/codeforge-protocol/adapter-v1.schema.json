@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodeForge adapter v1 discovery and handshake",
+  "oneOf": [
+    { "$ref": "#/$defs/manifest" },
+    { "$ref": "#/$defs/hello" },
+    { "$ref": "#/$defs/hello_ack" }
+  ],
+  "$defs": {
+    "id": { "type": "string", "minLength": 1, "maxLength": 64, "not": { "pattern": "[^A-Za-z0-9_-]" } },
+    "capabilities": { "const": ["diagnostics"] },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest_version", "id", "name", "capabilities"],
+      "properties": {
+        "manifest_version": { "const": 1 },
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "pattern": "\\S" },
+        "capabilities": { "$ref": "#/$defs/capabilities" },
+        "description": { "type": ["string", "null"] },
+        "executable": {
+          "type": ["string", "null"],
+          "description": "Untrusted display metadata; never used to execute an adapter."
+        }
+      }
+    },
+    "hello": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "adapter_id", "supported_versions"],
+      "properties": {
+        "type": { "const": "hello" },
+        "adapter_id": { "$ref": "#/$defs/id" },
+        "supported_versions": { "const": [1] }
+      }
+    },
+    "hello_ack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "adapter_id", "version", "capabilities"],
+      "properties": {
+        "type": { "const": "hello_ack" },
+        "adapter_id": { "$ref": "#/$defs/id" },
+        "version": { "const": 1 },
+        "capabilities": { "$ref": "#/$defs/capabilities" }
+      }
+    }
+  }
+}

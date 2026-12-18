@@ -23,3 +23,10 @@
 JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CLI history 保留 `+00:00`。Option 的缺失/null/省略、必填字段拒绝缺失/null、benchmark 缺失取 now、legacy 导入失败取有界 now 均不改。`StoredTransactionRecord` 继续承担持久化摘要，`TransactionRecord` 继续提供不带摘要的公共视图；canonical JSON、固定旧 SHA-256、纳秒排序、时间篡改拒绝及无摘要历史未验证状态保持，不升级或重写旧文件。
 
 运行 cargo test -p codeforge-core --test main_api 检查旧调用方式、未授权命令及被篡改的预览。完整验收还需执行工作区测试与 MCP 脚本。程序化服务端测试不代表外部自主客户端验收。
+
+## 第三方诊断适配器握手（开发分支）
+
+[Adapter v1 JSON Schema](../../crates/codeforge-protocol/adapter-v1.schema.json) 与 `codeforge_protocol::adapter_v1` 定义清单和 UTF-8 JSON 行握手，适配器程序不需要链接任何 CodeForge crate。
+
+- `codeforge adapter discover --root <manifest-dir>`、`codeforge adapter describe --root <manifest-dir> <id>` 读取显式目录或一级子目录的 `adapter.json`，不启动进程。
+- Windows 上，`codeforge adapter probe --root <manifest-dir> <id> --grant-executable <absolute-local-exe>` 只启动操作者信任且明确指定的 `.exe`，校验 ID、v1 版本和 `diagnostics` 能力声明；不从清单取执行路径，不传工作区源码。启动目录是该程序的安装目录，环境默认清空。进程分离不是沙箱，超时只清理直接子进程，本阶段不支持执行诊断、用户取消或非 Windows 探测。
