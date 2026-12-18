@@ -154,7 +154,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          archive=$(ls artifacts/codeforge-mcp-*.zip artifacts/codeforge-mcp-*.tar.gz 2>/dev/null | head -1)
+          archive=$(ls artifacts/codeforge-mcp-* 2>/dev/null | head -1)
           if [ -z "$archive" ]; then
             echo "no MCP archive was produced under artifacts/"
             exit 1
