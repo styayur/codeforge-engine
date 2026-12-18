@@ -1315,7 +1315,7 @@ impl McpServer {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(workspace_error(error.into())),
             }
-            let (prev_hash, mismatches, has_previous) = recheck_previous_manifest(&evidence_dir);
+            let (prev_hash, mismatches, has_previous) = recheck_previous_manifest(&evidence_dir)?;
             let content_integrity = match (has_previous, mismatches.is_empty()) {
                 (false, _) => "unverified",
                 (true, true) => "verified",
@@ -1893,33 +1893,66 @@ fn manifest_timestamp() -> u64 {
 /// No manifest means the first export: there is nothing to compare against, so
 /// integrity can only be `unverified`. Computing a fresh hash is not the same claim
 /// as matching one that was written earlier.
-fn recheck_previous_manifest(evidence_dir: &Path) -> (Option<String>, Vec<Value>, bool) {
-    let Ok(entries) = std::fs::read_dir(evidence_dir) else {
-        return (None, Vec::new(), false);
+fn recheck_previous_manifest(
+    evidence_dir: &Path,
+) -> Result<(Option<String>, Vec<Value>, bool), ToolError> {
+    let unreadable = |name: Option<&str>, reason: String| {
+        ToolError::new(
+            "CF_EVIDENCE_HISTORY_UNREADABLE",
+            ErrorKind::Conflict,
+            "the previous manifest cannot be established from disk",
+        )
+        .with_details(json!({"manifest": name, "reason": reason, "written": []}))
     };
-    let mut candidates: Vec<(u64, String, Value)> = Vec::new();
-    for entry in entries.flatten() {
+    let entries = match std::fs::read_dir(evidence_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((None, Vec::new(), false));
+        }
+        Err(error) => return Err(unreadable(None, error.to_string())),
+    };
+    let mut latest: Option<(u64, String, Value)> = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| unreadable(None, error.to_string()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("manifest-") || !name.ends_with(".json") {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&content) else {
-            continue;
-        };
+        let ty = entry
+            .file_type()
+            .map_err(|error| unreadable(Some(&name), error.to_string()))?;
+        if !ty.is_file() || ty.is_symlink() {
+            return Err(unreadable(
+                Some(&name),
+                "not a regular manifest file".into(),
+            ));
+        }
+        let content = std::fs::read(entry.path())
+            .map_err(|error| unreadable(Some(&name), error.to_string()))?;
+        let value = serde_json::from_slice::<Value>(&content)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| {
+                ToolError::new(
+                    "CF_EVIDENCE_HISTORY_INVALID",
+                    ErrorKind::Conflict,
+                    "a previous manifest is not a JSON object",
+                )
+                .with_details(json!({"manifest": name, "written": []}))
+            })?;
         let at = value
             .get("generated_at")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        candidates.push((at, name, value));
+        if latest
+            .as_ref()
+            .is_none_or(|(timestamp, filename, _)| (at, &name) > (*timestamp, filename))
+        {
+            latest = Some((at, name, value));
+        }
     }
-    // Newest first, file name as the tie-break so the choice does not depend on
-    // directory order.
-    candidates.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
-    let Some((_, _, manifest)) = candidates.into_iter().next() else {
-        return (None, Vec::new(), false);
+    let Some((_, _, manifest)) = latest else {
+        return Ok((None, Vec::new(), false));
     };
     let prev_hash = manifest
         .get("bundle_hash")
@@ -1930,11 +1963,11 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> (Option<String>, Vec<Value>
         .and_then(Value::as_array)
         .filter(|entries| !entries.is_empty())
     else {
-        return (
+        return Ok((
             prev_hash,
             vec![json!({"error": "missing artifact index"})],
             true,
-        );
+        ));
     };
     let mut mismatches = Vec::new();
     for (index, artifact) in recorded.iter().enumerate() {
@@ -1981,7 +2014,7 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> (Option<String>, Vec<Value>
             })),
         }
     }
-    (prev_hash, mismatches, true)
+    Ok((prev_hash, mismatches, true))
 }
 
 fn render_artifacts(
@@ -3997,7 +4030,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (_, mismatches, has_manifest) = recheck_previous_manifest(dir.path());
+        let (_, mismatches, has_manifest) =
+            recheck_previous_manifest(dir.path()).expect("read manifest");
         assert!(has_manifest);
         assert_eq!(mismatches.len(), 2);
         assert_eq!(mismatches[0]["artifact"], "removed.json");
@@ -4006,7 +4040,8 @@ mod tests {
         assert_eq!(mismatches[1]["error"], "incomplete artifact reference");
 
         std::fs::write(manifest, b"{\"artifacts\": []}").unwrap();
-        let (_, mismatches, has_manifest) = recheck_previous_manifest(dir.path());
+        let (_, mismatches, has_manifest) =
+            recheck_previous_manifest(dir.path()).expect("read manifest");
         assert!(has_manifest);
         assert_eq!(mismatches, vec![json!({"error": "missing artifact index"})]);
     }
@@ -4047,7 +4082,8 @@ mod tests {
         )
         .expect("write manifest");
 
-        let (prev_hash, mismatches, has_manifest) = recheck_previous_manifest(&evidence_dir);
+        let (prev_hash, mismatches, has_manifest) =
+            recheck_previous_manifest(&evidence_dir).expect("read manifest");
         assert_eq!(prev_hash.as_deref(), Some("b1"));
         assert!(has_manifest, "a readable manifest means a prior export");
         assert_eq!(

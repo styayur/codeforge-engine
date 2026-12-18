@@ -551,6 +551,52 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_export_does_not_confuse_unreadable_history_with_an_empty_chain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let args = json!({ "root": root, "destination": { "kind": "path" } });
+    let mut session = Session::spawn(root).await;
+    session.initialize().await;
+    let first = session.call_ok("evidence_export", args.clone(), None).await;
+    assert_eq!(first["content_integrity"], "unverified");
+    let original = manifests(root).pop().expect("first manifest");
+    let bytes = std::fs::read(&original).expect("original bytes");
+    let bad = evidence_dir(root).join("manifest-fixture.json");
+    std::fs::write(&bad, b"not JSON").expect("malformed manifest fixture");
+    let response = session.call("evidence_export", args.clone(), None).await;
+    assert_eq!(
+        payload(&response)["error"]["code"],
+        "CF_EVIDENCE_HISTORY_INVALID"
+    );
+    assert_eq!(
+        std::fs::read(&bad).expect("unchanged malformed file"),
+        b"not JSON"
+    );
+    std::fs::remove_file(&bad).expect("remove malformed fixture");
+    std::fs::create_dir(&bad).expect("non-regular manifest fixture");
+    let response = session.call("evidence_export", args.clone(), None).await;
+    assert_eq!(
+        payload(&response)["error"]["code"],
+        "CF_EVIDENCE_HISTORY_UNREADABLE"
+    );
+    assert_eq!(
+        std::fs::read_dir(evidence_dir(root))
+            .expect("evidence")
+            .count(),
+        3
+    );
+    assert_eq!(std::fs::read(&original).expect("unchanged original"), bytes);
+    std::fs::remove_dir(&bad).expect("remove directory fixture");
+    let next = session.call_ok("evidence_export", args, None).await;
+    assert_eq!(
+        next["manifest"]["prev_hash"],
+        first["manifest"]["bundle_hash"]
+    );
+    assert_eq!(next["content_integrity"], "verified");
+    session.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_servers_retry_path_exports_after_workspace_contention() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
