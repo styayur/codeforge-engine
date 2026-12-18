@@ -26,6 +26,15 @@ codeforge scan .
 codeforge review . --json
 ```
 
+Excerpt from `codeforge scan .` with v1.1.1 in a folder containing one Python file:
+
+```text
+Languages:
+  Python           1 files          16 bytes
+Engines:
+  Python Tree-sitter Adapter available
+```
+
 Use the JSON report to inspect findings alongside the source. To share results
 with a SARIF consumer, run `codeforge review . --sarif > codeforge.sarif`.
 Review paths, source excerpts and tool output before sharing reports.

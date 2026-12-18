@@ -22,6 +22,15 @@ codeforge scan .
 codeforge review . --json
 ```
 
+在仅含一个 Python 文件的目录中运行 `codeforge scan .`，v1.1.1 的部分输出如下。
+
+```text
+Languages:
+  Python           1 files          16 bytes
+Engines:
+  Python Tree-sitter Adapter available
+```
+
 对照源码检查 JSON 报告中的发现。需要 SARIF 时可运行 `codeforge review . --sarif > codeforge.sarif`。
 分享前检查报告中的路径、源码片段和工具输出。
 
