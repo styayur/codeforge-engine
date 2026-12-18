@@ -1,11 +1,10 @@
 # 迁移说明（MIGRATION_NOTES）：v1.1.1 → Genesis（v2.0.0-rc 候选）
 
-> **合并前兼容性修订**（相对 main 8e4cc1c）。下文记录各开发阶段的候选设计。第 3 节列出的 crate、AI 接口、任务类型、引擎清单、同步入口及 Chrono 快照字段已恢复，旧结构体仍支持按原字段构造。新增接口与安全行为以 [兼容说明](PUBLIC_API.md) 为准。
+> **当前时间迁移决定**：以 main `0bd1b37` 为集成基线，在 `genesis/timestamp-migration` 上为 Genesis 2.0 下一候选迁移公共时间类型。主线 #89 的兼容、安全与接口恢复成果保留；Chrono 字段改型是本次明确的 Rust API 迁移，详见 §3.3 与 [兼容说明](PUBLIC_API.md)。本地旧候选 `2ec5d6c` 的四批与 GNU 313/0/3 证据只属于旧候选，不代替此集成版本。
 
 
-> 状态：**候选（candidate），未发布**。本文件描述 `genesis/g1-implementation` 分支相对已发布的 `v1.1.1`（`aaf1e13`）在**对外可见行为**上的差异，供评审与后续切版参考。
-> 分支尚未合并 `main`、未打 tag、未发布 release；下述条目以「已落地并测试」与「候选待决」两类标注。
-> 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。相关：[ACCEPTANCE_MATRIX.md](ACCEPTANCE_MATRIX.md)、[EXECUTION_STATE.md](EXECUTION_STATE.md)、[../ARCHITECTURE.md](../ARCHITECTURE.md)。
+> 状态：**后续候选，未发布**。原 #89 已合入 `54a4d34`，旧分支已删除；本次使用新分支，不改写已合并 PR。下文旧开发阶段的设计与证据保留为历史，不能视为当前主线实现。
+> 已发布 `v1.1.1`（`aaf1e13`）与 `v2.0.0-rc.4` 不变，下一 rc.5 仍只准备，不打标签或发布。相关：[ACCEPTANCE_MATRIX.md](ACCEPTANCE_MATRIX.md)、[EXECUTION_STATE.md](EXECUTION_STATE.md)、[../ARCHITECTURE.md](../ARCHITECTURE.md)。
 
 ## 0. 阅读前提：什么算「对外契约」
 
@@ -60,9 +59,9 @@
 | **git 写路径必须经政策引擎分级**（PB-07l，[ADR-0019](adr/ADR-0019-git-write-path-policy-grading.md)） | `codeforge-git` 的 `create_branch`（`switch -c`）/`stage_paths`（`add --`）/`commit`（`commit -m`）/`push_branch`（`push -u origin`）经 `GitRepository::run` 直接 `Command::new("git")` 派生，**从不咨询政策引擎**；`GitRepository` 无授权字段 ⇒ 任何持有 handle 的调用方都能写仓/推送，**与宿主是否获授权无关**（与相邻 `gh pr` 已由 PB-07k 提到 `Publish` 形成不对称：网络发布动作被分级、本地 git 写动作没有） | `GitRepository` 增私有 `authorization`/`policy_root` 字段与 `with_authorization`/`with_policy_root` builder（`discover` 默认不绑 ⇒ "未绑即拒"）；写方法在 `require_enumerated_programs` 之后、`run` 之前调 `enforce_policy`——`create_branch`/`stage_paths`/`commit` 按 `Write`、`push_branch` 按 `Publish`，缺根 ⇒ `GitError::PolicyDenied{CF_POLICY_ROOT_MISSING}`、缺授权 ⇒ `CF_POLICY_DENIED`、引擎拒绝透传其码（publish 级为 `CF_POLICY_PUBLISH_DENIED`）；只读方法（`branch`/`head_commit`/`is_clean`/`changed_files`/`diff`）不分级，`Analyze` 默认开放。fleet `pr` 流程把 grant 传进 handle：`PrManager::create_branch`/`publish` 增 `authorization` 参数，`FleetRunOptions`/`RepoExecutionContext` 增 `authorization` 字段**默认 `Authorization::ambient()`**（读 `CODEFORGE_ALLOW_*` + 可信 TOML，与 `CodeForgeEngine`/MCP 同源）。**迁移动作**：① 直接调 `GitRepository::create_branch/stage_paths/commit/push_branch` 的消费者（绕过 `PrManager`）现在必须显式 `.with_policy_root(...).with_authorization(...)`，否则得到 `GitError::PolicyDenied`——这是收紧而非回归；② `fleet --open-pr` 的 git 写动作现受 `CODEFORGE_ALLOW_WRITE`/`_PUBLISH`（或可信政策文件）管辖，与 PB-07k 的 `gh pr` 分级对齐；③ 只读富化（`impact`/`changed_files`/`diff` 等）行为不变。**未变**：git 派生方式仍是 `Command::new("git")`（收编进 `run_command` 归 ADR-0014 决策 5 的独立重构）、`policy_root` 仍为 `PathBuf` 未类型化（归 ADR-0013 决策 6）、dry-run 与回滚仍是余项 | git 集成 `spawn_hardening` 新增 `an_unbound_handle_refuses_write_actions`（未绑 handle 的 `stage_paths`/`commit` 被拒为 `CF_POLICY_ROOT_MISSING`，工作树未变、无程序运行）与 `a_write_only_grant_refuses_a_publish_level_push`（`Write`-only grant 拒绝 `Publish` 级 `push_branch`，码 `CF_POLICY_PUBLISH_DENIED`，证明"能本地执行"≠"能发布"）；既有 `a_pre_commit_hook_cannot_run_through_the_commit_path` **断言零删改**，只把 handle 构造改为显式携带 `Authorization::for_workspace(HostSession, root, [Write], [])`。本机 GNU：**37 阶段 279 passed / 0 failed / 3 ignored**（git 集成 `spawn_hardening` 2 → 4）、clippy 0 warning、fmt exit 0。**未验**：远端真实 `push`/PR 发布属外部状态变更须单独授权；fleet `--open-pr` 全流程真实运行需 `gh` + 真实远端，本机以"构造 handle + 断言拒绝/放行"覆盖 |
 | **CLI 在飞取消与独立退出码**（PB-07d，[ADR-0023](adr/ADR-0023-cli-inflight-cancellation.md)） | `codeforge verify` 与 `codeforge apply --apply` 在长操作中按 Ctrl-C 会**直接杀进程**：既不优雅退出也不走取消语义，且 `exit_code_for` 是纯措辞映射、**无取消分支**——取消的 verify 会先命中 `contains("verification")` 被误判为退出码 **2（验证失败）**，把"用户主动中断"混同为"验证跑挂了"，脚本无法区分 | `main` 经 `spawn_ctrl_c_cancellation()` 建一个 `CancellationToken` 并 spawn 一个 `tokio::signal::ctrl_c()` → `cancel_token_on` 的任务，token 显式传进 `verify`/`apply` 并喂给引擎**已存在**的取消变体 `verify_with_cancellation`/`apply_preview_with_cancellation`（CLI 是缺失的**信号源**，不是新汇点）；`exit_code_for` 在 `verification` 分支**之前**新增取消分支 ⇒ 退出码 **7**。**迁移动作**：依赖退出码的脚本/CI 现在能区分"被中断（7）"与"验证失败（2）"；`verify`/`apply --apply` 变为可 Ctrl-C 中断。**未变**：MCP 工具面与线协议**零变化**（CLI 不经 MCP）；`review`/`refactor`/`optimize`/`benchmark` 仍无取消变体（Ctrl-C 对它们仍是杀进程）；引擎取消汇点与 MCP `notifications/cancelled` 接线不变 | cli `tests::a_fired_signal_cancels_the_token` / `an_unfired_signal_leaves_the_token_running` / `a_cancelled_operation_maps_to_its_own_exit_code`。**如实标注**：CLI 单测**不**直接断言"已触发的 token 取消在飞 verify"——取消汇点在 `run_command` 的子进程 spawn 前才查 token，空工作区无文件、无配置校验器时 `verify_with_cancellation` 诚实返回 `syntax: Passed`（"0 source files parsed"）而非取消；该取消行为已在 `codeforge-verification`（`pre_cancelled_token_short_circuits_spawn`）与 `codeforge-mcp`（`stdio_cancellation`）层证明。本机 GNU **37 阶段 282 passed / 0 failed / 3 ignored**（279 + 3 条 CLI 新测）、clippy 0 warning、fmt exit 0。**未验**：真实 Ctrl-C 端到端需 TTY、本机未取证据；`review`/`refactor`/`optimize`/`benchmark` 取消变体属引擎层另案；取消与事务回滚的交互未端到端验证；Windows `ctrl_c()` 控制台事件差异未在 runner 取证 |
 
-## 3. Rust 公共 API 破坏性移除（死代码清理，D-07/D-08/D-09）
+## 3. 历史 Rust 公共 API 移除（死代码清理，D-07/D-08/D-09）
 
-以下 `pub` 项已删除。删除前已用 ripgrep 证实 **crates 内 `.rs` 零引用**；**未在 crates 之外穷尽核验外部 Rust 消费者**（诚实标注为待决风险，见 [RISKS.md](RISKS.md) §3）。若存在外部消费者，这属破坏性变更，需要主版本号迁移。
+以下记录旧候选的移除与当时的引用调查；main 已恢复 plugin、scheduler、AI、任务类型及相关清单，本次不再移除。旧调查仅证实 **crates 内 `.rs` 零引用**，没有穷尽外部消费者，不能据此决定当前公共接口删除。
 
 | 移除对象 | crate | 提交 | 备注 |
 |---|---|---|---|
@@ -88,7 +87,7 @@
 | `serde` 依赖 | `codeforge-workspace` | 移除 | 该 crate 无任何 serde derive（`Cargo.toml` 里是未使用依赖）；`Cargo.lock` 相应少一条边 |
 | `FleetError::EvidencePathRejected { id, reason }` | `codeforge-fleet` | 新增变体 | **非穷举 `match`** 的外部消费者会编译失败；CLI/桌面侧只取 `to_string()`，工作区内无结构化匹配依赖。旧行为是静默按内容拼路径写出去，没有对应错误 |
 
-### 3.2 Chrono 迁移第一批：工具链快照时间
+### 3.2 历史 T1：工具链快照时间（后于此的主线恢复不由本段描述）
 
 `ToolchainSnapshot.captured_at` 从 `chrono::DateTime<Utc>` 改为 `codeforge_protocol::Timestamp`，属于 **Rust 公共字段类型破坏性变更**；直接构造快照的消费者改用 `Timestamp::now()` 或字符串 `.parse::<Timestamp>()`。`Timestamp` 由已锁定的 `time 0.3.55` 提供 UTC 时钟与历法（MSRV 1.88，MIT/Apache-2.0，项目 MSRV 1.90 不变），自行保留旧 JSON 的 UTC `Z`、0/3/6/9 位精度、偏移归一、闰秒、扩展年份及宽松历史输入；`to_rfc3339()` 保留 CLI `+00:00` 拼写。不提供 Chrono 全 API 兼容层。
 
@@ -96,27 +95,31 @@
 
 T1 补充验收新增不依赖 Chrono 预期的固定输入/输出测试：21 条有效拼写、5 类非字符串、12 条非法时间和 3 条有效偏移边界，另钉住闰秒排序及快照 JSON 整体字节。保留原 29 条命名样本与 3150 项循环对照（10 年份 × 3 日期 × 3 钟点 × 7 精度 × 5 偏移），共 3179 项；原记录的 2700/2729 为漏计一项精度。`dd02394` 的 Windows/Ubuntu 运行及 Rust 1.90.0 编译检查证据、补充测试的独立状态见 [验收矩阵 §4](ACCEPTANCE_MATRIX.md#4-ci--供应链8)。现有 advisory ignore、到期日、阈值、版本和两份 generated Schema 均不修改。
 
-### 3.3 Chrono 迁移第二批调查：剩余公共时间字段清单
+### 3.3 当前集成迁移清单（main `0bd1b37` → 下一 Genesis 2.0 候选）
 
-> 只读调查，不含实现。字段均位于 `crates/codeforge-protocol/src/lib.rs`（根模块 `codeforge_protocol`）。`DT`＝`chrono::DateTime<Utc>`。
+字段均位于 protocol 根模块。下表行号属于未修改的 main `0bd1b37`，不是旧 T2 或新候选行号；`DT`＝`chrono::DateTime<Utc>`。当前主线为 12 字段＋1 参数，新候选统一改为 `Timestamp`，不整段回退兼容恢复提交。
 
-| 字段／签名（核实行号） | 当前类型 | 对外 API 影响 | 序列化 | 下游依赖 | 迁移风险 | 建议批次 |
-|---|---|---|---|---|---|---|
-| `Diagnostic.reviewed_at`（616） | `Option<DT>` | 公共字段改类型破坏构造/赋值；`with_disposition` 写 now（712） | 缺失/null→None，None 不输出 | evidence 完整 Diagnostic；MCP diagnostics_run 投影不含它 | Option 语义与缺省输出不变 | 3（与 Baseline 同行） |
-| `BenchmarkResult.timestamp`（1226，`default_timestamp` @1243 为私有 prompt） | `DT` | 公共字段破坏；缺省时钟不能漏迁 | 缺失取缺省 now；null/非法串报错 | benchmark 生产者（`codeforge-benchmark:120`）→ core OptimizationReport / fleet cache 嵌套 | **嵌套进 TransactionRecord.benchmarks 的历史 canonical SHA** 必须字节稳定 | 2 |
-| `BaselineEntry.first_seen`（1432）／`last_reviewed`（1434） | `DT`／`Option<DT>` | 公共字段破坏 | 必填（缺失/null 报错）；Option None 不输出 | baseline load/save、review 双时钟（`codeforge-baseline:302,475`）；legacy `accepted_at` 用 `parse_from_rfc3339`（563） | legacy parser 是另一个入口，接受/拒绝与回退边界不能机械迁；不要顺带改双时钟/条目顺序/first_seen 重写 | 3 |
-| `FleetRunSummary.started_at`／`finished_at`（1574–1575）＋`from_repositories(started_at: DT)`（1598） | `DT` | 7 字段加 1 个含 Chrono 的公开参数，调用方也破坏 | 均必填缺失报错 | fleet runner 173/1670 造 now；run.json/CLI 读回 | 签名面；语义低风险 | 1 |
-| `TransactionRecord.created_at`（1687） | `DT` | 公共字段破坏 | 必填；进入历史降序排序、canonical JSON 与 SHA-256 | transform 211 造 now、324–352 排序、503 哈希 | **最高风险**：历史排序、等价拼写、篡改拒绝、真实 CLI history | 4（最后） |
+| 字段／签名（主线行号） | main → 候选 | 构造、存储与下游 | 保持的契约 |
+|---|---|---|---|
+| `TaskRecord.submitted_at/started_at/finished_at`（25/27/29） | `DT/Option<DT>/Option<DT>` → `Timestamp/Option<Timestamp>/Option<Timestamp>` | 主线未发现第一方运行时构造或消费；保留公共类型，main_api 新调用示例与旧 JSON 测试覆盖 | submitted 必填；started/finished 缺失/null→None 并省略输出。scheduler 使用独立 TaskResult/Duration，不机械换型 |
+| `Diagnostic.reviewed_at`（644） | `Option<DT>` → `Option<Timestamp>` | `with_disposition` 默认时钟、审核链、完整 Diagnostic 序列化 | 缺失/null→None；None 不输出 |
+| `BenchmarkResult.timestamp`（1407）、私有 `default_timestamp`（1424） | `DT` → `Timestamp` | 四个 compare 入口经授权执行后构造；core/fleet/事务嵌套 | 缺失取 now，null/非法拒绝；嵌套 canonical SHA 保持 |
+| `ToolchainSnapshot.captured_at`（1582） | `DT` → `Timestamp` | Default、fleet doctor、工件 tools.json | 必填；Default 有界 now；doctor CLI JSON 不新增字段 |
+| `BaselineEntry.first_seen/last_reviewed`（1613/1615） | `DT/Option<DT>` → `Timestamp/Option<Timestamp>` | review 双时钟、load/save、legacy `accepted_at` | 必填与 Option 语义、条目顺序不变；legacy 独立 RFC3339 解析失败仍取 now，不用宽松 FromStr 扩大接收范围 |
+| `FleetRunSummary.started_at/finished_at`（1755/1756）、`from_repositories(started_at)`（1779） | `DT` → `Timestamp` | runner 开始时钟、summary 结束时钟、run.json | 必填、UTC JSON 与参数传播不变 |
+| `TransactionRecord.created_at`（1868）、`StoredTransactionRecord.created_at`（1878） | `DT` → `Timestamp` | apply_with_cancellation → Stored；apply/history → 公共视图；verified_history/undo/原子存储 | 职责划分与摘要算法不变，纳秒降序、旧 SHA、时间篡改拒绝、无摘要未验证及真实 CLI 字节保持 |
 
-新增 Timestamp 只给 `now`/解析/`Ord`/`to_rfc3339`，不是 Chrono 全 API 兼容层，故以上切换均为 Rust 源码破坏性变更，即使 JSON 不变。桌面 [types.ts](DESKTOP_NOTES.md) 尚无时间类型改写需求；`codeforge-mcp/src/ledger.rs` 的 `at: u64` 与 TTL `Instant` 不属于本迁移。
+直接构造/赋值需改为 `Timestamp::now()` 或 `input.parse::<Timestamp>()?`。必须保留旧独立 RFC3339 接收范围时使用 `Timestamp::parse_from_rfc3339(input)?`；返回错误为 `TimestampParseError`，不是 Chrono 错误分类。`Ord` 支持纳秒及闰秒排序，JSON 为 UTC `Z` 与 0/3/6/9 精度，`to_rfc3339()` 为 `+00:00`。这是明确的 Rust 源码迁移，不声称 Chrono 全 API 兼容，也不引入两套长期并行模型。
 
-生产路径未见必须保留 Chrono 的时区/DST/历法运算需求；保留 Chrono 的理由是「协议/字节兼容尚未全部证明」而非能力依赖，故不机械全换。是否真正移除 5 个成员的 `chrono.workspace`（baseline/benchmark/fleet/protocol/transform）须等以上批次 + 双平台/`rustc 1.90` 证据 + 历史字节与 `cargo deny` 到期处置评审，R-22 在此之前不 Closed；`timestamp.rs` 测试内的 Chrono 仅作 parity oracle，不建议移入生产。
+旧本地恢复点 `92d5254`、`15afb60`、`7790b54`、`0150e80`、`2ec5d6c` 保留。3179 项原 Chrono serde 对照、独立固定 Golden、固定历史 SHA `23f13b88b6b615c7365f986de95b80d98844104c53376897a10e6afe43150b70`、严格解析与真实 CLI 测试按当前结构迁入，不能用旧 GNU 313/0/3 或 T1 runner 替代新候选验证。插件、调度器、AI 与未涉及时间的 main_api/安全测试保留。
+
+`mcp::ledger` 的整数时间、TTL Instant、scheduler/verification 的 Duration 与文件 SystemTime 不属于公共时间类型迁移。协议开发测试仍保留 Chrono oracle，生产/build/dev/features/lock 需在新图重查；R-22 只有满足原关闭条件才可关闭或移除 ignore，不延长到期日或降低门禁。
 
 ## 4. 数据格式兼容性
 
 | 文件 | 变更 | 读旧/写新策略 | 状态 |
 |---|---|---|---|
-| `.codeforge/history/*.json` | 新增 `integrity` 字段 | 加载时校验完整性 | **待核验**：旧版无 `integrity` 的历史文件在加载时的确切行为（拒绝 vs 视为可信重建）需实测确认，见 §6；未确认前不得声称「旧历史无缝兼容」 |
+| `.codeforge/history/*.json` | StoredTransactionRecord 的 `integrity` 字段 | 保留摘要校验与公共视图转换 | 固定旧 JSON/SHA 与无摘要样本保留；无摘要保持 None/未验证，不自动升级或回写。新候选的实际存储、排序及 CLI 验证单列，不借用历史 runner |
 | `baseline` / `fleet` 报告 | 本轮未改 schema | — | 引入 `schema_version` 属 M3/M4 计划（[MIGRATION_PLAN.md](MIGRATION_PLAN.md) §5），候选未落地 |
 
 ## 5. 版本标识与切版清单（下一个候选 = `v2.0.0-rc.5`，未执行）
@@ -155,7 +158,7 @@ T1 补充验收新增不依赖 Chrono 预期的固定输入/输出测试：21 �
 ## 6. 未验证 / 待决（不得记为通过）
 
 - 外部 Rust crate 是否引用第 3 节移除的符号（仅证 crates 内零引用，见 [RISKS.md](RISKS.md) §3）。
-- 旧 `.codeforge/history` 文件在无 `integrity` 字段时的确切加载行为（拒绝 / 静默通过 / 需一次性升级命令）。
+- 当前集成候选的 Windows/Ubuntu 与 Rust 1.90 runtime、分支头供应链和真实外部 Agent 验收须取得本候选证据；历史 T1/T2、#89 结果不能替代。无摘要历史必须保持未验证，不升级回写。
 - Windows 平台符号链接/junction/长路径/UNC、进程树残留实发率——须在 Windows runner 实测（本机 GNU 目标未覆盖，见 [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md) §4）。
 - PB-07 第一阶段的跨平台测试口径**已由真机 runner 闭合**：CI run 49333886448（commit `9252caf`）windows-latest 作业 `151810234897` 跑绿 `relative_path_rejects_reserved_names_and_colons_on_windows`、`replace_paths_matches_a_differently_cased_windows_spelling`、`preview_rejects_reserved_device_name_on_windows`、`relative_is_case_insensitive_on_windows`（24 阶段 238 passed / 0 failed），ubuntu-latest 作业 `151810234532` 跑绿 `relative_path_keeps_unix_legal_names_on_unix`、`preview_rejects_symlink_escape`、`rejects_symlink_escape_from_workspace`（24 阶段 235 passed / 0 failed）。**仍未做**的是同一条链路的逐字节产物比对："磁盘/线格式不变"目前仍是类型与构造点层面的论证 + 既有断言仍绿，须对 `9252caf^` 与 HEAD 各建一次 worktree 跑证据导出，比对 `manifest-*.json` 与 `.codeforge/history/*.json`。macOS 侧本轮无任何运行证据（`ci.yml` 无 macos 作业）。第二阶段的三条新测**已取到真机 runner 结果**：CI run `49484728833`（commit `c9e1710`）windows-latest 作业 `152336539874`（24 阶段 241 passed / 0 failed / 3 ignored）与 ubuntu-latest 作业 `152336539380`（24 阶段 238 passed / 0 failed / 3 ignored）两侧均见 `binding_resolves_a_root_the_caller_spelled_plainly`、`manifest_artifact_names_cannot_reach_outside_the_evidence_directory`、`evidence_ids_cannot_name_a_directory_outside_the_report_root` 三条 `... ok`；同一提交的 Security `49484728758`、CodeQL `49484722658`、GLib `49484728706` 全 success。
 - PB-07c（[ADR-0014](adr/ADR-0014-spawn-policy-root.md)）的执行根两条判定**真机结果已回填**：CI run `49490314191` @ `3463452` 三作业全 success——windows-latest `152355111864` 24 阶段 **244 passed / 0 failed / 3 ignored**、ubuntu-latest `152355112197` 24 阶段 **241 passed / 0 failed / 3 ignored**（两侧平台专属 `#[cfg]` 测数量差 3 与本分支既有口径一致）、Rust 1.90 MSRV `152355112348` success；三条新测 `missing_policy_root_is_refused_not_unchecked`、`cwd_outside_the_policy_root_is_refused`、`unbound_policy_root_binds_root_missing_reason` **在两侧均 `... ok`**；同提交 Security `49490314283`、CodeQL `49490308584`、GLib `49490314112` 全 success。

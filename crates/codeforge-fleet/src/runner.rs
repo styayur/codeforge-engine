@@ -3,12 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use codeforge_core::{CodeForgeEngine, ReviewOptions};
 use codeforge_git::GitRepository;
 use codeforge_protocol::{
     FileEdit, FleetRunSummary, Language, Patch, ProjectProfile, RepoRunStatus, RepoRunSummary,
-    RiskLevel, SourceRange, TextEdit, ToolGap, ToolchainSnapshot, Transformation,
+    RiskLevel, SourceRange, TextEdit, Timestamp, ToolGap, ToolchainSnapshot, Transformation,
     TransformationClass, VerificationResult, VerificationStatus,
 };
 use codeforge_transform::{ApplyOptions, PreparedChange, TransactionManager};
@@ -163,7 +162,7 @@ impl FleetRunner {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
-        let started_at = Utc::now();
+        let started_at = Timestamp::now();
         let mut tasks = tokio::task::JoinSet::new();
         let mut task_ids = std::collections::BTreeMap::new();
         for repository in repositories {

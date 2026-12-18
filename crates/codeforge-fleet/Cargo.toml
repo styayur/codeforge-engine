@@ -16,7 +16,6 @@ codeforge-protocol.workspace = true
 codeforge-transform.workspace = true
 codeforge-verification.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 globset.workspace = true
 serde.workspace = true
 serde_json.workspace = true

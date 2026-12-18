@@ -1,10 +1,16 @@
 # 执行状态（EXECUTION_STATE）
 
 > 本文件是施工期恢复点。每次阶段性提交后更新，不得依赖聊天记录作为唯一进度来源。
-> 分支：`genesis/g1-implementation`。审计基线：远端 `main` @ `9c04c556fea2`。
-> 本地工具链：`cargo +stable-x86_64-pc-windows-gnu`（排除 `codeforge-desktop`；无 MSVC）。
+> 当前候选分支：`genesis/timestamp-migration`；集成基线：main `0bd1b37c179c887d36c756895d213b1a4aea89b6`。原 #89 已合入 `54a4d34`，不改写已合并 PR。
+> 本地验证工具链：`cargo +stable-x86_64-pc-windows-gnu`（排除 `codeforge-desktop`；不作为 MSVC runner 证据）。
 
 ## 1. 当前状态
+
+- **当前时间迁移候选（2026-12-18）**：用户明确选择 Genesis 2.0 公共时间类型迁移。main `0bd1b37` 的 12 个公共时间字段与 fleet 构造参数仍为 Chrono；新隔离候选按当前结构改为 `Timestamp`，保留 TaskRecord、plugin/scheduler/AI、TransactionRecord/StoredTransactionRecord 职责、安全与非时间兼容测试。完整清单与调用方式见 MIGRATION_NOTES §3.3 / PUBLIC_API。分支删除不再是阻塞。新候选 protocol GNU 62 passed / 0 failed / 0 ignored；完整工作区及远端验证仍在进行，MSRV runtime 步骤已准备，不记 PASS；新候选 locked 全工作区/all-features/target-all 图的 normal+build 无 Chrono，dev/features 仍为 protocol oracle 0.4.46；deny exit 0（41 warning），audit exit 0（无漏洞，Chrono/proc-macro-error 两条失维护告警）。R-22 仍 Open，原 ignore/expiry 保留。两工作树 Schema 各按其原始字节保护，不互相覆盖。
+- **旧本地候选（历史）**：`2ec5d6c` 及四批恢复点 `92d5254` / `15afb60` / `7790b54` / `0150e80` 保留在原本地分支。该候选 GNU fmt、clippy、工作区测试（排除 desktop，313/0/3、37 阶段）与 MCP build exit 0；未发布，不代替当前集成验证。
+- **T1 补充 runner（历史）**：源 `2634678802913c5dae228c194b6d5e440aaf558c`，实际 PR merge checkout `760e9f0c5b00f5bee8456632e6f54a57818e92e7`，CI `50033054128` 七 job success；Windows `154235495108` 312/0/3、Ubuntu `154235495327` 309/0/3，均 26 二进制，新增三 Golden 与真实 CLI 逐名 ok。MSRV `154235495322` 仅 1.90 check；GLib `50033054339` success。同 run archive 两平台 release/解包/harness 42/91/43 全 true，transfer `154242763149` / `154242763181` 复检同两原 ZIP，不再作为 pending，但不是新候选/真实外部 Agent/发行证据。
+
+### 历史恢复点（以下实现描述仅适用于各自 SHA，不描述当前 main）
 
 - **Chrono T1：工具链快照（2026-12-17，`dd02394` runner 已回填）**：`ToolchainSnapshot.captured_at` 及 fleet doctor 构造点改用 protocol `Timestamp`（锁定 `time 0.3.55`），是 Rust 公共字段类型变更，不声称全 API 兼容。该点本机 Windows GNU fmt、scoped clippy、cargo-deny 均通过；protocol 57、transform 12、baseline 13、fleet 20、真实 CLI 3 均 0 failed / 0 ignored。[CI run 49973897313](https://github.com/styayur/codeforge-engine/actions/runs/49973897313) PR head 为 `dd02394`，检出的 merge ref `b4a0d64` 与该点仅两个工作流文件不同。Windows MSVC `154038540017` 为 309/0/3、Ubuntu GNU `154038539988` 为 306/0/3，均 26 阶段；四条 T1 测试、历史摘要和真实 CLI 测试两侧逐名通过。MSRV `154038539697` 使用 `rustc 1.90.0` 进行 workspace all-targets locked check，成功但不冒充在 1.90 上运行测试。原日志留仓库外 `D:/temp/cf-track2/ci-49973897313-*-job.log`。新加的独立 Golden Tests 与前述 runner 不同批，单列于 ACCEPTANCE_MATRIX §4；旧对照实际为 29 + 3150 = 3179 项。其它时间仍用 Chrono，R-22 不闭合；历史摘要、ignore/expiry/阈值、版本、两份 generated Schema 未改。
 

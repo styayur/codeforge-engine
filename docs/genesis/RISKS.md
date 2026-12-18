@@ -28,7 +28,7 @@
 | R-19 | 迁移期双实现漂移 | fleet 与 core 已存在重复实现（`fleet/src/runner.rs:1387` vs `core/src/lib.rs:1312`；`:1137` vs `:369-378,471-491`；`:1076` vs `:493-505`） | 行为分叉、闸门不一致 | 中 | 先加后减、每步删除旧路径、依赖图门禁 | G1–G5 |
 | R-20 | 桌面端声明与实现不一致 | 设置页文本（“Source upload Disabled”“Telemetry Disabled”）未由代码强制；桌面端默认 `includeExternal=true`（`apps/desktop/src/App.tsx:154,214`） | 用户误判安全状态 | 中 | 能力以代码为准并在 UI 标注实际状态 | G1/G5 |
 | R-21 | **安全门禁的审计对象与发行对象不是同一棵树** | G1 分支自 `b52f325` 分叉后**从未合入** `origin/main` 的 `9c04c55`，而该提交才是审计基线。后果（2026-12-14 实测）：分支 `Cargo.lock` 锁 `serde_json 1.0.154`，本机 `cargo audit` **exit 1、3 条漏洞**（RUSTSEC-2026-0649 RawValue 跳过 JSON 校验、RUSTSEC-2026-0650 解析不可信输入可栈溢出、RUSTSEC-2026-0659 bool 作 map key 产生非 UTF-8 错误，修补版本分别 ≥1.0.157/≥1.0.157/≥1.0.156）；而 `Security` 工作流的 `cargo-audit` job 在同一天**success**——因为 `pull_request` 事件审计的是 merge ref（已含 main 的 1.0.157），两侧加载的都是 1643 条告警、扫的都是 520 个依赖，差异只在 lockfile。同一提交还带来 Actions SHA 固定、`dompurify 3.4.17→3.5.1`、Monaco editor 过滤器补丁。**已发布资产受影响**：`git show v2.0.0-rc.4:Cargo.lock` 亦为 `1.0.154`，故 rc.4 的 CLI/桌面包内含上述三条已修补告警 | 「CI 绿」被误读为「分支可发行」；门禁对其未审计的树负责；已发布候选带已知可修告警 | **高** | 已合入 `origin/main`（`69147ea`，merge-tree 预检无冲突）；**部分处置（2026-12-14）**：`security.yml` 加 `workflow_dispatch`（`ec3042a`）并对分支头手动触发 run `49318847230`，四 job 全绿——首次取得 `ec3042a` 自身的 audit/deny 证据（audit 末行 `warning: 2 allowed warnings found`，无 serde_json）。**未消除**：该证据依赖人工触发，push（仅 `main`）与 schedule 无各自记录；切候选前必须先确认分支不落后主干（已写进 MIGRATION_NOTES §5 发布前清单） | G1（已处置，流程项待做） |
-| R-22 | 直接依赖 `chrono` 被上游判定为不再维护 | `RUSTSEC-2026-0543`（advisory 原文：`informational = "unmaintained"`、`[versions] patched = []`、「all versions are affected」，推荐替代 jiff / time）；`Cargo.lock` 锁 `0.4.45`，crates.io 最新为 `0.4.46`（2026-12-10，同样受影响）；使用面：直接声明 `chrono.workspace = true` 的是 5 个成员（`codeforge-baseline`/`-benchmark`/`-fleet`/`-protocol`/`-transform`），根 `Cargo.toml` 以 `features = ["serde"]` 引入，即报告时间戳的序列化格式由 chrono 决定 | 无补丁版本可升，时间戳/报告日期的维护与后续告警只能自担；不加处置时 cargo-deny 的 `unmaintained = "workspace"` 会因此恒红 | 中 | 接入门禁时以**到期自封**的单条 ignore 记录（`expiry = 2027-06-30`，见 [ADR-0012](adr/ADR-0012-supply-chain-gate.md) 决策 5），迁移选择由 D-16 决定；`cargo-audit` job 继续并行告警 | G2/G5（需决策 D-16） |
+| R-22 | `chrono` 失维护（Open） | `RUSTSEC-2026-0543`：unmaintained、patched为空、所有版本受影响。当前 main `0bd1b37` 的12公共字段与五生产依赖边仍使用Chrono；新Timestamp候选移除生产使用，protocol dev oracle仍锁0.4.46 | 生产退出不等于全依赖图退出，不能用旧本地候选结论覆盖新图 | 中 | D-16已选time；保留3179对照及独立固定兼容数据。重查新候选normal/build/dev/features/lock与原生/MSRV runtime及供应链证据；原单条ignore expiry=2027-06-30不改。只有剩余Chrono依赖处理、等价测试保留且满足原关闭条件，才可关闭/移除豁免 | 新候选集成验收中，不续期、不降门禁 |
 
 ## 2. 需要用户决策的问题
 
@@ -49,7 +49,7 @@
 | D-13 | fleet 是否保留独立闸门 | 保留 / 降级为复用 `agent`+`policy` | **降级**（闸门必须唯一） | 阻塞 G5 |
 | D-14 | 证据保留期与体积策略 | 永久保留 / 按期归档 / 按敏感度分级 | 分级 + 定期归档，保留期由用户定 | 不阻塞 G4 |
 | D-15 | 破坏性变更的版本策略 | 语义化主版本 / 长期兼容分支 | 语义化主版本 + 迁移说明 | 不阻塞 G1 |
-| D-16 | `chrono` 替代方案（R-22） | A 迁移 `jiff` / B 迁移 `time` / C 保持 chrono 并在 ignore 到期（2027-06-30）前再评估 / D 推迟到 G2 | **A 或 B，且在 G2 内完成**：5 个成员直接依赖、报告时间戳序列化随库改变，需要兼容测试；C 只是把债务推到到期日 | 不阻塞 G1（门禁已以到期 ignore 接通） |
+| D-16 | `chrono` 替代方案（R-22） | **已选择 B：time 0.3.55 + protocol Timestamp** | 2026-12-18 用户明确：在 main `0bd1b37` 上隔离集成 Genesis 2.0 公共时间类型迁移，保留其他兼容/安全成果；12 字段＋1参数，JSON/CLI/旧摘要兼容。Chrono dev oracle 暂保留，不能把 production 移除说成全图移除 | 新候选验证与 R-22 关闭条件单列；分支删除不再是阻塞 |
 
 ## 3. 未验证假设
 

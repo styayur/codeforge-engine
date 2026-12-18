@@ -73,7 +73,7 @@ impl Doctor {
             });
         }
         let snapshot = ToolchainSnapshot {
-            captured_at: chrono::Utc::now(),
+            captured_at: codeforge_protocol::Timestamp::now(),
             entries: entries.clone(),
         };
         DoctorReport {

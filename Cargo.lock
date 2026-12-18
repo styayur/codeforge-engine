@@ -511,7 +511,6 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 name = "codeforge-baseline"
 version = "2.0.0-rc.4"
 dependencies = [
- "chrono",
  "codeforge-protocol",
  "serde",
  "serde_json",
@@ -525,7 +524,6 @@ dependencies = [
 name = "codeforge-benchmark"
 version = "2.0.0-rc.4"
 dependencies = [
- "chrono",
  "codeforge-engines",
  "codeforge-git",
  "codeforge-protocol",
@@ -639,7 +637,6 @@ name = "codeforge-fleet"
 version = "2.0.0-rc.4"
 dependencies = [
  "async-trait",
- "chrono",
  "codeforge-core",
  "codeforge-engines",
  "codeforge-git",
@@ -731,7 +728,6 @@ dependencies = [
 name = "codeforge-transform"
 version = "2.0.0-rc.4"
 dependencies = [
- "chrono",
  "codeforge-protocol",
  "codeforge-workspace",
  "serde",

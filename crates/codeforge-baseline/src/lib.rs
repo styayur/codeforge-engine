@@ -3,11 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use codeforge_protocol::{
     BaselineComparison, BaselineComparisonEntry, BaselineEntry, BaselineFile, BaselineMatchKind,
     Diagnostic, FindingDisposition, FindingLifecycle, FindingStatus, RULE_SEMANTICS_VERSION,
-    SourceContext,
+    SourceContext, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -299,7 +298,7 @@ impl BaselineStore {
         };
         entry.disposition = disposition;
         entry.reason = reason;
-        entry.last_reviewed = Some(Utc::now());
+        entry.last_reviewed = Some(Timestamp::now());
         entry.lifecycle = FindingLifecycle::Active;
         Ok(true)
     }
@@ -472,8 +471,8 @@ impl BaselineStore {
             source_context: fingerprint.source_context,
             disposition,
             reason,
-            first_seen: Utc::now(),
-            last_reviewed: Some(Utc::now()),
+            first_seen: Timestamp::now(),
+            last_reviewed: Some(Timestamp::now()),
             rule_version: diagnosis.rule_version.clone(),
             lifecycle: FindingLifecycle::Active,
         };
@@ -560,9 +559,8 @@ impl BaselineStore {
             let first_seen = value
                 .get("accepted_at")
                 .and_then(serde_json::Value::as_str)
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| value.with_timezone(&Utc))
-                .unwrap_or_else(Utc::now);
+                .and_then(|value| Timestamp::parse_from_rfc3339(value).ok())
+                .unwrap_or_else(Timestamp::now);
             let entry = BaselineEntry {
                 fingerprint,
                 structural_fingerprint: None,
@@ -952,8 +950,8 @@ mod tests {
             source_context: SourceContext::Production,
             disposition: FindingDisposition::Accepted,
             reason: Some("accepted".to_owned()),
-            first_seen: Utc::now(),
-            last_reviewed: Some(Utc::now()),
+            first_seen: Timestamp::now(),
+            last_reviewed: Some(Timestamp::now()),
             rule_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             lifecycle: FindingLifecycle::Active,
         };
@@ -1044,8 +1042,122 @@ mod tests {
                 Some(serde_json::json!("2016-12-31T23:59:60.12Z")),
                 Some("2016-12-31T23:59:60.120Z"),
             ),
+            (Some(serde_json::json!(123)), None),
+            (Some(serde_json::json!(123.5)), None),
+            (Some(serde_json::json!(true)), None),
+            (Some(serde_json::json!(false)), None),
+            (Some(serde_json::json!([])), None),
+            (Some(serde_json::json!(["2026-12-16T12:34:56Z"])), None),
+            (Some(serde_json::json!({})), None),
+            (
+                Some(serde_json::json!({"timestamp": "2026-12-16T12:34:56Z"})),
+                None,
+            ),
+            // Fixed expectations come from the old strict-parser contract, not Timestamp.
+            (
+                Some(serde_json::json!("2026-12-16t12:34:56z")),
+                Some("2026-12-16T12:34:56Z"),
+            ),
+            (
+                Some(serde_json::json!("2026-12-16t12:34:56+00:01")),
+                Some("2026-12-16T12:33:56Z"),
+            ),
+            (
+                Some(serde_json::json!("2026-12-16T12:34:56z")),
+                Some("2026-12-16T12:34:56Z"),
+            ),
+            (
+                Some(serde_json::json!("2026-12-16 12:34:56Z")),
+                Some("2026-12-16T12:34:56Z"),
+            ),
+            (
+                Some(serde_json::json!("2026-12-16T12:34:56\u{2212}05:30")),
+                Some("2026-12-16T18:04:56Z"),
+            ),
+            (
+                Some(serde_json::json!("0000-01-01T00:00:00Z")),
+                Some("0000-01-01T00:00:00Z"),
+            ),
+            (
+                Some(serde_json::json!("9999-12-31T23:59:59Z")),
+                Some("9999-12-31T23:59:59Z"),
+            ),
+            (
+                Some(serde_json::json!("0000-01-01T00:00:00+00:01")),
+                Some("-0001-12-31T23:59:00Z"),
+            ),
+            (
+                Some(serde_json::json!("9999-12-31T23:59:59-00:01")),
+                Some("+10000-01-01T00:00:59Z"),
+            ),
+            (
+                Some(serde_json::json!("0000-01-01T00:00:00+23:59")),
+                Some("-0001-12-31T00:01:00Z"),
+            ),
+            (
+                Some(serde_json::json!("9999-12-31T23:59:59-23:59")),
+                Some("+10000-01-01T23:58:59Z"),
+            ),
+            (
+                Some(serde_json::json!("2017-01-01T00:00:60.12+00:01")),
+                Some("2016-12-31T23:59:60.120Z"),
+            ),
+            (
+                Some(serde_json::json!("2016-12-31T23:59:60.12-00:01")),
+                Some("2017-01-01T00:00:60.120Z"),
+            ),
+            (
+                Some(serde_json::json!("2016-12-31T23:59:60.12+00:01")),
+                Some("2016-12-31T23:58:60.120Z"),
+            ),
+            (
+                Some(serde_json::json!("2026-12-16T12:34:56.123456789987Z")),
+                Some("2026-12-16T12:34:56.123456789Z"),
+            ),
         ]
         .into_iter()
+        .chain(
+            [
+                "026-12-16T12:34:56Z",
+                "20260-12-16T12:34:56Z",
+                "2026-1-16T12:34:56Z",
+                "2026-12-6T12:34:56Z",
+                "2026-12-16T1:34:56Z",
+                "2026-12-16T12:4:56Z",
+                "2026-12-16T12:34:6Z",
+                "2026-12-16T12:34:56UTC",
+                "2026-12-16T12:34:56+0000",
+                " 2026-12-16T12:34:56Z",
+                "2026-12-16T12:34:56Z ",
+                "\t2026-12-16T12:34:56Z",
+                "2026-12-16T12:34:56Z\n",
+                "+2026-12-16T12:34:56Z",
+                "-0001-12-31T23:59:00Z",
+                "+10000-01-01T00:00:59Z",
+                "2026-12-16T12:34:56+00: 00",
+                "2026-12-16T12:34:56+00 :00",
+                "2026-12-16T12:34:56+ 00:00",
+                "2026-12-16T12:34:56+00::00",
+                "2026-12-16T12:34:56+00:::00",
+                "2026-12-16T12:34:56+00:00:00",
+                "2026-12-16T12:34:56+",
+                "2026-12-16T12:34:56+00",
+                "2026-12-16T12:34:56+00:",
+                "2026-12-16T12:34:56+00:0",
+                "2026-12-16T12:34:56+0:00",
+                "2026-12-16T12:34Z",
+                "2026-12-16T12:34:56+00:\u{00a0}00",
+                "2026-12-16T12:34:56+00:\u{2003}00",
+                "2026-12-16T12:34:56+00\u{2003}:00",
+                "2026-12-16T12:34:56+\u{2003}00:00",
+                "2026-12-16\t12:34:56Z",
+                "2026-12-16\u{00a0}12:34:56Z",
+                "2026-12-16T12:34:56+24:00",
+                "2026-12-16T12:34:56+00:60",
+            ]
+            .into_iter()
+            .map(|value| (Some(serde_json::json!(value)), None)),
+        )
         .enumerate()
         {
             let path = temp.path().join(format!("legacy-{position}.json"));
@@ -1058,21 +1170,44 @@ mod tests {
             }
             let bytes = serde_json::to_vec(&vec![entry]).expect("json");
             std::fs::write(&path, &bytes).expect("legacy");
-            let before = Utc::now();
+            let before = Timestamp::now();
             let (store, report) = BaselineStore::migrate_legacy(&path).expect("migrate");
-            let after = Utc::now();
-            assert_eq!(report.imported, 1);
-            assert!(report.errors.is_empty());
+            let after = Timestamp::now();
+            assert_eq!(report.imported, 1, "case {position}");
+            assert!(
+                report.errors.is_empty(),
+                "case {position}: {:?}",
+                report.errors
+            );
+            assert_eq!(report.skipped_tool_gaps, 0);
+            assert_eq!(report.skipped_unknown, 0);
+            assert_eq!(store.entries().len(), 1);
             let entry = &store.entries()[0];
             assert!(entry.last_reviewed.is_none());
             if let Some(timestamp) = expected {
                 assert_eq!(
                     serde_json::to_value(entry).expect("serialize")["first_seen"],
-                    timestamp
+                    timestamp,
+                    "case {position}"
                 );
             } else {
-                assert!((before..=after).contains(&entry.first_seen));
+                assert!(
+                    (before..=after).contains(&entry.first_seen),
+                    "case {position}: expected fallback within {before}..={after}, got {}",
+                    entry.first_seen
+                );
             }
+            let output = temp.path().join(format!("migrated-{position}.json"));
+            store.save(&output).expect("save");
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&output).expect("output")).expect("json");
+            assert_eq!(
+                saved["entries"][0],
+                serde_json::to_value(entry).expect("serialize"),
+                "case {position}"
+            );
+            let reloaded = BaselineStore::load(&output).expect("reload");
+            assert_eq!(reloaded.file(), store.file(), "case {position}");
             assert_eq!(std::fs::read(&path).expect("original"), bytes);
         }
     }
@@ -1211,8 +1346,8 @@ mod tests {
             source_context: SourceContext::Production,
             disposition: FindingDisposition::Accepted,
             reason: Some("reviewed".to_owned()),
-            first_seen: Utc::now(),
-            last_reviewed: Some(Utc::now()),
+            first_seen: Timestamp::now(),
+            last_reviewed: Some(Timestamp::now()),
             rule_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             lifecycle: FindingLifecycle::Active,
         };
@@ -1256,8 +1391,8 @@ mod tests {
             source_context: SourceContext::Production,
             disposition: FindingDisposition::Accepted,
             reason: Some("reviewed under an older rule".to_owned()),
-            first_seen: Utc::now(),
-            last_reviewed: Some(Utc::now()),
+            first_seen: Timestamp::now(),
+            last_reviewed: Some(Timestamp::now()),
             rule_version: Some("0".to_owned()),
             lifecycle: FindingLifecycle::Active,
         };
@@ -1288,8 +1423,8 @@ mod tests {
             source_context: SourceContext::Production,
             disposition: FindingDisposition::Accepted,
             reason: Some("reviewed".to_owned()),
-            first_seen: Utc::now(),
-            last_reviewed: Some(Utc::now()),
+            first_seen: Timestamp::now(),
+            last_reviewed: Some(Timestamp::now()),
             rule_version: Some("old-rule-version".to_owned()),
             lifecycle: FindingLifecycle::Active,
         };
@@ -1344,8 +1479,8 @@ mod tests {
             source_context: SourceContext::Production,
             disposition: FindingDisposition::Accepted,
             reason: Some("reviewed".to_owned()),
-            first_seen: Utc::now(),
-            last_reviewed: Some(Utc::now()),
+            first_seen: Timestamp::now(),
+            last_reviewed: Some(Timestamp::now()),
             rule_version: Some("old-rule-version".to_owned()),
             lifecycle: FindingLifecycle::Active,
         };

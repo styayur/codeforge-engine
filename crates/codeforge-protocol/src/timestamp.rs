@@ -27,6 +27,43 @@ impl Timestamp {
     pub fn to_rfc3339(&self) -> String {
         format!("{}+00:00", TimestampFormat(self, ""))
     }
+
+    pub fn parse_from_rfc3339(input: &str) -> Result<Self, TimestampParseError> {
+        let prefix = input.as_bytes().get(..19).ok_or(TimestampParseError)?;
+        if !prefix.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            10 => matches!(byte, b'T' | b't' | b' '),
+            13 | 16 => *byte == b':',
+            _ => byte.is_ascii_digit(),
+        }) {
+            return Err(TimestampParseError);
+        }
+        let mut suffix = &input[19..];
+        if let Some(fraction) = suffix.strip_prefix('.') {
+            let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return Err(TimestampParseError);
+            }
+            suffix = &fraction[digits..];
+        }
+        if !matches!(suffix, "Z" | "z") {
+            let offset = suffix
+                .strip_prefix(['+', '-', '−'])
+                .ok_or(TimestampParseError)?;
+            if offset.len() != 5
+                || !offset.bytes().enumerate().all(|(index, byte)| {
+                    if index == 2 {
+                        byte == b':'
+                    } else {
+                        byte.is_ascii_digit()
+                    }
+                })
+            {
+                return Err(TimestampParseError);
+            }
+        }
+        input.parse()
+    }
 }
 
 impl FromStr for Timestamp {
@@ -226,6 +263,64 @@ impl<'de> Deserialize<'de> for Timestamp {
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
+
+    #[test]
+    fn strict_rfc3339_timestamp_parser_keeps_legacy_import_boundaries() {
+        for (input, expected) in [
+            ("2000-01-01T00:00:00Z", "2000-01-01T00:00:00Z"),
+            ("2000-01-01t00:00:00z", "2000-01-01T00:00:00Z"),
+            ("2000-01-01 00:00:00−00:00", "2000-01-01T00:00:00Z"),
+            ("0000-01-01T00:00:00Z", "0000-01-01T00:00:00Z"),
+            ("0000-01-01T00:00:00+00:01", "-0001-12-31T23:59:00Z"),
+            ("9999-12-31T23:59:59-00:01", "+10000-01-01T00:00:59Z"),
+            ("2000-01-01T00:00:60.12Z", "2000-01-01T00:00:60.120Z"),
+            ("2017-01-01T00:00:60.12+00:01", "2016-12-31T23:59:60.120Z"),
+            (
+                "2000-01-01T00:00:00.1234567899Z",
+                "2000-01-01T00:00:00.123456789Z",
+            ),
+            ("2000-01-01T00:00:00+23:59", "1999-12-31T00:01:00Z"),
+            ("2000-01-01T00:00:00-23:59", "2000-01-01T23:59:00Z"),
+        ] {
+            let timestamp = Timestamp::parse_from_rfc3339(input).expect(input);
+            assert_eq!(
+                serde_json::to_value(timestamp).unwrap(),
+                expected,
+                "{input}"
+            );
+            let legacy = DateTime::parse_from_rfc3339(input)
+                .expect(input)
+                .with_timezone(&Utc);
+            assert_eq!(serde_json::to_value(legacy).unwrap(), expected, "{input}");
+        }
+        for input in [
+            "2000-1-01T00:00:00Z",
+            "2000-01-1T00:00:00Z",
+            "2000-01-01T0:00:00Z",
+            "2000-01-01T00:0:00Z",
+            "2000-01-01T00:00:0Z",
+            "+10000-01-01T00:00:00Z",
+            "-0001-01-01T00:00:00Z",
+            " 2000-01-01T00:00:00Z",
+            "2000-01-01T00:00:00Z\n",
+            "2000-01-01T00:00:00 Z",
+            "2000-01-01T00:00:00UTC",
+            "2000-01-01T00:00:00+0000",
+            "2000-01-01T00:00:00+00: 00",
+            "2000-01-01T00:00:00+24:00",
+            "2000-01-01T00:00:00+00:60",
+            "2000-01-01T00:00:00.Z",
+            "2000-01-01T00:00:61Z",
+            "2000-02-30T00:00:00Z",
+            "２０００-01-01T00:00:00Z",
+            "2000-01-01T00:00:00+00:",
+            "2000-01-01T00:00:00+00::00",
+            "2000-01-01T00:00:00+00:\u{a0}00",
+        ] {
+            assert!(Timestamp::parse_from_rfc3339(input).is_err(), "{input}");
+            assert!(DateTime::parse_from_rfc3339(input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn timestamp_serde_and_cli_golden_spellings() {
@@ -523,10 +618,10 @@ mod tests {
 
     #[test]
     fn snapshot_default_uses_a_bounded_utc_clock() {
-        let before = chrono::Utc::now();
+        let before = Timestamp::now();
         let snapshot = crate::ToolchainSnapshot::default();
-        let _: chrono::DateTime<chrono::Utc> = snapshot.captured_at;
-        let after = chrono::Utc::now();
+        let _: Timestamp = snapshot.captured_at;
+        let after = Timestamp::now();
         assert!((before..=after).contains(&snapshot.captured_at));
         assert!(
             serde_json::to_value(snapshot).unwrap()["captured_at"]

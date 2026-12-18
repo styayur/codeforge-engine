@@ -235,3 +235,11 @@ jobs:
 
       - name: Check workspace at declared MSRV
         run: cargo check --workspace --all-targets --locked
+
+      - name: Test timestamp and history compatibility at declared MSRV
+        run: |
+          cargo test --locked -p codeforge-protocol --lib timestamp
+          cargo test --locked -p codeforge-baseline --lib timestamp
+          cargo test --locked -p codeforge-transform --lib history_timestamp
+          cargo test --locked -p codeforge-core --test main_api
+          cargo test --locked -p codeforge-cli --test cli_apply history_timestamp_text_and_json_preserve_precision
