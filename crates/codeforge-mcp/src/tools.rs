@@ -1294,7 +1294,27 @@ impl McpServer {
         ];
 
         if kind == "path" {
-            let evidence_dir = root.join(".codeforge").join("evidence");
+            let workspace = WorkspaceManager::open(&root).map_err(workspace_error)?;
+            let writer = workspace.lock_artifacts().map_err(|error| {
+                workspace_error(error).with_details(json!({
+                    "written": [],
+                    "pending": artifacts.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                }))
+            })?;
+            let evidence_dir = workspace.root().join(".codeforge").join("evidence");
+            match std::fs::symlink_metadata(&evidence_dir) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    workspace.bind(&evidence_dir).map_err(workspace_error)?;
+                }
+                Ok(_) => {
+                    return Err(ToolError::invalid_input(
+                        "CF_EVIDENCE_DIRECTORY",
+                        "the evidence path must be a regular workspace directory",
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(workspace_error(error.into())),
+            }
             let (prev_hash, mismatches, has_previous) = recheck_previous_manifest(&evidence_dir);
             let content_integrity = match (has_previous, mismatches.is_empty()) {
                 (false, _) => "unverified",
@@ -1311,7 +1331,6 @@ impl McpServer {
                 });
             }
 
-            let workspace = WorkspaceManager::open(&root).map_err(workspace_error)?;
             let mut index = Vec::new();
             let mut paths = Vec::new();
             let mut hashes = Vec::new();
@@ -1324,7 +1343,7 @@ impl McpServer {
                             name,
                             &hash_bytes(content.as_bytes()),
                         ));
-                let written = match workspace.write_artifact(&relative, content.as_bytes()) {
+                let written = match writer.write_artifact(&relative, content.as_bytes()) {
                     Ok(written) => written,
                     // Decision 5's recovery contract: a partial failure has to say
                     // which artifacts landed and which did not, so the caller can
@@ -1390,7 +1409,7 @@ impl McpServer {
                 &hash_bytes(manifest_bytes.as_bytes())[..12]
             ));
             let manifest_written =
-                match workspace.write_artifact(&manifest_relative, manifest_bytes.as_bytes()) {
+                match writer.write_artifact(&manifest_relative, manifest_bytes.as_bytes()) {
                     Ok(written) => written,
                     Err(error) => {
                         return Err(workspace_error(error).with_details(json!({

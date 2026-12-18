@@ -551,6 +551,66 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_servers_retry_path_exports_after_workspace_contention() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("a.py"), "x = 1\n").expect("write fixture");
+    let workspace = codeforge_workspace::WorkspaceManager::open(root).expect("workspace");
+    let lock = workspace.lock_artifacts().expect("hold publication lock");
+    let mut first = Session::spawn(root).await;
+    let mut second = Session::spawn(root).await;
+    first.initialize().await;
+    second.initialize().await;
+    let json_args = json!({ "root": root, "format": "json", "destination": { "kind": "path" } });
+    let markdown_args =
+        json!({ "root": root, "format": "markdown", "destination": { "kind": "path" } });
+    for (primary, args, request, artifact) in [
+        (true, &json_args, REQUEST_ID, "evidence.json"),
+        (false, &json_args, REQUEST_ID, "evidence.json"),
+        (false, &markdown_args, "another-request", "report.md"),
+    ] {
+        let session = if primary { &mut first } else { &mut second };
+        let response = session
+            .call("evidence_export", args.clone(), Some(request))
+            .await;
+        let error = &payload(&response)["error"];
+        assert_eq!(error["code"], "CF_WORKSPACE_BUSY");
+        assert_eq!(error["retryable"], true);
+        assert_eq!(
+            error["details"],
+            json!({ "written": [], "pending": [artifact] })
+        );
+        assert!(!evidence_dir(root).exists());
+    }
+    drop(lock);
+    let published = first
+        .call_ok("evidence_export", json_args.clone(), Some(REQUEST_ID))
+        .await;
+    let reused = second
+        .call_ok("evidence_export", json_args, Some(REQUEST_ID))
+        .await;
+    let next = second
+        .call_ok("evidence_export", markdown_args, Some("another-request"))
+        .await;
+    assert_eq!(reused["duplicate"], true);
+    assert_eq!(
+        reused["manifest"]["prev_hash"],
+        published["manifest"]["bundle_hash"]
+    );
+    assert_eq!(
+        next["manifest"]["prev_hash"],
+        reused["manifest"]["bundle_hash"]
+    );
+    assert_eq!(next["content_integrity"], "verified");
+    for path in manifests(root) {
+        verify_manifest_against_disk(&path, root);
+    }
+    assert_eq!(manifests(root).len(), 3);
+    first.close_input().await;
+    second.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn share_summary_omits_private_fields_and_never_writes_artifacts() {
     let dir = tempfile::Builder::new()
         .prefix("fixture_root_marker_")

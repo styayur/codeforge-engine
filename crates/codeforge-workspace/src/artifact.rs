@@ -33,10 +33,8 @@ pub struct WrittenArtifact {
 
 /// Serializes workspace mutations, evidence exports included.
 ///
-/// This is what stops an export from capturing a half-applied change:
-/// `change_apply` and `undo` take the same lock, so an export that runs while an
-/// apply is in flight fails with [`crate::WorkspaceFailure::WorkspaceBusy`] instead of
-/// recording a mixed snapshot.
+/// `change_apply`, `undo` and artifact publication share this lock. It does not
+/// stabilize source reads made before the caller takes it.
 ///
 /// It takes a [`WorkspacePath`] rather than a `&Path` because the lock file is
 /// itself a write: accepting an arbitrary root would let any caller drop
@@ -94,7 +92,33 @@ impl Drop for WorkspaceLock {
     }
 }
 
+pub struct ArtifactWriter<'a> {
+    workspace: &'a WorkspaceManager,
+    lock: WorkspaceLock,
+}
+
+impl ArtifactWriter<'_> {
+    pub fn write_artifact(
+        &self,
+        relative_path: &Path,
+        bytes: &[u8],
+    ) -> Result<WrittenArtifact, WorkspaceError> {
+        self.workspace
+            .write_artifact_inner(relative_path, bytes, Some(&self.lock), |_| {}, |_| {})
+    }
+}
+
 impl WorkspaceManager {
+    /// Holds the workspace lock across several individually published artifacts.
+    pub fn lock_artifacts(&self) -> Result<ArtifactWriter<'_>, WorkspaceError> {
+        let root = self.bound_root()?;
+        self.enforce_ancestor_boundaries(&root.absolute().join(".codeforge/workspace.lock"))?;
+        Ok(ArtifactWriter {
+            workspace: self,
+            lock: WorkspaceLock::acquire(&root)?,
+        })
+    }
+
     /// Writes a new artifact inside the workspace through the controlled path.
     ///
     /// Takes the workspace lock for the duration of the write, and can create files
@@ -115,6 +139,17 @@ impl WorkspaceManager {
         &self,
         relative_path: &Path,
         bytes: &[u8],
+        before_readback: impl FnOnce(&Path),
+        before_rename: impl FnOnce(&Path),
+    ) -> Result<WrittenArtifact, WorkspaceError> {
+        self.write_artifact_inner(relative_path, bytes, None, before_readback, before_rename)
+    }
+
+    fn write_artifact_inner(
+        &self,
+        relative_path: &Path,
+        bytes: &[u8],
+        existing_lock: Option<&WorkspaceLock>,
         before_readback: impl FnOnce(&Path),
         before_rename: impl FnOnce(&Path),
     ) -> Result<WrittenArtifact, WorkspaceError> {
@@ -140,7 +175,11 @@ impl WorkspaceManager {
             }
         }
 
-        let _lock = WorkspaceLock::acquire(&binding)?;
+        let _writer = if existing_lock.is_none() {
+            Some(self.lock_artifacts()?)
+        } else {
+            None
+        };
 
         let hash = hash_bytes(bytes);
         if let Ok(persisted) = fs::read(target)
