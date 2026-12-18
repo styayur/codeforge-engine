@@ -162,13 +162,18 @@ jobs:
           ${{ matrix.python }} scripts/extract_release_archive.py \
             --archive "$archive" \
             --destination unpacked-mcp
-          binary=$(find unpacked-mcp -type f -name 'codeforge-mcp*' | head -1)
-          if [ -z "$binary" ]; then
-            echo "the MCP archive contains no codeforge-mcp binary"
-            exit 1
-          fi
+          archive_root=${archive##*/}
+          archive_root=${archive_root%.zip}
+          archive_root=${archive_root%.tar.gz}
+          binary="unpacked-mcp/$archive_root/${{ matrix.platform == 'windows' && 'codeforge-mcp.exe' || 'codeforge-mcp' }}"
+          test -f "$binary"
           echo "verifying $archive -> $binary"
           ${{ matrix.python }} scripts/verify_mcp_agent_acceptance.py "$binary"
+
+      - name: Validate exact prerelease payloads
+        if: contains(env.RELEASE_TAG, '-')
+        shell: bash
+        run: ${{ matrix.python }} scripts/checksum_release_assets.py validate-prerelease artifacts "$RELEASE_TAG" --platform ${{ matrix.platform }}
 
       - name: Upload release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # originally v7, v7.0.2
@@ -192,28 +197,29 @@ jobs:
           merge-multiple: true
 
       - name: Generate checksums from exact asset filenames
-        run: python3 scripts/checksum_release_assets.py generate artifacts
+        run: |
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            python3 scripts/checksum_release_assets.py validate-prerelease artifacts "$RELEASE_TAG"
+          fi
+          python3 scripts/checksum_release_assets.py generate artifacts
 
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60
-        with:
-          name: CodeForge Engine ${{ env.RELEASE_TAG }}
-          body_path: docs/releases/${{ env.RELEASE_TAG }}.md
-          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
-          make_latest: ${{ !contains(env.RELEASE_TAG, '-') }}
-          overwrite_files: true
-          # Prereleases ship NSIS setup.exe and no msi; unmatched globs must not
-          # abort publication. Asset content is still guarded by the checksum
-          # generate/verify steps and upload-artifact's if-no-files-found: error.
-          fail_on_unmatched_files: false
-          files: |
-            artifacts/*.zip
-            artifacts/*.tar.gz
-            artifacts/*.msi
-            artifacts/*.exe
-            artifacts/*.AppImage
-            artifacts/*.deb
-            artifacts/checksums.txt
+      - name: Create GitHub release without updating an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if response=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" 2>&1); then
+            echo "Release already exists; refusing to change it"
+            exit 1
+          elif [[ "$response" != *'HTTP 404'* ]]; then
+            echo "Cannot establish that the release is absent"
+            exit 1
+          fi
+          flags=(--latest=true)
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags=(--prerelease --latest=false); fi
+          gh release create "$RELEASE_TAG" artifacts/* --verify-tag \
+            --title "CodeForge Engine $RELEASE_TAG" \
+            --notes-file "docs/releases/$RELEASE_TAG.md" "${flags[@]}"
 
       - name: Verify published asset names and checksums
         env:
@@ -221,6 +227,7 @@ jobs:
         run: |
           mkdir -p published
           gh release download "$RELEASE_TAG" --dir published --clobber
+          cmp artifacts/checksums.txt published/checksums.txt
           python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt published
 
       # ADR-0011 decision 5: this is the only place the MCP server is verified from
@@ -231,13 +238,13 @@ jobs:
       # two as equivalent.
       - name: Verify the published MCP archive from the downloaded copy
         run: |
-          set -eu
-          archive=$(ls published/codeforge-mcp-*.tar.gz)
-          rm -rf published-mcp
+          set -euo pipefail
+          archive_root="codeforge-mcp-$RELEASE_TAG-x86_64-unknown-linux-gnu"
+          archive="published/$archive_root.tar.gz"
           python3 scripts/extract_release_archive.py \
             --archive "$archive" \
             --destination published-mcp
-          binary=$(find published-mcp -type f -name 'codeforge-mcp*' | head -1)
-          test -n "$binary"
+          binary="published-mcp/$archive_root/codeforge-mcp"
+          test -x "$binary"
           echo "verifying downloaded $archive -> $binary"
           python3 scripts/verify_mcp_agent_acceptance.py "$binary"
