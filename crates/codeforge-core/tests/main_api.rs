@@ -2,8 +2,8 @@
 use codeforge_core::{AiProvider, DisabledAiProvider};
 use codeforge_engines::SyntaxFacts;
 use codeforge_protocol::{
-    Patch, ToolchainSnapshot, TransactionRecord, VerificationCheck, VerificationResult,
-    VerificationStatus,
+    Patch, TaskRecord, TaskStatus, Timestamp, ToolchainSnapshot, TransactionRecord,
+    VerificationCheck, VerificationResult, VerificationStatus,
 };
 use codeforge_transform::{
     ApplyOptions, PreparedChange, PreparedFile, TransactionManager, TransformError,
@@ -14,16 +14,30 @@ use std::time::Duration;
 #[tokio::test]
 async fn existing_consumers_can_still_build_records_and_use_optional_components() {
     let snapshot = ToolchainSnapshot::default();
+    let created_at: Timestamp = "2026-12-16T20:34:56.1234+08:00".parse().unwrap();
     let record = TransactionRecord {
         id: "compat".into(),
-        created_at: snapshot.captured_at,
+        created_at,
         title: String::new(),
         patch: empty_patch(),
         verification: VerificationResult::default(),
         benchmarks: vec![],
         files: vec![],
     };
-    assert_eq!(record.created_at, snapshot.captured_at);
+    assert_eq!(record.created_at, created_at);
+    let _: Timestamp = snapshot.captured_at;
+    let task = TaskRecord {
+        id: "task-compat".into(),
+        title: String::new(),
+        language: None,
+        priority: 0,
+        status: TaskStatus::Queued,
+        submitted_at: created_at,
+        started_at: None,
+        finished_at: None,
+        error: None,
+    };
+    assert_eq!(task.submitted_at, record.created_at);
     let _: SyntaxFacts = SyntaxFacts {
         symbols: vec![],
         truncated: false,

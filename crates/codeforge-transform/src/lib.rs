@@ -5,11 +5,10 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use codeforge_protocol::path::{PathBoundary, RelativePath, WorkspacePath};
 use codeforge_protocol::{
     BenchmarkResult, CancellationToken, FilePatch, Patch, StoredTransactionRecord, TextEdit,
-    TransactionFile, Transformation, VerificationResult,
+    Timestamp, TransactionFile, Transformation, VerificationResult,
 };
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -239,7 +238,7 @@ impl TransactionManager {
 
         let mut transaction = StoredTransactionRecord {
             id: Uuid::new_v4().to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             title: title.into(),
             patch: prepared.patch.clone(),
             verification,
@@ -607,6 +606,12 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let manager = TransactionManager::new(temp.path()).expect("manager");
         manager.write_history(&record).expect("write");
+        let path = manager.history_path(&record.id);
+        let bytes = fs::read(&path).expect("stored bytes");
+        assert_eq!(
+            bytes,
+            serde_json::to_vec_pretty(&record).expect("stored json")
+        );
         let loaded = manager.load_history(&record.id).expect("load");
         assert_eq!(loaded.integrity, record.integrity);
         assert_eq!(loaded.created_at, record.created_at);
@@ -614,6 +619,20 @@ mod tests {
             loaded.benchmarks[0].timestamp,
             record.benchmarks[0].timestamp
         );
+        let verified = manager.verified_history().expect("verified history");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].integrity, record.integrity);
+        assert_eq!(
+            serde_json::to_vec(&verified[0]).expect("verified json"),
+            serde_json::to_vec(&loaded).expect("loaded json")
+        );
+        let public = manager.history().expect("public history");
+        assert_eq!(public.len(), 1);
+        assert_eq!(
+            serde_json::to_string(&public[0]).expect("public json"),
+            TIMESTAMP_HISTORY_JSON
+        );
+        assert_eq!(fs::read(&path).expect("unchanged history"), bytes);
     }
 
     #[test]
@@ -632,17 +651,28 @@ mod tests {
         ] {
             value["created_at"] = serde_json::json!(timestamp);
             value["benchmarks"][0]["timestamp"] = serde_json::json!("2026-12-16T12:34:56.12Z");
-            fs::write(
-                manager.history_path(&id),
-                serde_json::to_vec(&value).expect("json"),
-            )
-            .expect("write");
+            let path = manager.history_path(&id);
+            let bytes = serde_json::to_vec(&value).expect("json");
+            fs::write(&path, &bytes).expect("write");
             let record = manager.load_history(&id).expect("equivalent instant");
             assert_eq!(
                 integrity_of(&record).expect("integrity"),
                 TIMESTAMP_HISTORY_SHA256
             );
-            assert_eq!(manager.verified_history().expect("history").len(), 1);
+            let verified = manager.verified_history().expect("verified history");
+            assert_eq!(verified.len(), 1);
+            assert_eq!(verified[0].created_at, record.created_at);
+            assert_eq!(
+                verified[0].integrity.as_deref(),
+                Some(TIMESTAMP_HISTORY_SHA256)
+            );
+            let public = manager.history().expect("public history");
+            assert_eq!(public.len(), 1);
+            assert_eq!(
+                serde_json::to_string(&public[0]).expect("public json"),
+                TIMESTAMP_HISTORY_JSON
+            );
+            assert_eq!(fs::read(&path).expect("unchanged legacy bytes"), bytes);
         }
         let sentinel = temp.path().join("untouched.txt");
         fs::write(&sentinel, b"unchanged").expect("sentinel");
@@ -654,11 +684,9 @@ mod tests {
                 tampered["benchmarks"][0]["timestamp"] =
                     serde_json::json!("2026-12-16T12:34:56.120000001Z");
             }
-            fs::write(
-                manager.history_path(&id),
-                serde_json::to_vec(&tampered).expect("json"),
-            )
-            .expect("tamper");
+            let path = manager.history_path(&id);
+            let bytes = serde_json::to_vec(&tampered).expect("json");
+            fs::write(&path, &bytes).expect("tamper");
             assert!(matches!(
                 manager.load_history(&id),
                 Err(TransformError::CorruptTransaction(_))
@@ -668,8 +696,9 @@ mod tests {
                 Err(TransformError::CorruptTransaction(_))
             ));
             assert!(manager.verified_history().expect("history").is_empty());
+            assert!(manager.history().expect("public history").is_empty());
             assert_eq!(fs::read(&sentinel).expect("sentinel"), b"unchanged");
-            assert!(manager.history_path(&id).exists());
+            assert_eq!(fs::read(&path).expect("unchanged tampered history"), bytes);
         }
     }
 
@@ -681,23 +710,92 @@ mod tests {
             serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
         let mut later = earlier.clone();
         later.id = "00000000-0000-4000-8000-000000000002".to_owned();
-        later.created_at = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:34:56.123456790Z")
-            .expect("timestamp")
-            .with_timezone(&Utc);
+        later.created_at = "2026-12-16T12:34:56.123456790Z".parse().expect("timestamp");
         manager.write_history(&later).expect("later");
-        manager.write_history(&earlier).expect("earlier");
-        assert!(
-            manager
-                .load_history(&earlier.id)
-                .expect("legacy")
-                .integrity
-                .is_none()
+        let earlier_path = manager.history_path(&earlier.id);
+        fs::write(&earlier_path, TIMESTAMP_HISTORY_JSON).expect("legacy fixture");
+        let later_path = manager.history_path(&later.id);
+        let later_bytes = fs::read(&later_path).expect("stored legacy bytes");
+        let loaded = manager.load_history(&earlier.id).expect("legacy");
+        assert!(loaded.integrity.is_none());
+        assert_eq!(loaded.created_at, earlier.created_at);
+        assert_eq!(
+            serde_json::to_string(&loaded).expect("loaded legacy json"),
+            TIMESTAMP_HISTORY_JSON
         );
         let history = manager.verified_history().expect("history");
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].id, later.id);
         assert_eq!(history[1].id, earlier.id);
+        assert_eq!(history[0].created_at, later.created_at);
+        assert_eq!(history[1].created_at, earlier.created_at);
         assert!(history.iter().all(|record| record.integrity.is_none()));
+        let public = manager.history().expect("public history");
+        assert_eq!(public.len(), 2);
+        assert_eq!(public[0].id, later.id);
+        assert_eq!(public[1].id, earlier.id);
+        assert_eq!(public[0].created_at, later.created_at);
+        assert_eq!(
+            serde_json::to_string(&public[1]).expect("public legacy json"),
+            TIMESTAMP_HISTORY_JSON
+        );
+        assert_eq!(
+            fs::read(&earlier_path).expect("unchanged legacy fixture"),
+            TIMESTAMP_HISTORY_JSON.as_bytes()
+        );
+        assert_eq!(
+            fs::read(&later_path).expect("unchanged stored legacy"),
+            later_bytes
+        );
+    }
+
+    #[test]
+    fn history_timestamp_rejects_missing_null_and_invalid_created_at_without_rewriting() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = TransactionManager::new(temp.path()).expect("manager");
+        fs::create_dir_all(manager.history_dir()).expect("history");
+        let sentinel = temp.path().join("untouched.txt");
+        fs::write(&sentinel, b"unchanged").expect("sentinel");
+        for created_at in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!(false)),
+            Some(serde_json::json!(123)),
+            Some(serde_json::json!("invalid")),
+            Some(serde_json::json!("2026-02-30T12:34:56Z")),
+        ] {
+            let mut value: serde_json::Value =
+                serde_json::from_str(TIMESTAMP_HISTORY_JSON).expect("fixture");
+            value["integrity"] = serde_json::json!(TIMESTAMP_HISTORY_SHA256);
+            match created_at {
+                Some(timestamp) => value["created_at"] = timestamp,
+                None => {
+                    value.as_object_mut().expect("object").remove("created_at");
+                }
+            }
+            let id = value["id"].as_str().expect("id");
+            let path = manager.history_path(id);
+            let bytes = serde_json::to_vec(&value).expect("json");
+            assert!(serde_json::from_slice::<StoredTransactionRecord>(&bytes).is_err());
+            assert!(
+                serde_json::from_slice::<codeforge_protocol::TransactionRecord>(&bytes).is_err()
+            );
+            fs::write(&path, &bytes).expect("invalid history");
+            assert!(matches!(
+                manager.load_history(id),
+                Err(TransformError::Json(_))
+            ));
+            assert!(matches!(manager.undo(id), Err(TransformError::Json(_))));
+            assert!(
+                manager
+                    .verified_history()
+                    .expect("verified history")
+                    .is_empty()
+            );
+            assert!(manager.history().expect("public history").is_empty());
+            assert_eq!(fs::read(&path).expect("unchanged invalid history"), bytes);
+            assert_eq!(fs::read(&sentinel).expect("sentinel"), b"unchanged");
+        }
     }
 
     #[test]
@@ -742,6 +840,31 @@ mod tests {
             fs::read_to_string(&file).expect("read"),
             "if value is None:\n    pass\n"
         );
+        let path = manager.history_path(&transaction.id);
+        let bytes = fs::read(&path).expect("stored history");
+        let stored = manager.load_history(&transaction.id).expect("load");
+        assert_eq!(stored.created_at, transaction.created_at);
+        assert_eq!(
+            stored.integrity,
+            Some(integrity_of(&stored).expect("integrity"))
+        );
+        let verified = manager.verified_history().expect("verified history");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].created_at, transaction.created_at);
+        assert_eq!(verified[0].integrity, stored.integrity);
+        let public = manager.history().expect("public history");
+        assert_eq!(public.len(), 1);
+        assert_eq!(
+            serde_json::to_vec(&public[0]).expect("public json"),
+            serde_json::to_vec(&transaction).expect("apply json")
+        );
+        assert!(
+            serde_json::to_value(&public[0])
+                .expect("public value")
+                .get("integrity")
+                .is_none()
+        );
+        assert_eq!(fs::read(&path).expect("unchanged stored history"), bytes);
         manager.undo(&transaction.id).expect("undo");
         assert_eq!(
             fs::read_to_string(&file).expect("read"),

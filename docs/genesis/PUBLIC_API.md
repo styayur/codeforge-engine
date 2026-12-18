@@ -1,6 +1,6 @@
 # Genesis 对主线 Rust 调用方的兼容说明
 
-基线为 8e4cc1c。原 plugin、scheduler、禁用的 AI 提供者及对应协议类型保留。清单发现不会启动插件。工具链快照继续使用 Chrono，Timestamp 可独立使用。
+非时间接口的兼容基线为 8e4cc1c；本次时间迁移集成基线为 main `0bd1b37`，候选分支 `genesis/timestamp-migration`。原 plugin、scheduler、禁用的 AI 提供者及对应协议类型保留，清单发现不会启动插件。Genesis 2.0 下一候选（rc.5 准备，尚未切版）明确将公共时间类型改为 `codeforge_protocol::Timestamp`，不承诺 Chrono 全 API 源码兼容；已发布 v1.1.1 和 rc.4 资产不变。
 
 | 原入口 | 新能力与边界 |
 |---|---|
@@ -12,6 +12,14 @@
 | environment、environment_at | 同步入口提供系统及 Git 信息。工具链版本探测使用异步 environment_at_authorized。 |
 | 公开错误枚举 | 保留原有变体集合。新增拒绝原因通过 Io 携带，可由 failure() 取得类型化详情。 |
 
-旧代码可以继续构造参数。进程执行、发布、路径校验和验证通过条件遵循当前安全策略，依赖旧宽松行为的调用方应显式提供可信上下文。原始路径工具只供调用方发现和显示，执行路径使用受检查的接口。
+除以下有意的时间类型迁移外，旧代码可以继续构造参数。进程执行、发布、路径校验和验证通过条件遵循当前安全策略，依赖旧宽松行为的调用方应显式提供可信上下文。原始路径工具只供调用方发现和显示，执行路径使用受检查的接口。
+
+## 公共时间类型迁移
+
+12 个字段由 `chrono::DateTime<Utc>`（或其 `Option`）改为 `Timestamp`：`TaskRecord.submitted_at/started_at/finished_at`、`Diagnostic.reviewed_at`、`BenchmarkResult.timestamp`、`ToolchainSnapshot.captured_at`、`BaselineEntry.first_seen/last_reviewed`、`FleetRunSummary.started_at/finished_at`、`TransactionRecord.created_at`、`StoredTransactionRecord.created_at`。`FleetRunSummary::from_repositories` 的 `started_at` 参数同样改型；返回这些记录的接口会传播新字段类型，返回容器及其他参数不变。
+
+直接构造/赋值方用 `Timestamp::now()`；历史字符串用 `input.parse::<Timestamp>()?`（错误类型 `TimestampParseError`）。需要原独立 RFC3339 入口接收范围的调用方用 `Timestamp::parse_from_rfc3339(input)?`，不能用宽松 `.parse()` 替代。Chrono 专属历法、时区及运算调用需由消费者显式迁移，本项目不新增并行时间模型或隐式转换层。
+
+JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CLI history 保留 `+00:00`。Option 的缺失/null/省略、必填字段拒绝缺失/null、benchmark 缺失取 now、legacy 导入失败取有界 now 均不改。`StoredTransactionRecord` 继续承担持久化摘要，`TransactionRecord` 继续提供不带摘要的公共视图；canonical JSON、固定旧 SHA-256、纳秒排序、时间篡改拒绝及无摘要历史未验证状态保持，不升级或重写旧文件。
 
 运行 cargo test -p codeforge-core --test main_api 检查旧调用方式、未授权命令及被篡改的预览。完整验收还需执行工作区测试与 MCP 脚本。程序化服务端测试不代表外部自主客户端验收。

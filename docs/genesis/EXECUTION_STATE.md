@@ -1,10 +1,21 @@
 # 执行状态（EXECUTION_STATE）
 
 > 本文件是施工期恢复点。每次阶段性提交后更新，不得依赖聊天记录作为唯一进度来源。
-> 分支：`genesis/g1-implementation`。审计基线：远端 `main` @ `9c04c556fea2`。
-> 本地工具链：`cargo +stable-x86_64-pc-windows-gnu`（排除 `codeforge-desktop`；无 MSVC）。
+> 当前候选分支：`genesis/timestamp-migration`；集成基线：main `0bd1b37c179c887d36c756895d213b1a4aea89b6`。原 #89 已合入 `54a4d34`，不改写已合并 PR。
+> 本地验证工具链：`cargo +stable-x86_64-pc-windows-gnu`（排除 `codeforge-desktop`；不作为 MSVC runner 证据）。
 
 ## 1. 当前状态
+
+- **当前时间迁移候选（2026-12-18，T2 集成验收通过）**：main `0bd1b37` 的 12 个公共时间字段与 fleet 参数在隔离候选统一为 `Timestamp`，保留 TaskRecord、plugin/scheduler/AI、TransactionRecord/StoredTransactionRecord 职责、安全与非时间兼容测试；清单/调用方式见 MIGRATION_NOTES §3.3 / PUBLIC_API。Draft PR [#102](https://github.com/styayur/codeforge-engine/pull/102) 未启用自动合并。
+  - **证据归属**：源 `1e497f6033b35a1931081b207bbc552be6104eba`；实际 PR merge checkout `191e5fc8667db0630e8ae35fc2bbf35f38bfa16c`（与源 tree 相同）。[CI `50233055325`](https://github.com/styayur/codeforge-engine/actions/runs/50233055325) 七 job success；Windows MSVC `154927433749` 323/0/3、Ubuntu `154927433729` 320/0/3，均 29 测试二进制，fmt/clippy、CLI、前端/browser/Tauri 构建均成功。Rust 1.90 `154927433559`：workspace/all-targets locked **check** 与五组实际 **test** 分开通过，runtime 23/0/0（protocol 13、baseline 2、transform 4、main_api 3、CLI 1）。
+  - **归档与安全**：archive Windows `154927433458` / Linux `154927433708` 的 release/解包后三 harness 分别 42/91/43 全 true；transfer Ubuntu `154928290903` / Windows `154928290963` 独立重检同两原始 ZIP，未重生成证据。PR Security `50233055331`、GLib `50233055369` 实际 checkout 同 merge SHA；独立分支头 Security `50233082827` 实际 checkout 同源 SHA，均 success。首轮源 `ea3d0ac` 的 CI `50232420214` 因测试失败消息误用 Display 而失败；仅改 Debug 格式化后复跑，未扩大 API 或削弱断言。
+  - **本机与边界**：Rust 1.100.1 GNU fmt/clippy、工作区测试（排除 desktop，323/0/3）及 MCP build 成功。locked 全工作区/all-features/target-all normal+build 无 Chrono，dev/features/lock 仍有 protocol oracle 0.4.46；deny/audit exit 0，不掩盖失维护告警。R-22 仍 Open，原 ignore/expiry 不变；两工作树 Schema 原始哈希不变。原始日志仅留仓库外 `D:/temp/cf-track2/ci-50233055325/`。这些结果不是真实外部 Agent、Genesis 整体验收或发行证据；D4 与剩余场景继续取证，未合并/打标签/发布。
+- **当前真实 Agent（2026-12-18，限定新源链路）**：同源 `1e497f6` / GNU MCP SHA-256 `ed5b84ebaf10e901ec6b62c18e8780f5c0f65df41709c5690df40746a5cf7519`，Codex0.174.0 app-server 的同一连接完成五工具只读、依赖 selector 被拒后调整、preview→Write拒绝、宿主中断→匹配取消通知/服务端诚实应答→新 turn 再 inspect 成功；五文件哈希不变、无工件目录及自有进程残留。Agent明确未收到被中断的原验证结果，不计为通过；不声称其读到 wire 捕获的取消信封。新源独立记录见 ACCEPTANCE_MATRIX §3.9，原始文件仅在 `D:/temp/cf-track2/d4-appserver-feqse_wm/`。首轮缺应答失败保留；这是宿主 turn/interrupt，不是物理键盘中断或八个独立场景。
+- **下一 RC 准备边界**：元数据校验仍为 `v2.0.0-rc.4` 一致，已发布六资产未变；远端 rc.5 tag 回读404，未创建或发布。MIGRATION_NOTES §5 已补时间 API 迁移、双平台归档与真实 Agent 的限定口径；rc.5 元数据切版、必需八资产及发行前新源验证仍须按切版清单完成，不把施工 `v0.0.0-ci` 归档冒充 rc.5 发行物。
+- **旧本地候选（历史）**：`2ec5d6c` 及四批恢复点 `92d5254` / `15afb60` / `7790b54` / `0150e80` 保留在原本地分支。该候选 GNU fmt、clippy、工作区测试（排除 desktop，313/0/3、37 阶段）与 MCP build exit 0；未发布，不代替当前集成验证。
+- **T1 补充 runner（历史）**：源 `2634678802913c5dae228c194b6d5e440aaf558c`，实际 PR merge checkout `760e9f0c5b00f5bee8456632e6f54a57818e92e7`，CI `50033054128` 七 job success；Windows `154235495108` 312/0/3、Ubuntu `154235495327` 309/0/3，均 26 二进制，新增三 Golden 与真实 CLI 逐名 ok。MSRV `154235495322` 仅 1.90 check；GLib `50033054339` success。同 run archive 两平台 release/解包/harness 42/91/43 全 true，transfer `154242763149` / `154242763181` 复检同两原 ZIP，不再作为 pending，但不是新候选/真实外部 Agent/发行证据。
+
+### 历史恢复点（以下实现描述仅适用于各自 SHA，不描述当前 main）
 
 - **Chrono T1：工具链快照（2026-12-17，`dd02394` runner 已回填）**：`ToolchainSnapshot.captured_at` 及 fleet doctor 构造点改用 protocol `Timestamp`（锁定 `time 0.3.55`），是 Rust 公共字段类型变更，不声称全 API 兼容。该点本机 Windows GNU fmt、scoped clippy、cargo-deny 均通过；protocol 57、transform 12、baseline 13、fleet 20、真实 CLI 3 均 0 failed / 0 ignored。[CI run 49973897313](https://github.com/styayur/codeforge-engine/actions/runs/49973897313) PR head 为 `dd02394`，检出的 merge ref `b4a0d64` 与该点仅两个工作流文件不同。Windows MSVC `154038540017` 为 309/0/3、Ubuntu GNU `154038539988` 为 306/0/3，均 26 阶段；四条 T1 测试、历史摘要和真实 CLI 测试两侧逐名通过。MSRV `154038539697` 使用 `rustc 1.90.0` 进行 workspace all-targets locked check，成功但不冒充在 1.90 上运行测试。原日志留仓库外 `D:/temp/cf-track2/ci-49973897313-*-job.log`。新加的独立 Golden Tests 与前述 runner 不同批，单列于 ACCEPTANCE_MATRIX §4；旧对照实际为 29 + 3150 = 3179 项。其它时间仍用 Chrono，R-22 不闭合；历史摘要、ignore/expiry/阈值、版本、两份 generated Schema 未改。
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use codeforge_engines::find_executable;
 use codeforge_git::{head_sync, worktree_dirty};
-use codeforge_protocol::{BenchmarkResult, TimingSummary};
+use codeforge_protocol::{BenchmarkResult, Timestamp, TimingSummary};
 use codeforge_verification::{
     Authorization, PermissionLevel, ScopedCommandSpec, VerificationError, VerificationPipeline,
 };
@@ -158,7 +158,7 @@ impl BenchmarkRunner {
             samples: self.samples,
             command,
             environment: environment_at_authorized(root, authorization).await,
-            timestamp: chrono::Utc::now(),
+            timestamp: Timestamp::now(),
         })
     }
 }

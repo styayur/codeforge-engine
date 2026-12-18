@@ -95,7 +95,7 @@ fn apply_history_and_undo_round_trip() {
 
     let history = run(&["history", &root, "--json"]);
     assert!(history.status.success());
-    assert_eq!(stdout(&history).trim(), "[]");
+    assert_eq!(stdout(&history), "[]\n");
 }
 
 #[test]
@@ -135,8 +135,8 @@ fn history_timestamp_text_and_json_preserve_precision() {
             String::from_utf8_lossy(&text.stderr)
         );
         assert_eq!(
-            stdout(&text).trim(),
-            format!("{id}  {expected}+00:00  timestamp fixture  +0 -0  0 file(s)")
+            stdout(&text),
+            format!("{id}  {expected}+00:00  timestamp fixture  +0 -0  0 file(s)\n")
         );
         let json = run(&["history", &root, "--json"]);
         assert!(

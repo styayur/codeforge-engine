@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -22,11 +21,11 @@ pub struct TaskRecord {
     pub language: Option<Language>,
     pub priority: i32,
     pub status: TaskStatus,
-    pub submitted_at: DateTime<Utc>,
+    pub submitted_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -641,7 +640,7 @@ pub struct Diagnostic {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviewed_at: Option<DateTime<Utc>>,
+    pub reviewed_at: Option<Timestamp>,
 }
 
 impl Diagnostic {
@@ -737,7 +736,7 @@ impl Diagnostic {
     ) -> Self {
         self.disposition = disposition;
         self.disposition_reason = reason;
-        self.reviewed_at = Some(Utc::now());
+        self.reviewed_at = Some(Timestamp::now());
         self
     }
 
@@ -1404,7 +1403,7 @@ pub struct BenchmarkResult {
     pub command: Option<Vec<String>>,
     pub environment: BTreeMap<String, String>,
     #[serde(default = "default_timestamp")]
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl BenchmarkResult {
@@ -1421,8 +1420,8 @@ const fn default_sample_count() -> usize {
     5
 }
 
-fn default_timestamp() -> DateTime<Utc> {
-    Utc::now()
+fn default_timestamp() -> Timestamp {
+    Timestamp::now()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1579,14 +1578,14 @@ pub struct ToolchainEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolchainSnapshot {
-    pub captured_at: DateTime<Utc>,
+    pub captured_at: Timestamp,
     pub entries: Vec<ToolchainEntry>,
 }
 
 impl Default for ToolchainSnapshot {
     fn default() -> Self {
         Self {
-            captured_at: Utc::now(),
+            captured_at: Timestamp::now(),
             entries: Vec::new(),
         }
     }
@@ -1610,9 +1609,9 @@ pub struct BaselineEntry {
     pub disposition: FindingDisposition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    pub first_seen: DateTime<Utc>,
+    pub first_seen: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_reviewed: Option<DateTime<Utc>>,
+    pub last_reviewed: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_version: Option<String>,
     #[serde(default)]
@@ -1752,8 +1751,8 @@ pub struct FleetRunSummary {
     pub run_id: String,
     pub fleet_name: String,
     pub status: FleetRunStatus,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub finished_at: Timestamp,
     pub repositories: Vec<RepoRunSummary>,
     pub report_dir: PathBuf,
     #[serde(default)]
@@ -1776,7 +1775,7 @@ impl FleetRunSummary {
     pub fn from_repositories(
         run_id: impl Into<String>,
         fleet_name: impl Into<String>,
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
         report_dir: PathBuf,
         repositories: Vec<RepoRunSummary>,
     ) -> Self {
@@ -1848,7 +1847,7 @@ impl FleetRunSummary {
             fleet_name: fleet_name.into(),
             status,
             started_at,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             repositories,
             report_dir,
             execution_status,
@@ -1865,7 +1864,7 @@ impl FleetRunSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionRecord {
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub title: String,
     pub patch: Patch,
     pub verification: VerificationResult,
@@ -1875,7 +1874,7 @@ pub struct TransactionRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredTransactionRecord {
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub title: String,
     pub patch: Patch,
     pub verification: VerificationResult,
@@ -2441,6 +2440,10 @@ mod tests {
             invalid[field] = serde_json::json!("invalid timestamp");
             assert!(serde_json::from_value::<BaselineEntry>(invalid).is_err());
         }
+        value["first_seen"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<BaselineEntry>(value.clone()).is_err());
+        value.as_object_mut().unwrap().remove("first_seen");
+        assert!(serde_json::from_value::<BaselineEntry>(value).is_err());
     }
 
     #[test]
@@ -2450,25 +2453,31 @@ mod tests {
             "metric": "elapsed", "before": timing, "after": timing,
             "delta_percent": 0.0, "environment": {},
         });
-        let before = Utc::now();
+        let before = Timestamp::now();
         let result: BenchmarkResult = serde_json::from_value(value.clone()).expect("default");
-        let after = Utc::now();
+        let after = Timestamp::now();
         assert!((before..=after).contains(&result.timestamp));
         value["timestamp"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<BenchmarkResult>(value.clone()).is_err());
         value["timestamp"] = serde_json::json!("2026-12-16T20:34:56.1234567+08:00");
-        let result: BenchmarkResult = serde_json::from_value(value).expect("timestamp");
+        let result: BenchmarkResult = serde_json::from_value(value.clone()).expect("timestamp");
+        let normalized = serde_json::to_value(&result).expect("serialize");
+        assert_eq!(normalized["timestamp"], "2026-12-16T12:34:56.123456700Z");
         assert_eq!(
-            serde_json::to_value(result).expect("serialize")["timestamp"],
-            "2026-12-16T12:34:56.123456700Z"
+            serde_json::from_value::<BenchmarkResult>(normalized).expect("reload"),
+            result
         );
+        for input in [serde_json::json!(42), serde_json::json!("invalid")] {
+            value["timestamp"] = input;
+            assert!(serde_json::from_value::<BenchmarkResult>(value.clone()).is_err());
+        }
     }
 
     #[test]
     fn diagnostic_and_fleet_timestamps_share_json_but_not_cli_utc_spelling() {
-        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-12-16T20:34:56.1234+08:00")
-            .expect("timestamp")
-            .with_timezone(&Utc);
+        let timestamp = "2026-12-16T20:34:56.1234+08:00"
+            .parse::<Timestamp>()
+            .expect("timestamp");
         let diagnostic = Diagnostic::new(
             "test",
             Language::Rust,
@@ -2502,7 +2511,74 @@ mod tests {
         let value = serde_json::to_value(fleet).expect("serialize");
         assert_eq!(value["started_at"], "2026-12-16T12:34:56.123400Z");
         assert_eq!(value["finished_at"], "2026-12-16T12:34:56.123400Z");
+        let loaded: FleetRunSummary = serde_json::from_value(value.clone()).expect("reload");
+        assert_eq!(loaded.started_at, timestamp);
+        assert_eq!(loaded.finished_at, timestamp);
+        for field in ["started_at", "finished_at"] {
+            let mut invalid = value.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<FleetRunSummary>(invalid).is_err());
+            for input in [serde_json::Value::Null, serde_json::json!("invalid")] {
+                let mut invalid = value.clone();
+                invalid[field] = input;
+                assert!(serde_json::from_value::<FleetRunSummary>(invalid).is_err());
+            }
+        }
         assert_eq!(timestamp.to_rfc3339(), "2026-12-16T12:34:56.123400+00:00");
+    }
+
+    #[test]
+    fn task_timestamps_preserve_legacy_json_and_optional_fields() {
+        let mut value = serde_json::json!({
+            "id": "task-fixed", "title": "timestamp fixture", "priority": 1,
+            "status": "queued", "submitted_at": "2026-12-16T20:34:56.1234+08:00",
+        });
+        for optional in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("2017-01-01T07:59:60.12+08:00")),
+        ] {
+            for field in ["started_at", "finished_at"] {
+                if let Some(input) = &optional {
+                    value[field] = input.clone();
+                } else {
+                    value.as_object_mut().unwrap().remove(field);
+                }
+            }
+            let record: TaskRecord = serde_json::from_value(value.clone()).unwrap();
+            let wire = serde_json::to_value(&record).unwrap();
+            assert_eq!(wire["submitted_at"], "2026-12-16T12:34:56.123400Z");
+            for field in ["started_at", "finished_at"] {
+                if optional.as_ref().is_some_and(|input| !input.is_null()) {
+                    assert_eq!(wire[field], "2016-12-31T23:59:60.120Z");
+                } else {
+                    assert!(wire.get(field).is_none());
+                }
+            }
+            let reloaded: TaskRecord = serde_json::from_value(wire).unwrap();
+            assert_eq!(reloaded.submitted_at, record.submitted_at);
+            assert_eq!(reloaded.started_at, record.started_at);
+            assert_eq!(reloaded.finished_at, record.finished_at);
+        }
+        for field in ["submitted_at", "started_at", "finished_at"] {
+            for input in [
+                serde_json::json!(42),
+                serde_json::json!(false),
+                serde_json::json!("invalid timestamp"),
+            ] {
+                let mut invalid = value.clone();
+                invalid[field] = input;
+                assert!(serde_json::from_value::<TaskRecord>(invalid).is_err());
+            }
+        }
+        value["submitted_at"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<TaskRecord>(value.clone()).is_err());
+        value.as_object_mut().unwrap().remove("submitted_at");
+        assert!(serde_json::from_value::<TaskRecord>(value).is_err());
+        let before = Timestamp::now();
+        let snapshot = ToolchainSnapshot::default();
+        let after = Timestamp::now();
+        assert!((before..=after).contains(&snapshot.captured_at));
     }
 
     #[test]
@@ -2736,7 +2812,7 @@ mod tests {
         let summary = FleetRunSummary::from_repositories(
             "run",
             "fleet",
-            Utc::now(),
+            Timestamp::now(),
             PathBuf::from(".codeforge"),
             vec![repository],
         );
