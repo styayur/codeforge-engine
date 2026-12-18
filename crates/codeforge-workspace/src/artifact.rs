@@ -48,6 +48,16 @@ pub struct WorkspaceLock {
 
 impl WorkspaceLock {
     pub fn acquire(workspace: &WorkspacePath) -> Result<Self, WorkspaceError> {
+        Self::acquire_with_initializer(workspace, |file, token| {
+            file.write_all(token.as_bytes())?;
+            file.sync_all()
+        })
+    }
+
+    fn acquire_with_initializer(
+        workspace: &WorkspacePath,
+        initialize: impl FnOnce(&mut fs::File, &str) -> std::io::Result<()>,
+    ) -> Result<Self, WorkspaceError> {
         let path = workspace.root().join(".codeforge").join("workspace.lock");
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -57,8 +67,11 @@ impl WorkspaceLock {
         options.write(true).create_new(true);
         match options.open(&path) {
             Ok(mut file) => {
-                file.write_all(token.as_bytes())?;
-                file.sync_all()?;
+                if let Err(error) = initialize(&mut file, &token) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(error.into());
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(WorkspaceError::from(
@@ -237,6 +250,26 @@ fn temporary_name(target: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_lock_initialization_releases_incomplete_lock() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = WorkspaceManager::open(temp.path()).expect("workspace");
+        let root = manager.bound_root().expect("bound workspace");
+        let result = WorkspaceLock::acquire_with_initializer(&root, |file, _| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other(
+                "injected lock initialization failure",
+            ))
+        });
+        assert!(
+            matches!(result, Err(WorkspaceError::Io(error)) if error.to_string() == "injected lock initialization failure")
+        );
+        assert!(!temp.path().join(".codeforge/workspace.lock").exists());
+        manager
+            .write_artifact(Path::new(".codeforge/evidence/retry.json"), b"{}")
+            .expect("retry after initialization failure");
+    }
 
     #[test]
     fn corrupted_readback_cleans_temporary_and_preserves_previous_artifact() {
