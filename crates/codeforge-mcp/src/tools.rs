@@ -1837,17 +1837,24 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> (Option<String>, Vec<Value>
         .get("bundle_hash")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let recorded = manifest
+    let Some(recorded) = manifest
         .get("artifacts")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .filter(|entries| !entries.is_empty())
+    else {
+        return (
+            prev_hash,
+            vec![json!({"error": "missing artifact index"})],
+            true,
+        );
+    };
     let mut mismatches = Vec::new();
-    for artifact in &recorded {
-        let Some(name) = artifact.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(expected) = artifact.get("sha256").and_then(Value::as_str) else {
+    for (index, artifact) in recorded.iter().enumerate() {
+        let (Some(name), Some(expected)) = (
+            artifact.get("name").and_then(Value::as_str),
+            artifact.get("sha256").and_then(Value::as_str),
+        ) else {
+            mismatches.push(json!({"index": index, "error": "incomplete artifact reference"}));
             continue;
         };
         // The recorded name comes from a manifest **on disk**, which is repository
@@ -3884,6 +3891,36 @@ mod tests {
             "the export rewrites the artifact from the content it was given"
         );
         assert_eq!(third["signature"], "absent");
+    }
+
+    #[test]
+    fn previous_manifest_reports_missing_and_incomplete_references() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest = dir.path().join("manifest-test.json");
+        let expected = hash_bytes(b"kept");
+        std::fs::write(dir.path().join("kept.json"), b"kept").unwrap();
+        std::fs::write(
+            &manifest,
+            json!({"artifacts": [
+                {"name": "kept.json", "sha256": expected},
+                {"name": "removed.json", "sha256": expected},
+                {"name": "incomplete.json"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, mismatches, has_manifest) = recheck_previous_manifest(dir.path());
+        assert!(has_manifest);
+        assert_eq!(mismatches.len(), 2);
+        assert_eq!(mismatches[0]["artifact"], "removed.json");
+        assert!(mismatches[0].get("found").is_none());
+        assert_eq!(mismatches[1]["index"], 2);
+        assert_eq!(mismatches[1]["error"], "incomplete artifact reference");
+
+        std::fs::write(manifest, b"{\"artifacts\": []}").unwrap();
+        let (_, mismatches, has_manifest) = recheck_previous_manifest(dir.path());
+        assert!(has_manifest);
+        assert_eq!(mismatches, vec![json!({"error": "missing artifact index"})]);
     }
 
     /// PB-07b: the recheck reads artifact names from a manifest **on disk**. Disk
