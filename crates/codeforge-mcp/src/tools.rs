@@ -1983,46 +1983,57 @@ fn recheck_previous_manifest(
             artifact.get("name").and_then(Value::as_str),
             artifact.get("sha256").and_then(Value::as_str),
         ) else {
-            mismatches.push(json!({"index": index, "error": "incomplete artifact reference"}));
+            mismatches.push(json!({"index": index, "status": "incomplete", "error": "incomplete artifact reference"}));
             continue;
         };
-        // The recorded name comes from a manifest **on disk**, which is repository
-        // content rather than a caller argument, so it cannot be trusted to stay
-        // inside the evidence directory: joined unchecked, it turns this recheck into
-        // a hash-and-existence oracle for any path the process can reach. Binding
-        // first means `..`, an absolute spelling, a reserved device name and a
-        // symlink pointing elsewhere all surface as a mismatch instead of a read.
-        let target =
-            match codeforge_protocol::path::WorkspacePath::bind(evidence_dir, Path::new(name)) {
-                Ok(target) => target,
-                Err(error) => {
-                    mismatches.push(json!({
-                        "artifact": name,
-                        "expected": expected,
-                        "error": format!("unusable artifact name: {error}"),
-                    }));
-                    continue;
-                }
-            };
-        match std::fs::read(target.absolute()) {
-            Ok(bytes) => {
-                let found = hash_bytes(&bytes);
-                if found != expected {
-                    mismatches.push(json!({
-                        "artifact": name,
-                        "expected": expected,
-                        "found": found,
-                    }));
-                }
-            }
-            Err(error) => mismatches.push(json!({
+        match read_recorded_artifact(evidence_dir, name) {
+            Ok(found) if found != expected => mismatches.push(json!({
                 "artifact": name,
                 "expected": expected,
-                "error": error.to_string(),
+                "found": found,
+                "status": "hash_mismatch",
+            })),
+            Ok(_) => {}
+            Err((status, error)) => mismatches.push(json!({
+                "artifact": name,
+                "expected": expected,
+                "status": status,
+                "error": error,
             })),
         }
     }
     Ok((prev_hash, mismatches, true))
+}
+
+fn read_recorded_artifact(
+    evidence_dir: &Path,
+    name: &str,
+) -> Result<String, (&'static str, String)> {
+    use codeforge_protocol::path::{RelativePath, WorkspacePath};
+    let unusable = |reason: String| ("unusable", format!("unusable artifact name: {reason}"));
+    let io_status = |error: std::io::Error| {
+        let status = if error.kind() == std::io::ErrorKind::NotFound {
+            "missing"
+        } else {
+            "unreadable"
+        };
+        (status, error.to_string())
+    };
+    let relative = RelativePath::parse(Path::new(name))
+        .map_err(|error| unusable(error.to_string()))?
+        .to_pathbuf();
+    // Published artifacts are flat; never probe an untrusted ancestor to classify a missing entry.
+    if relative.components().count() != 1 {
+        return Err(unusable("expected a single file name".into()));
+    }
+    let metadata = std::fs::symlink_metadata(evidence_dir.join(&relative)).map_err(io_status)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(unusable("not a regular artifact file".into()));
+    }
+    let target = WorkspacePath::bind(evidence_dir, &relative)
+        .map_err(|error| unusable(error.to_string()))?;
+    let bytes = std::fs::read(target.absolute()).map_err(io_status)?;
+    Ok(hash_bytes(&bytes))
 }
 
 fn check_evidence_quota<'a>(
@@ -4092,6 +4103,15 @@ mod tests {
     }
 
     #[test]
+    fn a_present_directory_is_not_a_readable_evidence_artifact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("artifact.json")).expect("directory fixture");
+        let (status, _) =
+            read_recorded_artifact(dir.path(), "artifact.json").expect_err("not a file");
+        assert_eq!(status, "unusable");
+    }
+
+    #[test]
     fn evidence_quota_counts_a_duplicate_once_and_includes_the_manifest() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("existing.json"), b"12345").expect("fixture");
@@ -4127,8 +4147,10 @@ mod tests {
         assert!(has_manifest);
         assert_eq!(mismatches.len(), 2);
         assert_eq!(mismatches[0]["artifact"], "removed.json");
+        assert_eq!(mismatches[0]["status"], "missing");
         assert!(mismatches[0].get("found").is_none());
         assert_eq!(mismatches[1]["index"], 2);
+        assert_eq!(mismatches[1]["status"], "incomplete");
         assert_eq!(mismatches[1]["error"], "incomplete artifact reference");
 
         std::fs::write(manifest, b"{\"artifacts\": []}").unwrap();

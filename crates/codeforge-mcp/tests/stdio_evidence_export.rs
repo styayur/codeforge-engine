@@ -541,6 +541,7 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
         .expect("mismatches");
     assert_eq!(mismatches.len(), 1, "the tampered artifact must be named");
     assert_eq!(mismatches[0]["artifact"], json!(tampered));
+    assert_eq!(mismatches[0]["status"], "hash_mismatch");
     assert_eq!(
         mismatches[0]["found"].as_str().expect("found"),
         sha256_hex(b"tampered"),

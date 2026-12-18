@@ -117,6 +117,8 @@
 
 路径导出可选 `max_retained_bytes`（非负整数）：在同一把锁下，根据磁盘现有普通文件和当次待写字节计算总量，包含待写清单，完全相同的已有工件不重复计费。超限在发布前返回 `CF_EVIDENCE_QUOTA_EXCEEDED`；同名但字节不同则拒绝覆盖。该上限按次提供，不是服务端强制全局上限，不自动删除文件，也不覆盖外部进程绕过工作区锁的变更。
 
+历史工件的 `integrity_mismatches[].status` 区分 `incomplete`（引用字段不全）、`missing`（目标不存在）、`unusable`（路径或实体不适合作为工件）、`unreadable`（读操作失败）、`hash_mismatch`（读到字节但与已记录指纹不符）。这些状态与来源信任、签名、会话关联的 TTL 分开；并不把哈希相符当作可信。
+
 ## 未验证
 
 - 决策 1—7 现在**都有代码**，但覆盖深度不齐：决策 2 的 verification 环节在**进程内**导出测试里没有跑过真实验证（只断言它落在 `missing`），真实 stdio 验收（`tests/stdio_evidence_export.rs`）已让该环节由真实 `verification_run` 解析，但进程内那条测试仍是弱证据；决策 4 的 `provenance.category` 只会是 `repository`，`trusted` 与 `synthesized` **本构建中不可能出现**，因为没有可信外部内容来源；决策 6 的脱敏管道本身尚不存在。任何「已完成」表述都不得把这三点说成已验证。
