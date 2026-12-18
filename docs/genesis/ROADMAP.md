@@ -1,6 +1,6 @@
 # Genesis 路线图（ROADMAP）
 
-> 状态：G0 提案。阶段划分与门禁为设计结论，**执行需逐阶段授权**。
+> 当前状态以 rc.5 正式发行及 [验收矩阵](ACCEPTANCE_MATRIX.md) 为准；下列各阶段设计表保留原始目标。
 > 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。
 > 相关：[MIGRATION_PLAN.md](MIGRATION_PLAN.md)、[ACCEPTANCE_CRITERIA.md](ACCEPTANCE_CRITERIA.md)、[RISKS.md](RISKS.md)。
 
@@ -14,7 +14,18 @@
 - 不合并不同证据类别为统一质量分数。
 - 发行标识（Stable Tag/Release）不受影响；不 force-push；不删除审计证据。
 
-## G0 — 架构重置（本轮）
+## 当前交付状态
+
+| 阶段 | 状态 | 已交付与边界 |
+|---|---|---|
+| G0 | COMPLETED | 架构重置文档和 G0.1 主要整改已交付；不表示风险登记表已清零。 |
+| G1 | COMPLETED（限定） | 八条通过：Windows x64、Codex 0.174.0、`07dec52` Windows MSVC 演练归档；宿主 `turn/interrupt` 已验，其他客户端及键盘/控制台未验。正式归档的程序化复验单独记录。 |
+| G2 | PARTIALLY_COMPLETED | 项目结构、语法树、语法符号索引和导入/清单依赖已支持；不等于编译器/LSP 语义解析。 |
+| G3 | PARTIALLY_COMPLETED | 有预览、受控写入、事务历史及 CLI/核心撤销；MCP 无 undo，影响分析不是任意语义重构安全承诺。 |
+| G4 | PARTIALLY_COMPLETED | 有计划、细粒度验证结果、会话关联与可复核导出；保留与清理、脱敏、故障恢复和跨适配器判定仍需验收。 |
+| G5 | PARTIALLY_COMPLETED | CLI/MCP/fleet 等接口已存在；独立第三方 Engine SDK 示例、协商与隔离尚未据实验收。 |
+
+## G0 — 架构重置
 
 | 项 | 内容 |
 |---|---|
@@ -34,7 +45,7 @@
 | 目标 | 让**真实外部 Agent** 通过 MCP 在本地完成一次端到端只读工程任务，并具备可测试的权限与边界 |
 | 交付物 | `foundation`（路径边界/原子写/哈希/取消）、`agent` Core API、`policy`（六等级 + 默认拒绝）、`mcp` stdio 适配器、只读工具首批（`project_inspect`、`code_search`、`symbol_lookup`、`diagnostics_run` 只读模式）、`verification_plan`（仅计划，不执行外部命令）、端到端验收记录 |
 | 依赖 | G0 文档；`rmcp` 引入需单独授权（见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md) D-1） |
-| 技术选择 | `rmcp`（官方 Rust SDK，需验证协议版本兼容性）；stdio 传输；JSON Schema 2020-12；Core API 与 MCP 解耦 |
+| 技术选择 | 现有为手写 legacy-only stdio；`rmcp` 是候选，采用前须验证兼容性；stdio 传输；JSON Schema 2020-12；Core API 与 MCP 解耦 |
 | 测试策略 | 单元测试（边界/取消/权限）+ 协议一致性测试 + 双平台安全用例 + **真实 Agent 端到端脚本** |
 | 验收 | 见下 §G1 验收 |
 | 风险 | 路径边界接入属行为变更；`rmcp` 离线构建；协议版本漂移 |
