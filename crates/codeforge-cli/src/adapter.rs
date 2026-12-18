@@ -1,27 +1,51 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use codeforge_protocol::adapter_v1::Manifest;
+use codeforge_protocol::path::path_might_be_within;
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
 const MAX_ROOT_ENTRIES: usize = 256;
+const REGISTERED_PREFIX: &str = "registered-";
+
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+pub(crate) struct AdapterLocation {
+    /// Directory containing adapter.json or immediate adapter subdirectories.
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Explicit user-managed catalog of registered manifests.
+    #[arg(long)]
+    catalog: Option<PathBuf>,
+}
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AdapterCommand {
+    /// Register one v1 manifest as metadata only; never starts a tool.
+    Register {
+        /// Existing trusted, user-managed catalog outside the analyzed workspace.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// Analyzed workspace to exclude from registration writes.
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Path to one local v1 JSON manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+    },
     /// List declared adapter metadata (JSON); never starts a tool.
     Discover {
-        /// Directory containing adapter.json or immediate adapter subdirectories.
-        #[arg(long)]
-        root: PathBuf,
+        #[command(flatten)]
+        location: AdapterLocation,
     },
     /// Show one adapter's declared metadata (JSON); never starts a tool.
     Describe {
-        #[arg(long)]
-        root: PathBuf,
+        #[command(flatten)]
+        location: AdapterLocation,
         id: String,
     },
     /// Start one trusted Windows executable for a handshake only (not sandboxed).
@@ -31,8 +55,8 @@ pub(crate) enum AdapterCommand {
     /// Timeout cleanup targets the direct child only.
     #[cfg(windows)]
     Probe {
-        #[arg(long)]
-        root: PathBuf,
+        #[command(flatten)]
+        location: AdapterLocation,
         id: String,
         /// Explicit host launch grant: absolute local .exe path. Never taken from a manifest.
         #[arg(long)]
@@ -45,8 +69,8 @@ pub(crate) enum AdapterCommand {
     /// descendant cleanup and OS confinement are not provided.
     #[cfg(windows)]
     Diagnose {
-        #[arg(long)]
-        root: PathBuf,
+        #[command(flatten)]
+        location: AdapterLocation,
         id: String,
         #[arg(long)]
         grant_executable: PathBuf,
@@ -64,44 +88,68 @@ pub(crate) enum AdapterCommand {
 
 pub(crate) async fn run(command: AdapterCommand) -> Result<()> {
     match command {
-        AdapterCommand::Discover { root } => {
-            super::print_json(&discover(&root)?.into_values().collect::<Vec<_>>())
+        AdapterCommand::Register {
+            catalog,
+            workspace,
+            manifest,
+        } => super::print_json(&register(&catalog, &workspace, &manifest)?),
+        AdapterCommand::Discover { location } => {
+            super::print_json(&location.discover()?.into_values().collect::<Vec<_>>())
         }
-        AdapterCommand::Describe { root, id } => super::print_json(&describe(&root, &id)?),
+        AdapterCommand::Describe { location, id } => super::print_json(&location.describe(&id)?),
         #[cfg(windows)]
         AdapterCommand::Probe {
-            root,
+            location,
             id,
             grant_executable,
-        } => super::print_json(&windows::probe(&grant_executable, &describe(&root, &id)?).await?),
+        } => super::print_json(&windows::probe(&grant_executable, &location.describe(&id)?).await?),
         #[cfg(windows)]
         AdapterCommand::Diagnose {
-            root,
+            mut location,
             id,
             grant_executable,
             workspace,
             grant_source_workspace,
             file,
-        } => super::print_json(
-            &windows::diagnose(
-                &grant_executable,
-                &workspace,
-                &grant_source_workspace,
-                &file,
-                &describe(&root, &id)?,
+        } => {
+            if let Some(catalog) = &location.catalog {
+                location.catalog = Some(catalog_outside_workspace(catalog, &workspace)?);
+            }
+            super::print_json(
+                &windows::diagnose(
+                    &grant_executable,
+                    &workspace,
+                    &grant_source_workspace,
+                    &file,
+                    &location.describe(&id)?,
+                )
+                .await?,
             )
-            .await?,
-        ),
+        }
     }
 }
 
-fn describe(root: &Path, id: &str) -> Result<Manifest> {
-    discover(root)?
-        .remove(id)
-        .ok_or_else(|| anyhow!("adapter not found"))
+impl AdapterLocation {
+    fn discover(&self) -> Result<BTreeMap<String, Manifest>> {
+        if let Some(catalog) = &self.catalog {
+            discover_catalog(catalog)
+        } else {
+            discover_root(
+                self.root
+                    .as_deref()
+                    .context("adapter location is required")?,
+            )
+        }
+    }
+
+    fn describe(&self, id: &str) -> Result<Manifest> {
+        self.discover()?
+            .remove(id)
+            .ok_or_else(|| anyhow!("adapter not found"))
+    }
 }
 
-fn discover(root: &Path) -> Result<BTreeMap<String, Manifest>> {
+fn discover_root(root: &Path) -> Result<BTreeMap<String, Manifest>> {
     let mut manifests = BTreeMap::new();
     read_manifest(&root.join("adapter.json"), &mut manifests)?;
     for (index, entry) in fs::read_dir(root)
@@ -128,10 +176,17 @@ fn read_manifest(path: &Path, manifests: &mut BTreeMap<String, Manifest>) -> Res
     if !metadata.is_file() {
         bail!("adapter manifest must be a regular file: {path:?}");
     }
+    let (manifest, _) = decode_manifest(File::open(path)?, path)?;
+    if manifests.contains_key(&manifest.id) {
+        bail!("duplicate adapter ID: {:?}", manifest.id);
+    }
+    manifests.insert(manifest.id.clone(), manifest);
+    Ok(())
+}
+
+fn decode_manifest(file: File, path: &Path) -> Result<(Manifest, Vec<u8>)> {
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         bail!("adapter manifest exceeds byte limit: {path:?}");
     }
@@ -140,11 +195,213 @@ fn read_manifest(path: &Path, manifests: &mut BTreeMap<String, Manifest>) -> Res
     manifest
         .validate()
         .map_err(|message| anyhow!("{message}: {path:?}"))?;
-    if manifests.contains_key(&manifest.id) {
-        bail!("duplicate adapter ID: {:?}", manifest.id);
+    Ok((manifest, bytes))
+}
+
+fn registered_filename(id: &str) -> String {
+    // The codec permits only ASCII alphanumerics, '-' and '_'. The prefix
+    // avoids Windows device names; case variants contend for the same entry.
+    format!("{REGISTERED_PREFIX}{}.json", id.to_ascii_lowercase())
+}
+
+fn register(catalog: &Path, workspace: &Path, input: &Path) -> Result<Manifest> {
+    let catalog = catalog_outside_workspace(catalog, workspace)?;
+    let input = checked_path(input, false).context("cannot use registration manifest")?;
+    let (manifest, bytes) = decode_manifest(open_catalog_manifest(&input)?, &input)?;
+    let filename = registered_filename(&manifest.id);
+    for entry in fs::read_dir(&catalog)? {
+        if entry?.file_name().eq_ignore_ascii_case(&filename) {
+            bail!(
+                "adapter registration already exists for ID {:?}",
+                manifest.id
+            );
+        }
     }
-    manifests.insert(manifest.id.clone(), manifest);
-    Ok(())
+    let destination = catalog.join(filename);
+    let staging_path = catalog.join(format!(".adapter-{}.tmp", uuid::Uuid::new_v4()));
+    let mut staged = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging_path)
+        .context("cannot stage adapter registration")?;
+    let written = staged.write_all(&bytes).and_then(|()| staged.sync_all());
+    drop(staged);
+    let published = written
+        .context("cannot write adapter registration")
+        .and_then(|()| {
+            // No fallback to a rename which can overwrite an entry, or to
+            // writing a visible partial manifest.
+            match fs::hard_link(&staging_path, destination) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    bail!(
+                        "adapter registration already exists for ID {:?}",
+                        manifest.id
+                    )
+                }
+                Err(error) => Err(error).context("cannot publish adapter registration"),
+            }
+        });
+    let cleanup = fs::remove_file(&staging_path);
+    published?;
+    cleanup.context("adapter registration published, but staging cleanup failed")?;
+    Ok(manifest)
+}
+
+fn discover_catalog(catalog: &Path) -> Result<BTreeMap<String, Manifest>> {
+    let catalog = checked_path(catalog, true).context("cannot use adapter catalog")?;
+    let mut manifests = BTreeMap::new();
+    for entry in fs::read_dir(catalog)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let folded = name.to_ascii_lowercase();
+        let folded = folded.as_encoded_bytes();
+        if !folded.starts_with(REGISTERED_PREFIX.as_bytes()) || !folded.ends_with(b".json") {
+            continue;
+        }
+        let path = entry.path();
+        let (manifest, _) = decode_manifest(open_catalog_manifest(&path)?, &path)?;
+        if name != registered_filename(&manifest.id).as_str() {
+            bail!("registered adapter filename does not match its ID: {path:?}");
+        }
+        manifests.insert(manifest.id.clone(), manifest);
+    }
+    Ok(manifests)
+}
+
+fn catalog_outside_workspace(catalog: &Path, workspace: &Path) -> Result<PathBuf> {
+    let workspace = workspace
+        .canonicalize()
+        .context("cannot resolve analyzed workspace")?;
+    if !workspace.is_dir() {
+        bail!("analyzed workspace must be an existing directory");
+    }
+    let catalog = checked_path(catalog, true).context("cannot use adapter catalog")?;
+    if path_might_be_within(&workspace, &catalog) {
+        bail!("adapter catalog must be outside the analyzed workspace");
+    }
+    Ok(catalog)
+}
+
+fn checked_path(path: &Path, directory: bool) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        bail!("an explicit adapter path is required");
+    }
+    let path = std::env::current_dir()?.join(path);
+    #[cfg(windows)]
+    if !path.is_absolute()
+        || path.components().any(|part| {
+            matches!(part, std::path::Component::Normal(name) if name.as_encoded_bytes().contains(&b':'))
+        })
+    {
+        bail!("adapter paths must not use drive-relative paths or alternate streams");
+    }
+    // Trust the caller-managed directory, not links in its supplied spelling.
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        // A Windows disk/UNC prefix alone is not a directory (its rooted
+        // spelling is checked on the next iteration).
+        if ancestor.as_os_str().is_empty() || !ancestor.has_root() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(ancestor)
+            .with_context(|| format!("cannot inspect adapter path: {ancestor:?}"))?;
+        if is_link(&meta)
+            || !(if ancestor == path && !directory {
+                meta.is_file()
+            } else {
+                meta.is_dir()
+            })
+        {
+            bail!(
+                "adapter path must use existing unlinked directories and regular manifest files: {ancestor:?}"
+            );
+        }
+    }
+    path.canonicalize().context("cannot resolve adapter path")
+}
+
+fn is_link(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+fn open_catalog_manifest(path: &Path) -> Result<File> {
+    let before = fs::symlink_metadata(path)?;
+    if is_link(&before) || !before.is_file() {
+        bail!("adapter manifest must be an unlinked regular file: {path:?}");
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if is_link(&opened) || !opened.is_file() {
+        bail!("adapter manifest must be an unlinked regular file: {path:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) || opened.nlink() != 1 {
+            bail!("adapter manifest must be an unlinked regular file: {path:?}");
+        }
+    }
+    #[cfg(windows)]
+    if windows_link_count(&file)? != 1 {
+        bail!("adapter manifest must be an unlinked regular file: {path:?}");
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn windows_link_count(file: &File) -> Result<u32> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileStandardInfo {
+        allocation_size: i64,
+        end_of_file: i64,
+        links: u32,
+        delete_pending: u8,
+        directory: u8,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: RawHandle,
+            class: i32,
+            info: *mut FileStandardInfo,
+            size: u32,
+        ) -> i32;
+    }
+    const FILE_STANDARD_INFO: i32 = 1;
+    let mut info = FileStandardInfo::default();
+    // SAFETY: the handle is live and the buffer matches FILE_STANDARD_INFO.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_STANDARD_INFO,
+            &mut info,
+            size_of::<FileStandardInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("cannot inspect adapter manifest links");
+    }
+    Ok(info.links)
 }
 
 // Execution is exposed only on Windows, where the granted .exe is started directly by

@@ -70,6 +70,219 @@ fn discovery_reads_only_declared_metadata_and_refuses_ambiguity() {
     );
 }
 
+fn catalog_command(workspace: &Path, catalog: &Path, subcommand: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeforge"));
+    command
+        .current_dir(workspace)
+        .args(["adapter", subcommand, "--catalog"])
+        .arg(catalog);
+    command
+}
+
+fn registration(workspace: &Path, catalog: &Path, input: &Path) -> Command {
+    let mut command = catalog_command(workspace, catalog, "register");
+    command
+        .arg("--workspace")
+        .arg(workspace)
+        .arg("--manifest")
+        .arg(input);
+    command
+}
+
+#[test]
+fn registration_persists_metadata_only_and_never_replaces_an_id() {
+    let workspace = tempfile::tempdir().unwrap();
+    let catalog = tempfile::tempdir().unwrap();
+    let input = workspace.path().join("adapter.json");
+    let metadata = manifest(workspace.path(), Path::new("does-not-exist.exe"));
+    let register = || registration(workspace.path(), catalog.path(), &input);
+    let query = |action| catalog_command(workspace.path(), catalog.path(), action);
+    let persisted = catalog.path().join("registered-fixture.json");
+
+    refused(
+        adapter(workspace.path(), "discover")
+            .arg("--catalog")
+            .arg(catalog.path())
+            .output()
+            .unwrap(),
+        "cannot be used with",
+    );
+    assert_eq!(json_output(register().output().unwrap()), metadata);
+    let bytes = fs::read(&persisted).unwrap();
+    let mut replacement = metadata.clone();
+    replacement["id"] = json!("Fixture");
+    replacement["name"] = json!("Replacement");
+    fs::write(&input, replacement.to_string()).unwrap();
+    refused(register().output().unwrap(), "registration already exists");
+    fs::remove_file(&input).unwrap();
+    assert_eq!(fs::read(&persisted).unwrap(), bytes);
+    assert_eq!(fs::read_dir(catalog.path()).unwrap().count(), 1);
+    assert_eq!(
+        json_output(query("discover").output().unwrap()),
+        json!([metadata])
+    );
+    assert_eq!(
+        json_output(query("describe").arg("fixture").output().unwrap()),
+        metadata
+    );
+    assert_eq!(
+        json_output(adapter(catalog.path(), "discover").output().unwrap()),
+        json!([])
+    );
+    refused(
+        Command::new(env!("CARGO_BIN_EXE_codeforge"))
+            .current_dir(workspace.path())
+            .args(["adapter", "discover"])
+            .output()
+            .unwrap(),
+        "required arguments",
+    );
+}
+
+#[test]
+fn registration_refuses_invalid_linked_or_in_workspace_paths() {
+    let workspace = tempfile::tempdir().unwrap();
+    let catalog = tempfile::tempdir().unwrap();
+    let input = workspace.path().join("adapter.json");
+    let metadata = manifest(workspace.path(), Path::new("never-run.exe"));
+    let register = || registration(workspace.path(), catalog.path(), &input);
+    let missing = catalog.path().join("missing");
+    refused(
+        registration(workspace.path(), &missing, &input)
+            .output()
+            .unwrap(),
+        "cannot use adapter catalog",
+    );
+    assert!(!missing.exists());
+    refused(
+        registration(workspace.path(), workspace.path(), &input)
+            .output()
+            .unwrap(),
+        "outside the analyzed workspace",
+    );
+    let inside = workspace.path().join("nested");
+    fs::create_dir(&inside).unwrap();
+    refused(
+        registration(workspace.path(), &inside, &input)
+            .output()
+            .unwrap(),
+        "outside the analyzed workspace",
+    );
+    let alias = workspace.path().join("hardlink.json");
+    fs::hard_link(&input, &alias).unwrap();
+    refused(register().output().unwrap(), "unlinked regular file");
+    fs::remove_file(alias).unwrap();
+    #[cfg(unix)]
+    {
+        let linked_input = workspace.path().join("linked.json");
+        std::os::unix::fs::symlink(&input, &linked_input).unwrap();
+        refused(
+            registration(workspace.path(), catalog.path(), &linked_input)
+                .output()
+                .unwrap(),
+            "unlinked directories",
+        );
+        let linked_catalog = workspace.path().join("linked-catalog");
+        std::os::unix::fs::symlink(catalog.path(), &linked_catalog).unwrap();
+        refused(
+            registration(workspace.path(), &linked_catalog, &input)
+                .output()
+                .unwrap(),
+            "unlinked directories",
+        );
+    }
+    for (field, value, message) in [
+        ("id", json!("../escape"), "invalid adapter ID"),
+        (
+            "manifest_version",
+            json!(2),
+            "unsupported adapter manifest version",
+        ),
+        (
+            "grant_executable",
+            json!("never-run.exe"),
+            "invalid adapter manifest JSON",
+        ),
+    ] {
+        let mut bad = metadata.clone();
+        bad[field] = value;
+        fs::write(&input, bad.to_string()).unwrap();
+        refused(register().output().unwrap(), message);
+    }
+    fs::write(&input, vec![b' '; 16 * 1024 + 1]).unwrap();
+    refused(register().output().unwrap(), "manifest exceeds byte limit");
+    assert_eq!(fs::read_dir(catalog.path()).unwrap().count(), 0);
+
+    fs::write(&input, metadata.to_string()).unwrap();
+    let occupied = catalog.path().join("registered-fixture.json");
+    fs::hard_link(&input, &occupied).unwrap();
+    refused(
+        catalog_command(workspace.path(), catalog.path(), "discover")
+            .output()
+            .unwrap(),
+        "unlinked regular file",
+    );
+    fs::remove_file(&occupied).unwrap();
+    fs::create_dir(&occupied).unwrap();
+    refused(register().output().unwrap(), "registration already exists");
+    assert!(occupied.is_dir());
+    fs::remove_dir(&occupied).unwrap();
+    fs::write(
+        catalog.path().join("registered-other.json"),
+        metadata.to_string(),
+    )
+    .unwrap();
+    refused(
+        catalog_command(workspace.path(), catalog.path(), "discover")
+            .output()
+            .unwrap(),
+        "filename does not match its ID",
+    );
+}
+
+#[test]
+fn concurrent_registrations_have_one_winner_even_with_different_case() {
+    use std::process::Stdio;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let catalog = tempfile::tempdir().unwrap();
+    let a = manifest(workspace.path(), Path::new("first.exe"));
+    let mut b = a.clone();
+    b["id"] = json!("FIXTURE");
+    b["executable"] = json!("second.exe");
+    let second = workspace.path().join("second.json");
+    fs::write(&second, b.to_string()).unwrap();
+    let spawn = |input: &Path| {
+        registration(workspace.path(), catalog.path(), input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn(&workspace.path().join("adapter.json"));
+    let second = spawn(&second);
+    let first = first.wait_with_output().unwrap();
+    let second = second.wait_with_output().unwrap();
+    let winner = if first.status.success() {
+        assert_eq!(json_output(first), a);
+        refused(second, "registration already exists");
+        a
+    } else {
+        refused(first, "registration already exists");
+        assert_eq!(json_output(second), b);
+        b
+    };
+    assert_eq!(fs::read_dir(catalog.path()).unwrap().count(), 1);
+    assert_eq!(
+        json_output(
+            catalog_command(workspace.path(), catalog.path(), "discover")
+                .output()
+                .unwrap()
+        ),
+        json!([winner]),
+    );
+}
+
 #[cfg(windows)]
 fn build_fixture(executable: &Path) {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
@@ -83,6 +296,103 @@ fn build_fixture(executable: &Path) {
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn registered_windows_adapter_stays_inert_until_explicit_launch_and_source_grants() {
+    let workspace = tempfile::tempdir().unwrap();
+    let catalog = tempfile::tempdir().unwrap();
+    let install = tempfile::tempdir().unwrap();
+    let executable = install.path().join("diag_ok.exe");
+    build_fixture(&executable);
+    let probe_program = install.path().join("fixture.exe");
+    fs::copy(&executable, &probe_program).unwrap();
+    fs::write(workspace.path().join("sample.txt"), "é \n").unwrap();
+    let input = workspace.path().join("adapter.json");
+    let metadata = manifest(workspace.path(), &executable);
+    let query = |action| catalog_command(workspace.path(), catalog.path(), action);
+    assert_eq!(
+        json_output(
+            registration(workspace.path(), catalog.path(), &input)
+                .output()
+                .unwrap()
+        ),
+        metadata,
+    );
+    fs::remove_file(input).unwrap();
+    assert_eq!(
+        json_output(query("discover").output().unwrap()),
+        json!([metadata])
+    );
+    assert_eq!(
+        json_output(query("describe").arg("fixture").output().unwrap()),
+        metadata
+    );
+
+    let diagnose = || {
+        let mut command = query("diagnose");
+        command
+            .args(["fixture", "--file", "sample.txt", "--workspace"])
+            .arg(workspace.path());
+        command
+    };
+    refused(
+        query("probe").arg("fixture").output().unwrap(),
+        "--grant-executable",
+    );
+    refused(
+        diagnose()
+            .arg("--grant-executable")
+            .arg(&executable)
+            .output()
+            .unwrap(),
+        "--grant-source-workspace",
+    );
+    refused(
+        diagnose()
+            .arg("--grant-source-workspace")
+            .arg(workspace.path())
+            .output()
+            .unwrap(),
+        "--grant-executable",
+    );
+    let started = install.path().join("adapter-started");
+    assert!(!started.exists());
+    assert!(!workspace.path().join("adapter-started").exists());
+    let disclosed = install.path().join("adapter-received-source");
+    assert!(!disclosed.exists());
+
+    assert_eq!(
+        json_output(
+            query("probe")
+                .args(["fixture", "--grant-executable"])
+                .arg(probe_program)
+                .output()
+                .unwrap()
+        )["type"],
+        "hello_ack",
+    );
+    assert!(!disclosed.exists());
+    let result = json_output(
+        diagnose()
+            .arg("--grant-executable")
+            .arg(executable)
+            .arg("--grant-source-workspace")
+            .arg(workspace.path())
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result["type"], "diagnostics");
+    assert_eq!(
+        result["diagnostics"],
+        json!([{
+            "id": "trailing-space", "severity": "info", "message": "Trailing space",
+            "file_id": "source", "start_byte": 2, "end_byte": 3,
+        }])
+    );
+    assert_eq!(fs::read_to_string(started).unwrap(), "diag_ok");
+    assert!(disclosed.exists());
 }
 
 #[cfg(windows)]
