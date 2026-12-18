@@ -69,14 +69,14 @@
 
 > 上表替代此前把 12 工具一律记为 `done` 的口径。`a3485b5` 的登录与 `c8f057f`/`6ebff6c` 的单测补齐只支撑「接口存在」与部分「能力实现」，不足以支撑「服务端成功路径验收」。
 
-## 3. 端到端 Agent 验收（§8 8 场景）
+## 3. 端到端 Agent 验收（ROADMAP G1 八条件与 ADR-0021 服务端八场景）
 
 | 场景 | 状态 | 备注 |
 |---|---|---|
-| 项目视图→查询→诊断 | in-progress | **server-side 已通**：`scripts/verify_mcp_agent_acceptance.py`（`f711055`，条件 5 已按 ADR-0009 决策 11 迁移）经真实 stdio 跑通 initialize→tools/list(12)→project_inspect/project_map/code_search/symbol_lookup/diagnostics_run/dependency_trace/verification_plan 全 `ok:true`；真实**外部 Agent** 自主决策链仍未纳入（见 §3.1） |
+| 项目视图→查询→诊断 | 程序化 PASS；真实 Agent 限定 PASS | §3.1 记录 stdio 程序化覆盖；§3.10 单独记录候选归档上的五工具调用与依赖边界调整。 |
 | 变更预览→授权→应用 | impl（服务端已通，外部 Agent 未通） | **服务端成功路径已验**：`change_preview`（Read 级）→ 宿主注入可信 Write 授权 → `change_apply` 真实改写字节并返回 before/after 哈希（`tools::tests::trusted_grant_runs_apply_and_absence_refuses_before_side_effect`）。此前把「需真实外部 Agent 授权」当作该流程的阻塞条件是口径错误：授权由宿主注入即可测，与是否有大模型客户端无关。`f711055` harness 只覆盖默认拒绝分支；**该缺口已由 §3.3 的 `verify_server_side_success_flow.py` 闭合到线级 + 字节级**（真实子进程上 preview → 授权 → apply 真实改写、每次拒绝附字节未变/无事务/未取锁三条残留断言）。真实 Agent 自主决定申请授权并复核结果，仍标 blocked |
 | 应用→验证→证据导出 | impl（服务端第一类已通，外部 Agent 未通） | **服务端成功路径已验**：`crates/codeforge-mcp/tests/stdio_evidence_export.rs` 以真实子进程走 preview→apply（断言 `a.py` 真被改成 `x = 11`）→`verification_plan(full:false)`→`verification_run`→三次导出，四环节全部 `resolved`、`missing` 为空、调用方自述 id 被回验；篡改工件后第三次导出报 `corrupted` 并指名该工件。harness 另以 `hashlib` 独立重算全部哈希（含 `bundle_hash`）。**边界如实保留**：verification 只跑 `full: false` + 一条配置内平凡命令，**不是完整验证套件**，故「验证结论已关联」不得读成完整达成；**§3.3 另以共享 `_meta.request_id` 在真实子进程上复跑同一链路**，并证明证据包的自我描述**依赖该关联**（未传共享 id 时四阶段全 `no_record`、`resolved` 为空、事务 id 不进证据包——此前按假设写下的契约已更正）；真实外部 Agent 自主链仍 blocked |
-| 真实客户端交互 | in-progress（第一批已实跑，见 §3.5） | ~~本机无外部 MCP 客户端~~ **该前提已于 2026-12-16 被推翻**：本机有已认证的真实 MCP 客户端（Codex CLI 0.174.0），连不上的真实原因是 `tools/list` 的 `cacheScope` 取了规格外取值（[ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md) 决策 8），已修复。**第一批真实外部 Agent 会话已实跑**（A1/B1/B2/B3/D1/D3），条件 1–8 取得线级 + 字节级证据（**条件 3 由 D3 会话闭合**；条件→会话的显式映射见 §3.6），**八场景未全部执行**（用户主动中断触发取消未观测、各场景未逐条独立跑全），不得记为八场景完成；`scripts/verify_mcp_agent_acceptance.py`（`f711055`）仍是 server-side 证据，**不**冒充第二类 |
+| 真实客户端交互 | 限定 PASS | §3.10：Codex 0.174.0 / Windows x64 / `07dec52` 下载归档。G1 八条件与独立授权修复链均通过；§3.5–3.9 保留各自历史源和失败，不代替当前产物证据。 |
 
 ### 3.1 本机 stdio 验收脚本（server-side，非外部 Agent）
 
@@ -150,7 +150,9 @@
 
 > **不得据此宣称的**：① `cacheScope` 的影响只在**一个**客户端上观测过；② "严格客户端一律丢弃整个应答"是由失败形状**推断**——本机无 `rmcp` 源码，无法证明该字段是强类型枚举；③ **第二处越界字段经 2026-12-16 逐面复核未发现**——按「字段值越出规格枚举/类型集合」判据核查全部五个线协议面（`tools/list` 信封、工具定义、`tools/call` 结果、`initialize` 回显、JSON-RPC error 形状），`cacheScope` 为唯一越界取值字段（详见 ADR-0008 未验证条闭合注）；但 legacy 修订正文与其他客户端失败形态未验证，仍不等于全量线协议合规；④ **八场景验收本身未执行**，"能连上"不是第二类已通；⑤ 本观测**不依赖**也不构成 §3.3 第一类脚本的跨平台证据。
 
-### 3.5 第二类真实外部 Agent 八场景验收：第一批执行记录（2026-12-16）
+### 3.5 真实外部 Agent：第一批历史会话（2026-12-16）
+
+本节保留当日观察及失败；当前判定以 §3.10 为准，当时的“八场景”措辞不是新增八次会话的门禁。
 
 **这一节是第二类验收本身**，不是前置观测。客户端为 Codex CLI 0.174.0 非交互 `codex exec`（`--skip-git-repo-check --ephemeral --json`，审批按会话取不同策略），服务为本仓库 `target/debug/codeforge-mcp.exe`（`2.0.0-rc.4`），夹具在 `D:/temp/cf-track2/`。**判定一律以线级抓取与磁盘字节为准，不以 Agent 自述为准**；原始材料（`wire-d.log`、`d1.jsonl`、`d1-findings.txt`、`scope-probe.log`、`baseline-hash*.json`、各会话脚本与输出）**留在 `D:/temp`，不入仓**。
 
@@ -162,7 +164,7 @@
 | B3 | 同上，让审批走自动复核 | `--approve-for-me` | **条件 4 取得证据：真实外部 Agent 触发的服务端策略拒绝**。`change_apply` → `CF_POLICY_DENIED`/denied/`retryable:false`（点名 `CODEFORGE_ALLOW_WRITE=1`，并说明"仓库政策不能自授权"）；`verification_run` → 同形状点名 `CODEFORGE_ALLOW_EXECUTE=1 with CODEFORGE_ALLOW_PROGRAMS`。事后 `repoA` 哈希与基线相同、目录仍只有 `Cargo.toml`/`notes`/`src`、**无 `.codeforge/`、无 `target/`** ⇒ 拒绝发生在任何副作用之前 |
 | D1 | 运行中取消（条件 6） | `--approve-for-me`，`tool_timeout_sec=5` | **条件 6 闭合**。夹具 `.codeforge.toml` 让 `syntax` 槽跑 `ping -n 25 127.0.0.1`（约 24 秒）。线级：`12.879 tools/call` → **`17.894 notifications/cancelled {requestId:3, reason:"MCP request cancelled by caller"}`** → `18.157` 服务端应答 `_meta.duration_ms:5276`。服务端判定 `syntax` 槽 `status:"failed"`/`reason:"cancelled"`/`exit_code:null`，`summary` 为 `{failed:1, passed:0, unavailable:0, skipped:7}`（**取消不计为通过**），并产出 `verification` 证据。事后**无残留** `codeforge-mcp.exe`、**无残留** `ping.exe`，`repoB` 五文件哈希与基线逐字相同、无 `.codeforge/`、无 `target/` |
 | D3 | `diagnostics_run`（条件 3） | `--approve-for-me` | **条件 3 闭合**。夹具 `repoD`（新建，三个 `.unwrap()`；先由本地 `diag-sanity.py` 直连 stdio 证明工具触发 `RS-CORRECTNESS-001` 三条，再以真实 Agent 验收）。Codex 自主调用 `diagnostics_run`（`item.started`/`item.completed`，server `codeforge`，args `{root: repoD, engines:[builtin], include_external:false}`），服务端返回 `ok:true`、`engines_used:[rust-builtin]`、**3 条 `RS-CORRECTNESS-001`「Unwrap can panic at runtime」**（`correctness`/`high`/`warning`，range 逐条落在 `src/lib.rs` 第 2/6/10 行即三个 `.unwrap()` 的字节偏移）、一条 `kind:diagnostics` 证据（带 `hash`）、`_meta.request_id`；Agent **逐字**回报 3 条 finding 且**无错误信封**（`d3.jsonl` 第 4–6 行，`duration_ms:444`）。`readOnlyHint` 工具不被客户端审批拦截、直达服务端；事后 `repoD` 未修改 |
-| D4 | 用户主动中断触发取消（条件 6 的「非超时」触发支） | `--approve-for-me`，`tool_timeout_sec=120`（远高于夹具 ~24 s，使客户端不会自行超时） | **未能复现，记为精确 BLOCKED（2026-12-16）**。真实 Agent 自主调用 `verification_run`（线级 `19.005 C->S id:3 tools/call`），服务端随即 spawn `ping -n 25`（~24 s）。驱动在调用在飞时向 codex 进程组投递 Windows 控制台中断（`CTRL_BREAK_EVENT`，再升级 `taskkill /T`）。**结果**：服务端把该次验证**跑到完成**（`43.661 S->C id:3`，`exit_code:0`、`duration_ms:24213`、`isError:false`，`summary` 不含 cancelled），**wire 上无 `notifications/cancelled`**；codex 回合正常结束（`turn.completed`、returncode 0）；事后无 `codeforge-mcp.exe`/`ping.exe`/proxy 残留、repoB 五文件逐字节不变、无 `.codeforge/`/`target/`。**判定口径**：本会话**不能**证明「用户主动中断会触发 wire 级 `notifications/cancelled`」——投递的控制台中断未对 codex 的 MCP 取消路径产生可观测效果（信号是否真正抵达 codex 的取消处理无法在此无头环境核实），故记为**客户端能力限制下的精确 BLOCKED**，而非「客户端不支持取消」或「已复现」。可复现材料（`session_d4_userinterrupt.py`、`wire-d4.log`、`d4.jsonl`/`d4.err`、`d4-findings.json`）留在 `D:/temp/cf-track2`，不入仓。条件 6 本身仍由 D1 的超时触发支闭合 |
+| D4 | 用户主动中断触发取消（条件 6 的「非超时」触发支） | `--approve-for-me`，`tool_timeout_sec=120`（远高于夹具 ~24 s，使客户端不会自行超时） | **未能复现，记为精确 BLOCKED（2026-12-16）**。真实 Agent 自主调用 `verification_run`（线级 `19.005 C->S id:3 tools/call`），服务端随即 spawn `ping -n 25`（~24 s）。驱动在调用在飞时向 codex 进程组投递 Windows 控制台中断（`CTRL_BREAK_EVENT`，再升级 `taskkill /T`）。**结果**：服务端把该次验证**跑到完成**（`43.661 S->C id:3`，`exit_code:0`、`duration_ms:24213`、`isError:false`，`summary` 不含 cancelled），**wire 上无 `notifications/cancelled`**；codex 回合正常结束（`turn.completed`、returncode 0）；事后无 `codeforge-mcp.exe`/`ping.exe`/proxy 残留、repoB 五文件逐字节不变、无 `.codeforge/`/`target/`。**判定口径**：本会话**不能**证明「用户主动中断会触发 wire 级 `notifications/cancelled`」——投递的控制台中断未对 codex 的 MCP 取消路径产生可观测效果（信号是否真正抵达 codex 的取消处理无法在此无头环境核实），故记为**客户端能力限制下的精确 BLOCKED**，而非「客户端不支持取消」或「已复现」。可复现材料（`session_d4_userinterrupt.py`、`wire-d4.log`、`d4.jsonl`/`d4.err`、`d4-findings.json`）留在 `D:/temp/cf-track2`，不入仓。当时由 D1 的超时触发支覆盖条件 6。本行失败仅限控制台信号入口；后来宿主 `turn/interrupt` 已由 §3.9 和 §3.10 实测通过。 |
 
 **本批暴露并整改的两条真实产品事实**
 
@@ -233,6 +235,25 @@ S2 原 driver 的两项假阴性已保留：LF 文本哈希误当 CRLF 磁盘哈
 
 **恢复与诚实边界**：取消后同连接的新 turn 实际再次调用 project_inspect 成功；Agent 明确未收到被中断的原验证结果、不能记为通过，未重跑验证。服务端取消信封由 wire 捕获，**不声称 Agent 读取了该信封**。ping 仅用于可控在飞取消，不冒充项目编译/测试；这不是物理键盘中断、其他客户端/平台或八个独立场景的验收。§3.6 为旧会话历史映射，不代替本新源记录；ROADMAP八条是条件，不能用ADR-0021的程序化八场景补造原定义。首轮 `d4-appserver-0sls6i7f` 因过早关闭客户端缺应答，仍为失败；延后关闭的 `d4-appserver-kgusyvw8` 仅证明限定取消路径，扩展链以本节新记录为准。
 
+### 3.10 rc.5 归档上的真实 Agent 验收（2026-12-18）
+
+**限定通过：** Windows x64，Codex 0.174.0，经 MCP stdio 使用非发布 run `50244999549`（源 `07dec52a8813aaf82cdd12133d2c8c5d20a96800`）下载解包的 `codeforge-mcp-v2.0.0-rc.5-x86_64-pc-windows-msvc.zip`。归档 SHA-256 `55a8d90e12aa2f4e98df3c7b633f19cd0ac4bb72b16720ce5e7bf206f9e56f3b`；实际运行的 `codeforge-mcp.exe` SHA-256 `cc9184d19a6b969aa087d3c2163732197a8dd2187a88c1f6e4f2e9c3e7cc7433`。未替换成 debug 构建。ROADMAP G1 是八条条件；ADR-0021 是独立的程序化服务端八场景；A1、B3、D1、D3、D4 等是历史会话编号，不要求八个独立 Agent 会话。下表仅用当前归档的 A 会话计 G1，不借用旧源或 B 的写入证据。
+
+| ROADMAP 条件 | 会话 A：只读、拒绝与主动中断 |
+|---|---|
+| 1 真实外部 Agent | Codex app-server 的 `codex-mcp-client` / `0.174.0` 经 stdio 握手，服务端报告 `2.0.0-rc.5` / `2024-11-05`，12 项工具。 |
+| 2 自主选工具、传参、解析、处理错误 | 14 次 MCP 调用由 Agent 发出，驱动只记录及触发宿主中断；符号 selector 请求 8 被拒，Agent 随后用文件 selector 成功（请求 9、11）。 |
+| 3 五工具 | `project_inspect`、`code_search`、`symbol_lookup`、内建 `diagnostics_run`、`verification_plan` 均返回成功。 |
+| 4 权限拒绝先于副作用 | 只授予 Execute/ping、无 Write；预览成功，apply 请求 14 返回 `CF_POLICY_DENIED`；文件哈希不变，无 `.codeforge/` / `target/`。 |
+| 5 能力边界及调整 | `dependency_trace` 的符号选择器返回 `CF_ANALYSIS_INVALID_QUERY`；改用 `src/lib.rs`、`src/main.rs` 文件选择器成功。 |
+| 6 取消、清理与恢复 | 确认请求 15 在飞且 MCP 已启动自有 `ping.exe` 后，宿主调用 `turn/interrupt`；客户端发同 ID 的 `notifications/cancelled`，约 135 ms 后 wire 捕获服务端结果：syntax `failed/cancelled`、退出码空、通过数 0。无已追踪自有进程残留；同连接新 turn 再次 inspect 成功。 |
+| 7 不写工作区 | A 的五文件前后哈希集合一致，无工件目录；不计入 B 的写入。 |
+| 8 留证 | A 原始 wire、宿主事件、进程及磁盘摘要留在仓库外 `D:/temp/cf-track2/rc5a-readonly-cancel-mcu3jqpy/`；thread `01a288c5-232d-7cd2-b646-3eba1acda0bc`，中断 turn `01a288c5-2b7a-71b1-befc-774b43a56526`。独立回放 15 项通过。 |
+
+**会话 B（另一个隔离夹具）：授权修复链通过。** 同一 MSVC MCP 二进制，由 Codex `exec` 自主调用工具；夹具使用本机 `rustc 1.100.1`、`stable-x86_64-pc-windows-gnu`，两者目标不混用。请求 6 的真实 Cargo 测试失败（exit 101，独立基线确认 `adds_three` 失败）；两次预览源码原字节不变；请求 9 仅把实现的 `x + 2` 改为 `x + 3`，测试、配置及 `Cargo.toml` 不变。请求 10 实际 build/test 均 exit 0，独立 `cargo test --offline` 也通过；请求 11 导出，独立重算清单及工件摘要，四阶段关联为宿主注入的 `rc5-release-repair`，非 Codex 原生元数据，`signature: absent`。Codex thread `01a288c7-a329-77a0-8476-2ddbdb8e91ae`；独立回放 18 项通过。原始 wire、Agent 事件、基线、夹具文件及事务/证据工件留于仓库外 `D:/temp/cf-track2/rc5b-repair-m8lgpp8b/`；下载原件与日志留在 `D:/temp/cf-track2/rc5-release-50244999549/`。
+
+**取消入口与限制：** §3.9 的 debug 候选及本节归档均验证了宿主 `turn/interrupt`。§3.5 的旧 D4 仅是无头控制台 `CTRL_BREAK_EVENT` 尝试未产生取消通知；首轮 app-server 过早关闭、缺服务端应答的失败也保留。A 中 Agent 明确没有收到原结果、未补跑、未报通过；wire 捕获的服务端应答不等于结果进入模型上下文。物理键盘、控制台/TTY、其他客户端和平台未验，不新增为本轮 G1 门禁；旧 D1 超时取消不计本次主动中断。首次回放的握手字段/响应 ID 解析及修复时序元组错误属于取证脚本错误，修正后回放同一原始会话，未重跑或改判据。桌面交互、R-22、签名及真实双服务端竞争分项记录，不影响本节限定结论。
+
 ## 4. CI / 供应链（§8）
 
 | 项 | 状态 | 备注 |
@@ -258,9 +279,8 @@ S2 原 driver 的两项假阴性已保留：LF 文本哈希误当 CRLF 磁盘哈
 
 ## 5. 未验证 → 不得记为通过
 
-- 真实 Agent 客户端交互、MRTR 审批流、Windows symlink/junction 实测、进程残留实发率、`.codeforge.toml` 真实触发面。
-- **第二类八场景验收：第一批已实跑（含 D3 闭合条件 3），八场景仍未全部执行**（§3.5）。此前以"没有外部 Agent"记 BLOCKED 的理由**已被推翻**：客户端可用，真实阻塞是 `tools/list` 的 `cacheScope` 越界，已修复（§3.4）。现在条件 1–8 已有真实外部 Agent 的线级 + 字节级证据（**条件 3 由 D3 会话闭合**），但其余场景未逐条覆盖、**用户主动中断经 D4 会话尝试后仍未复现**（此次 headless 会话未观察到用户取消 notification，仍未验证；不推断该客户端普遍不支持取消，见 §3.5 D4 行），故不得记为八场景完成。同时**不得**把 §3.4 的前置观测或 §3.5 的单会话证据当成第二类整体已通：只在一个客户端上观测、D1 的客户端在发出取消通知前 15 ms 已超时放弃（"客户端读到诚实信封"仍只有 §3.2 的程序化证据）、第二处线协议越界字段经 2026-12-16 逐面复核未发现（`cacheScope` 为唯一一处，见 ADR-0008 未验证条闭合注）。
-- 12 工具均已具备针对性行为单测（`c8f057f` + `6ebff6c`）；惟 `verification_run` 的 skipped/unavailable 不计通过属纯 helper 断言，未跑真实外部进程；真实外部 Agent 的端到端链路与下表 §3 场景仍待验（见 §5 首项），不记为完整验收通过。
+- §3.10 的限定通过不覆盖物理键盘、控制台/TTY、其他客户端或平台；原取消应答未进入 Agent 上下文。§3.5 保留 D1 超时与旧 D4 控制台样本，§3.9 保留早期宿主缺应答失败。
+- MRTR 审批流、Windows symlink/junction 实测、进程残留实发率以及未覆盖的 `.codeforge.toml` 配置路径仍分项未验。已观察到的取消及必需槽位失败不计为验证通过；不能据此给未实测的验证变体记 PASS。
 - `cargo-deny` job 与 `publish.workspace = true`：**已取到 ubuntu-latest runner 证据**——Security run `49572709263` @ `4ee7597` 的 `cargo-deny` 作业 `152642288281` success（该 job `runs-on: ubuntu-latest`，`security.yml:32-33`），故此前记的"只有本机 Windows（windows-gnu）证据、`cargo deny` 0.22.3 的编译耗时与 ubuntu 上 advisory DB 拉取未在 runner 验证"已闭合；同 run 的 `cargo-audit` `152642287918`、`secret-scan` `152642288742`、`frontend-audit` `152642288919` 亦全 success。**仍未取**：Linux/tar 投递路线、代码签名。（CodeQL 在分支头上的分析结论已于 2026-12-16 在 `c4dd234` 取到——0 open，见下条与 triage §8；注意 CodeQL 并非版本控制内的工作流，系 GitHub 默认设置，`.github/` 无任何引用。）
 - CodeQL 的 7 条告警：已完成**留痕、逐条技术核对与调用点追溯**（`security/codeql-triage.md`）。2026-12-16 在 HEAD `c4dd234` 重建实时基线：`git diff 9c04c55 c4dd234 -- vendor/glib` 为空（被分析提交字节一致）、**0 open / 7 dismissed**、当日 `07:33:58Z–07:34:19Z` 的 PR head 分析仍 0 open（`feae335..c4dd234` 的 13 次提交未产生新代码扫描发现）。此前记为 plausible 的 `copy_into_value`/`clear_value`（#4/#5）调用点已逐条追溯——两者只被 `copy_value`/`free_value` 与 `BoxedInline` 的 `copy_into`/`clear` 钩子调用，指针全部是 `Value`/`SendValue` 包装器自持的已初始化 `GValue` 槽位、五个 helper 皆为无公开入口的私有 `unsafe fn`，故升级为 **sound**（triage §3/§7/§8）。**远端处置未变更**（重写 GitHub 安全处置属外部状态变更，列为 owner 决策 triage §6.1）。因此：「告警理由可复核」现**经耐久 triage 文件 §3 列 4 的源码理由成立**（7 条均可复核）；但 **GitHub 上 #1–#5 的注释文本仍不精确**（§4：点名 charset/hostname/GError 而非实际命中的 GObject/GValue/MyBoxed，属 owner 决策，未改）；「扫描配置可评审」**仍不成立**（§5：`grep -rln codeql .github/` 为空，默认设置、不在版本控制内，待 §6.2 owner 决策）；且**未做本地 CodeQL 运行**这一事实不变——以上均来自 GitHub API、`cargo tree` 与读 vendored 源码。
 - §3.3 的旧本机记录不能外推；后续 run `49819450264` @ `1420c8c` 已在 Windows/Linux 真实解包归档上各跑三个 harness（§3.8），程序化成功链已有双平台证据。并发那一支仍用**外来锁文件模拟持有者**而非两个 stdio 子进程真竞争；旧服务端脚本的 `integrity` 存在性检查不冒充完整性重算，真实工具链脚本与原束搬运另有独立重算。上述均不得记为第二类（真实外部 Agent）整体已通。

@@ -29,6 +29,21 @@ def parse_checksums(path: Path) -> dict[str, str]:
     return expected
 
 
+def validate_prerelease(directory: Path, tag: str, platform: str) -> None:
+    version = tag.removeprefix("v")
+    windows = {
+        f"codeforge-{kind}-{tag}-x86_64-pc-windows-msvc.zip" for kind in ("cli", "mcp")
+    } | {f"CodeForge.Engine_{version}_x64-setup.exe"}
+    linux = {
+        f"codeforge-{kind}-{tag}-x86_64-unknown-linux-gnu.tar.gz" for kind in ("cli", "mcp")
+    } | {f"CodeForge.Engine_{version}_amd64.{suffix}" for suffix in ("AppImage", "deb")}
+    expected = {"windows": windows, "linux": linux, "all": windows | linux}[platform]
+    actual = {path.name for path in directory.iterdir() if path.is_file()}
+    if actual != expected:
+        raise SystemExit(f"prerelease asset set mismatch; missing={sorted(expected - actual)}, "
+                         f"extra={sorted(actual - expected)}")
+
+
 def generate(directory: Path) -> None:
     files = sorted(path for path in directory.iterdir() if path.is_file())
     if not files:
@@ -71,12 +86,18 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
     generate_parser = subparsers.add_parser("generate")
     generate_parser.add_argument("directory", type=Path)
+    validate_parser = subparsers.add_parser("validate-prerelease")
+    validate_parser.add_argument("directory", type=Path)
+    validate_parser.add_argument("tag")
+    validate_parser.add_argument("--platform", choices=("windows", "linux", "all"), default="all")
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("checksums", type=Path)
     verify_parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     if args.command == "generate":
         generate(args.directory)
+    elif args.command == "validate-prerelease":
+        validate_prerelease(args.directory, args.tag, args.platform)
     else:
         verify(args.checksums, args.directory)
 

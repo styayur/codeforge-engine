@@ -509,7 +509,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codeforge-baseline"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-protocol",
  "serde",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-benchmark"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-engines",
  "codeforge-git",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-cli"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-core"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "async-trait",
  "codeforge-benchmark",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-desktop"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-baseline",
  "codeforge-core",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-diagnostics"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-protocol",
  "serde",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-engines"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "async-trait",
  "codeforge-protocol",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-fleet"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "async-trait",
  "codeforge-core",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-git"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-protocol",
  "serde",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-mcp"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-core",
  "codeforge-engines",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-plugin"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-protocol",
  "semver",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-protocol"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "chrono",
  "serde",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-scheduler"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-transform"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-protocol",
  "codeforge-workspace",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-verification"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-protocol",
  "libc",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-workspace"
-version = "2.0.0-rc.4"
+version = "2.0.0-rc.5"
 dependencies = [
  "codeforge-protocol",
  "ignore",
