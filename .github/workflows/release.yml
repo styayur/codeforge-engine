@@ -153,12 +153,11 @@ jobs:
       - name: Verify the packaged MCP server from the unpacked archive
         shell: bash
         run: |
-          set -eu
-          archive=$(ls artifacts/codeforge-mcp-* 2>/dev/null | head -1)
-          if [ -z "$archive" ]; then
-            echo "no MCP archive was produced under artifacts/"
-            exit 1
-          fi
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(artifacts/codeforge-mcp-*.zip artifacts/codeforge-mcp-*.tar.gz)
+          if [ "${#archives[@]}" -ne 1 ]; then echo "expected exactly one MCP archive under artifacts/"; exit 1; fi
+          archive=${archives[0]}
           rm -rf unpacked-mcp
           ${{ matrix.python }} scripts/extract_release_archive.py \
             --archive "$archive" \
