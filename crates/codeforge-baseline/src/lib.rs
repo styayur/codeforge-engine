@@ -1193,7 +1193,7 @@ mod tests {
             } else {
                 assert!(
                     (before..=after).contains(&entry.first_seen),
-                    "case {position}: expected fallback within {before}..={after}, got {}",
+                    "case {position}: expected fallback within {before:?}..={after:?}, got {:?}",
                     entry.first_seen
                 );
             }
