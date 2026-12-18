@@ -293,13 +293,14 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "evidence_export",
-            description: "Export an evidence bundle inline or to a workspace path. The conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
+            description: "Export an evidence bundle inline or to a workspace path, or use mode=share for an inline summary with fields omitted (not scanned). For bundles, the conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
             // path mode writes under .codeforge/evidence/, so readOnlyHint must not be true
             annotations: json!({ "readOnlyHint": false }),
             input_schema: schema(
                 json!({
                     "root": root_property(),
                     "format": { "type": "string", "enum": ["json", "sarif", "markdown"] },
+                    "mode": { "type": "string", "enum": ["share"], "description": "Requires inline JSON and Read. Share only data.share_summary, not the MCP transcript. No file writes or credential scan." },
                     "destination": {
                         "type": "object",
                         "description": "Where the bundle goes. `inline` (the default) returns it in the response and needs Read; `path` writes under `.codeforge/evidence/` and needs Write.",

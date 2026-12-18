@@ -238,6 +238,7 @@
 - **输出**：`{ bundle: {...} | path, hashes: [{artifact, sha256}], redaction: {applied: bool, rules: [...]}, integrity: "verified"|"unverified" }`
 - **错误**：`CF_EVIDENCE_NOT_FOUND`、`CF_PATH_ESCAPE`、`CF_POLICY_PUBLISH_DENIED`
 - **证据**：导出自指记录（导出时间、选择器、产物哈希）。
+- **开发分支可选分享模式**：`{ root, mode: "share" }` 仅返回内联 JSON。只分享 `data.share_summary`，不要分享原始 MCP 交互；字段省略不等于凭据扫描。实际导出与账本契约见 [ADR-0010](adr/ADR-0010-evidence-export-correlation.md#可选分享摘要)。
 - **能力边界**：现状 `EvidenceBundle` 无哈希/签名（`crates/codeforge-protocol/src/lib.rs:1335-1355`），全仓无哈希链；G1 前 `integrity` 必须为 `"unverified"`。
 
 ## 5. 工具与现有 CLI 的对应关系

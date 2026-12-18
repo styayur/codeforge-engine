@@ -105,6 +105,12 @@
 | 脱敏未接入时带告警 | `mcp::tests::evidence_export_warns_when_unredacted` | **已落地**：`applied == false`、`scanned_bytes == 0`、`rules` 为空，并带 `CF_EVIDENCE_UNREDACTED` |
 | 无关 `request_id` 不串链，且自述真实 id 仍被回验 | `codeforge-mcp/tests/stdio_evidence_export.rs::an_export_under_an_unrelated_request_id_is_not_treated_as_correlated` | **已落地**：真实 stdio 子进程下，用无关 id 导出得四环节全 `missing`（理由 `no_record`）而非误配到同 root 的真实链；再以该无关 id 携带真实 `preview_id`/`transaction_id` 导出得 `CF_EVIDENCE_CORRELATION` 且 `.codeforge/evidence` 不存在 |
 
+## 可选分享摘要
+
+开发分支支持 `evidence_export` 的 `mode: "share"`：需要 Read，仅允许 inline JSON，仍拒绝账本无法证实的关联声明。只复制 `data.share_summary`，不要分享 MCP 原始交互记录（传输仍可能回显请求 ID）。摘要 `schema_version: 1` 只列出诊断严重度计数、验证类别/槽位/状态及已关联或缺失的阶段；路径、自由文本、请求与工件标识、哈希和环境元数据不在摘要中。计数和状态仍可能敏感。
+
+摘要不做凭据扫描，不写文件、不检验磁盘工件，也不代表证据完整性或信任。未指定 `mode` 的导出行为、既有清单字节以及独立重算契约不变。此模式不是默认脱敏、磁盘保留策略或历史清理。
+
 ## 未验证
 
 - 决策 1—7 现在**都有代码**，但覆盖深度不齐：决策 2 的 verification 环节在**进程内**导出测试里没有跑过真实验证（只断言它落在 `missing`），真实 stdio 验收（`tests/stdio_evidence_export.rs`）已让该环节由真实 `verification_run` 解析，但进程内那条测试仍是弱证据；决策 4 的 `provenance.category` 只会是 `repository`，`trusted` 与 `synthesized` **本构建中不可能出现**，因为没有可信外部内容来源；决策 6 的脱敏管道本身尚不存在。任何「已完成」表述都不得把这三点说成已验证。

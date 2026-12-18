@@ -491,7 +491,43 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
         .as_str()
         .expect("artifact name")
         .to_owned();
-    std::fs::write(evidence_dir(&root).join(&tampered), b"tampered").expect("tamper");
+    let tampered_path = evidence_dir(&root).join(&tampered);
+    std::fs::write(&tampered_path, b"tampered").expect("tamper");
+    let before_share = manifests(&root)
+        .into_iter()
+        .map(|path| (std::fs::read(&path).expect("manifest"), path))
+        .collect::<Vec<_>>();
+    let shared = session
+        .call_ok(
+            "evidence_export",
+            json!({ "root": root_argument, "mode": "share" }),
+            Some(REQUEST_ID),
+        )
+        .await;
+    let summary = &shared["share_summary"];
+    let statuses = exported["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .map(|entry| {
+            json!({
+                "category": entry["category"], "slot": entry["slot"], "status": entry["status"],
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(summary["categories"], json!(statuses));
+    assert_eq!(
+        summary["stages"],
+        json!({ "resolved": correlation["resolved"], "missing": [] })
+    );
+    assert_eq!(manifests(&root).len(), before_share.len());
+    for (bytes, path) in before_share {
+        assert_eq!(std::fs::read(path).expect("manifest after share"), bytes);
+    }
+    assert_eq!(
+        std::fs::read(tampered_path).expect("unmodified artifact"),
+        b"tampered"
+    );
     let third = session
         .call_ok("evidence_export", export_arguments, Some(REQUEST_ID))
         .await;
@@ -511,6 +547,80 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
         "the mismatch records the hash of the tampered copy"
     );
 
+    session.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn share_summary_omits_private_fields_and_never_writes_artifacts() {
+    let dir = tempfile::Builder::new()
+        .prefix("fixture_root_marker_")
+        .tempdir()
+        .expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("fixture_filename_marker.rs"),
+        "pub fn empty(fixture_receiver_marker: &str) -> bool { fixture_receiver_marker.len() == 0 }\n",
+    ).expect("write Rust source");
+    let request = "fixture_request_marker";
+    let mut session = Session::spawn(root).await;
+    session.initialize().await;
+    let full = session
+        .call_ok("evidence_export", json!({ "root": root }), Some(request))
+        .await;
+    let full = full.to_string();
+    let shared = session
+        .call_ok(
+            "evidence_export",
+            json!({ "root": root, "mode": "share" }),
+            Some(request),
+        )
+        .await;
+    for marker in [
+        "fixture_root_marker_",
+        "fixture_filename_marker.rs",
+        "fixture_receiver_marker.is_empty()",
+        request,
+    ] {
+        assert!(full.contains(marker), "full export lacks {marker}");
+        assert!(
+            !shared.to_string().contains(marker),
+            "share data leaks {marker}"
+        );
+    }
+    let summary = &shared["share_summary"];
+    assert_eq!(shared.as_object().expect("share data").len(), 1);
+    assert_eq!(summary.as_object().expect("summary").len(), 5);
+    assert_eq!(summary["schema_version"], 1);
+    assert_eq!(
+        summary["privacy"],
+        "fields omitted; no credential scan performed"
+    );
+    assert_eq!(
+        summary["diagnostics_by_severity"],
+        json!({"hint": 0, "info": 1, "warning": 0, "error": 0})
+    );
+    assert_eq!(
+        summary["stages"],
+        json!({"resolved": [], "missing": ["workspace", "preview", "transaction", "verification"]})
+    );
+    for (options, code) in [
+        (json!({"format": "sarif"}), "CF_EVIDENCE_SHARE_OPTIONS"),
+        (
+            json!({"destination": {"kind": "path"}}),
+            "CF_EVIDENCE_SHARE_OPTIONS",
+        ),
+        (
+            json!({"correlation": {"preview_id": "unbacked"}}),
+            "CF_EVIDENCE_CORRELATION",
+        ),
+    ] {
+        let mut args = json!({ "root": root, "mode": "share" });
+        args.as_object_mut()
+            .expect("args")
+            .extend(options.as_object().expect("options").clone());
+        let response = session.call("evidence_export", args, Some(request)).await;
+        assert_eq!(payload(&response)["error"]["code"], code);
+    }
+    assert!(!evidence_dir(root).exists());
     session.close_input().await;
 }
 

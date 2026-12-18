@@ -16,7 +16,7 @@ use codeforge_core::{CodeForgeEngine, ReviewOptions};
 use codeforge_engines::find_executable;
 use codeforge_git::GitRepository;
 use codeforge_protocol::{
-    DetailedVerificationResult, Diagnostic, FileEdit, Language, SourceRange, TextEdit,
+    DetailedVerificationResult, Diagnostic, FileEdit, Language, Severity, SourceRange, TextEdit,
     Transformation, VerificationStatus, diagnostics_to_sarif,
 };
 use codeforge_transform::{PreparedChange, TransactionManager};
@@ -1132,6 +1132,29 @@ impl McpServer {
         request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
+        let share = match arguments.get("mode") {
+            None => false,
+            Some(value) if value.as_str() == Some("share") => true,
+            Some(_) => {
+                return Err(ToolError::invalid_input(
+                    "CF_EVIDENCE_MODE",
+                    "unknown export mode",
+                ));
+            }
+        };
+        if share
+            && (arguments
+                .get("format")
+                .is_some_and(|value| value.as_str() != Some("json"))
+                || arguments.get("destination").is_some_and(|value| {
+                    value != &json!({}) && value != &json!({ "kind": "inline" })
+                }))
+        {
+            return Err(ToolError::invalid_input(
+                "CF_EVIDENCE_SHARE_OPTIONS",
+                "share mode supports only inline JSON",
+            ));
+        }
         let destination = arguments
             .get("destination")
             .cloned()
@@ -1168,13 +1191,59 @@ impl McpServer {
             .await
             .map_err(core_error)?;
         let diagnostics = report.diagnostics;
-        let artifacts = render_artifacts(&format, &root, &diagnostics).ok_or_else(|| {
-            ToolError::invalid_input("CF_EVIDENCE_FORMAT", "unknown export format")
-        })?;
-
         let categories = verification
             .map(|result| result.categories())
             .unwrap_or_else(|| DetailedVerificationResult::default().categories());
+
+        if share {
+            let [hint, info, warning, error] =
+                diagnostics.iter().fold([0; 4], |mut counts, item| {
+                    let index = match item.severity {
+                        Severity::Hint => 0,
+                        Severity::Info => 1,
+                        Severity::Warning => 2,
+                        Severity::Error => 3,
+                    };
+                    counts[index] += 1;
+                    counts
+                });
+            let categories = categories
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "category": entry.category,
+                        "slot": entry.slot,
+                        "status": entry.status,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let missing = correlation["missing"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["stage"].as_str())
+                .collect::<Vec<_>>();
+            return Ok((
+                json!({"share_summary": {
+                    "schema_version": 1,
+                    "diagnostics_by_severity": { "hint": hint, "info": info, "warning": warning, "error": error },
+                    "categories": categories,
+                    "stages": { "resolved": correlation["resolved"], "missing": missing },
+                    "privacy": "fields omitted; no credential scan performed",
+                }}),
+                Capability::new("evidence", ["Summary only; no artifact integrity or trust claim"]),
+                vec![Warning {
+                    code: "CF_EVIDENCE_SHARE_SCOPE".to_owned(),
+                    message: "Share only share_summary, not the MCP transcript; even counts and statuses can be sensitive".to_owned(),
+                }],
+                false,
+                Vec::new(),
+            ));
+        }
+
+        let artifacts = render_artifacts(&format, &root, &diagnostics).ok_or_else(|| {
+            ToolError::invalid_input("CF_EVIDENCE_FORMAT", "unknown export format")
+        })?;
 
         let environment = json!({
             "os": std::env::consts::OS,
