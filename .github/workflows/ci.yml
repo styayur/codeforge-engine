@@ -25,6 +25,9 @@ jobs:
       - name: Check release metadata
         run: python scripts/check_release_metadata.py
 
+      - name: Check auto-merge eligibility with controlled inputs
+        run: python scripts/test_native_automerge.py
+
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
