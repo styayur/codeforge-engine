@@ -2,6 +2,7 @@
 //! CodeForge tool surface to external AI agents.
 
 mod envelope;
+mod evidence;
 pub mod jsonrpc;
 mod ledger;
 mod policy;

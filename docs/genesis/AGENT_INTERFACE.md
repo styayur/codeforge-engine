@@ -239,7 +239,15 @@
 - **错误**：`CF_EVIDENCE_NOT_FOUND`、`CF_PATH_ESCAPE`、`CF_POLICY_PUBLISH_DENIED`
 - **证据**：导出自指记录（导出时间、选择器、产物哈希）。
 - **开发分支可选分享模式**：`{ root, mode: "share" }` 仅返回内联 JSON。只分享 `data.share_summary`，不要分享原始 MCP 交互；字段省略不等于凭据扫描。实际导出与账本契约见 [ADR-0010](adr/ADR-0010-evidence-export-correlation.md#可选分享摘要)。
-- **能力边界**：现状 `EvidenceBundle` 无哈希/签名（`crates/codeforge-protocol/src/lib.rs:1335-1355`），全仓无哈希链；G1 前 `integrity` 必须为 `"unverified"`。
+- **G0 历史边界**：当时 `EvidenceBundle` 无哈希/签名、全仓无哈希链；不表示当前导出没有链。实际 `content_integrity`、来源与签名分开，原 `integrity` 兼容字段仍为 `unverified`。
+- **开发分支持久到期**：path bundle 可选 `expires_at`（严格 RFC3339 的绝对未来时刻），追加绑定清单完整摘要的规则，不变更 manifest schema 2；规则不是删除授权。share/inline 不接受该参数。
+
+### 4.13 `evidence_retention`（独立开发增量，正式 rc.5 不含）
+
+- **输入/权限**：`{root, action:"status"}` 需要 Read；`{root, action:"cleanup", authorize_cleanup:true}` 另需宿主 Write，未授权不写入。开发工具数为 13，legacy stdio 修订不变。
+- **行为**：规则重启后有效；只删除本 evidence store 中没有有效/无期限引用的可归属到期工件；先写持久意图、后删除、再追加完成记录。清单、规则、处置历史与未知对象不删除。
+- **输出**：status 分别给出 `reference_status` 与 `artifact_status`；cleanup 记录实际释放/占用、完成意图与跳过项，跳过损坏/缺失不称完成。失败返回可重试错误，新进程可恢复；未完成意图阻止同工件重新发布。
+- **边界**：共享工作区锁保护在飞发布；回拨拒绝清理，冻结时钟可重复操作；已清理旧引用不因相同字节重建而改变，也不升级完整性/来源/签名。参见 [PUBLIC_API](PUBLIC_API.md#mcp-持久证据保留依赖-104-的独立开发增量) 与 [EVIDENCE_MODEL §11](EVIDENCE_MODEL.md#11-g4-持久保留到期与可重试清理独立开发增量)。
 
 ## 5. 工具与现有 CLI 的对应关系
 
@@ -276,6 +284,7 @@
 | `verification_plan` | `verification_plan` | `readOnlyHint: true` |
 | `verification_run` | `verification_run` | `openWorldHint: true` |
 | `evidence_export` | `evidence_export` | `readOnlyHint: false`（`destination.kind == "path"` 会写 `.codeforge/evidence/`；静态注解不能随调用变化，故恒 false） |
+| `evidence_retention`（开发增量） | `evidence_retention` | `readOnlyHint: false`、`destructiveHint: true`；status 只读，cleanup 才可删除工件，仍须服务端按次校验授权 |
 
 MCP 约束（已验证，见 [PROTOCOL_DESIGN.md](PROTOCOL_DESIGN.md)）：
 

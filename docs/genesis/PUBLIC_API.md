@@ -34,3 +34,15 @@ JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CL
 - Windows 上，`codeforge adapter probe --root <manifest-dir> <id> --grant-executable <absolute-local-exe>` 只启动操作者信任且明确指定的 `.exe`，校验 ID、v1 版本和 `diagnostics` 能力声明；不从清单取执行路径，不传工作区源码。
 - Windows 上，`codeforge adapter diagnose --root <manifest-dir> <id> --grant-executable <absolute-local-exe> --workspace <absolute-workspace> --grant-source-workspace <same-workspace> --file <relative-file>` 需要独立的程序与源工作区授权。仓库策略可进一步拒绝执行或读取；适配器须安装在工作区外。只有通过握手才发送单个 UTF-8 文件（最多 64 KiB），并在验证请求 ID、结果长度、诊断条数与 UTF-8 字节区间且进程成功退出后才输出结果。
 - 进程启动目录为受信任程序的安装目录，环境默认清空。诊断会话限时 2 秒，Ctrl+C 进入取消路径，超时或取消时只回收直接子进程，不返回部分结果。不是沙箱，适配器仍以调用者身份运行，诊断消息也是不可信数据；未验收物理 Ctrl+C、后代清理或非 Windows 执行。
+
+## MCP 持久证据保留（依赖 #104 的独立开发增量）
+
+正式 rc.5 仍有 12 工具；此开发分支的 legacy `2024-11-05` stdio 增加第 13 个 `evidence_retention`，未增加现代协议支持或 SDK 依赖。
+
+- `evidence_export` 的 path bundle 可选 `expires_at`：严格 RFC3339 的绝对未来时刻，使用 `Timestamp`。不适用于 inline 或 share。清单 schema 2 不改，响应增加 `retention`（无规则时 null；否则含 `relative_path`、`expires_at`）。规则绑定清单完整摘要，不保存删除授权。
+- `evidence_retention {root, action:"status"}` 需要 Read，返回 `observed_at`、`clock_moved_backwards`、`occupied_bytes` 与独立的引用/工件状态，不写磁盘、不恢复会话关联，也不是隔离快照。
+- `evidence_retention {root, action:"cleanup", authorize_cleanup:true}` 另需宿主 Write，并持有与 path export/apply/undo 相同的工作区锁。仅删除本存储内所有有效引用均已到期的可归属工件；无期限旧引用永久固定工件。规则到期、配额不足或重启都不会自动删除。
+- 清理先持久写意图，删除后追加完成记录；返回 `deleted`、`completed`、`released_bytes`、`occupied_before`、实测 `occupied_bytes`、`skipped`、`complete`。部分失败是可重试错误，详情保留实际已删除与占用；新进程读取意图重试。未完成意图阻止同工件重新导出，恢复完成后允许新引用，旧引用仍显示 `cleaned`。
+- 回拨到持久观测高水位之前拒绝清理。篡改/缺失不记为清理成功，非法/外根/链接记录保守拒绝，不删除清单、规则、处置日志或未知文件。已清理旧引用使导出续链 `content_integrity` 为 `unverified`，重哈希不升级来源或签名。
+
+参见 [EVIDENCE_MODEL §11](EVIDENCE_MODEL.md#11-g4-持久保留到期与可重试清理独立开发增量)。跨 sink、非协作写入竞态、所有发布崩溃恢复、默认凭据脱敏与签名不是此增量的完成声明。

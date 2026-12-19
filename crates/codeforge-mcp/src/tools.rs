@@ -142,6 +142,7 @@ impl McpServer {
                     .await
             }
             "evidence_export" => self.evidence_export(arguments, request_id).await,
+            "evidence_retention" => self.evidence_retention(arguments).await,
             _ => Err(ToolError::invalid_input(
                 "CF_INVALID_TOOL",
                 format!("unknown tool {name}"),
@@ -1132,6 +1133,7 @@ impl McpServer {
         request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
+        let expires_at = crate::evidence::expiry(arguments)?;
         let share = match arguments.get("mode") {
             None => false,
             Some(value) if value.as_str() == Some("share") => true,
@@ -1331,10 +1333,12 @@ impl McpServer {
                 mismatches,
                 previous_timestamp,
             } = recheck_previous_manifest(&evidence_dir)?;
-            let content_integrity = match (previous_timestamp.is_some(), mismatches.is_empty()) {
-                (false, _) => "unverified",
-                (true, true) => "verified",
-                (true, false) => "corrupted",
+            let content_integrity = if mismatches.iter().any(|entry| entry["status"] != "cleaned") {
+                "corrupted"
+            } else if previous_timestamp.is_none() || !mismatches.is_empty() {
+                "unverified"
+            } else {
+                "verified"
             };
             if content_integrity == "corrupted" {
                 warnings.push(Warning {
@@ -1346,6 +1350,7 @@ impl McpServer {
                 });
             }
 
+            crate::evidence::directory(&workspace)?;
             let relative_dir = Path::new(".codeforge/evidence");
             let mut index = Vec::with_capacity(artifacts.len());
             let mut planned = Vec::with_capacity(artifacts.len());
@@ -1389,6 +1394,18 @@ impl McpServer {
                 "manifest-{}.json",
                 &hash_bytes(manifest_bytes.as_bytes())[..12]
             ));
+            let lease = expires_at
+                .map(|expires_at| {
+                    crate::evidence::lease(
+                        &workspace,
+                        &manifest_relative,
+                        manifest_bytes.as_bytes(),
+                        crate::evidence::now()?,
+                        expires_at,
+                    )
+                    .and_then(|lease| crate::evidence::lease_bytes(&lease))
+                })
+                .transpose()?;
             if let Some(limit) = max_retained_bytes {
                 check_evidence_quota(
                     &evidence_dir,
@@ -1399,9 +1416,26 @@ impl McpServer {
                         .chain(std::iter::once((
                             manifest_relative.as_path(),
                             manifest_bytes.as_bytes(),
-                        ))),
+                        )))
+                        .chain(
+                            lease
+                                .iter()
+                                .map(|(path, bytes)| (path.as_path(), bytes.as_slice())),
+                        ),
                 )?;
             }
+            if lease.is_some() || crate::evidence::has_lifecycle(&evidence_dir)? {
+                crate::evidence::prepare_publication(&workspace, &planned)?;
+                crate::evidence::check_publication(
+                    &evidence_dir,
+                    &manifest_relative,
+                    manifest_bytes.as_bytes(),
+                )?;
+                if let Some((path, bytes)) = &lease {
+                    crate::evidence::check_publication(&evidence_dir, path, bytes)?;
+                }
+            }
+            crate::evidence::publication_barrier()?;
             let mut paths = Vec::new();
             let mut hashes = Vec::new();
             let mut duplicate = true;
@@ -1419,6 +1453,9 @@ impl McpServer {
                     "sha256": written.hash,
                     "written_as": portable_relative(&written.relative_path),
                 }));
+            }
+            if let Some((relative, bytes)) = &lease {
+                crate::evidence::publish(&writer, &evidence_dir, relative, bytes)?;
             }
             let manifest_written =
                 match writer.write_artifact(&manifest_relative, manifest_bytes.as_bytes()) {
@@ -1460,6 +1497,7 @@ impl McpServer {
                     "duplicate": duplicate,
                     "generated_at": generated_at,
                     "diagnostics_count": diagnostics.len(),
+                    "retention": lease.as_ref().map(|(path, _)| json!({"relative_path": portable_relative(path), "expires_at": expires_at})),
                 }),
                 Capability::new(
                     "evidence",
@@ -1516,6 +1554,64 @@ impl McpServer {
             warnings,
             false,
             vec![EvidenceItem::new("evidence_export")],
+        ))
+    }
+
+    async fn evidence_retention(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        let root = root_arg(arguments)?;
+        let action = string_arg(arguments, "action")?;
+        let cleanup = match action.as_str() {
+            "status" => false,
+            "cleanup"
+                if arguments.get("authorize_cleanup").and_then(Value::as_bool) == Some(true) =>
+            {
+                true
+            }
+            "cleanup" => {
+                return Err(ToolError::denied(
+                    "CF_EVIDENCE_CLEANUP_AUTHORIZATION",
+                    "cleanup requires authorize_cleanup=true for this call; retention records are not grants",
+                ));
+            }
+            _ => {
+                return Err(ToolError::invalid_input(
+                    "CF_EVIDENCE_RETENTION_OPTIONS",
+                    "action must be status or cleanup",
+                ));
+            }
+        };
+        self.policy.require(
+            &root,
+            if cleanup {
+                PermissionLevel::Write
+            } else {
+                PermissionLevel::Read
+            },
+            None,
+        )?;
+        let workspace = WorkspaceManager::open(&root).map_err(workspace_error)?;
+        let data = if cleanup {
+            let writer = workspace.lock_artifacts().map_err(workspace_error)?;
+            crate::evidence::cleanup(&workspace, &writer)?
+        } else {
+            crate::evidence::inspect(&workspace)?
+        };
+        Ok((
+            data,
+            Capability::new(
+                "evidence",
+                [
+                    "Retention records do not grant deletion authority",
+                    "Status reads are not an isolated snapshot; cleanup shares the workspace publication lock",
+                    "Unleased manifests pin artifacts indefinitely; audit manifests and disposal records are never deleted",
+                ],
+            ),
+            Vec::new(),
+            false,
+            Vec::new(),
         ))
     }
 
@@ -1939,7 +2035,7 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, Tool
         }
         Err(error) => return Err(unreadable(None, error.to_string())),
     };
-    let mut latest: Option<(u64, String, Value)> = None;
+    let mut latest: Option<(u64, String, Value, String)> = None;
     for entry in entries {
         let entry = entry.map_err(|error| unreadable(None, error.to_string()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1974,12 +2070,12 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, Tool
             .unwrap_or(0);
         if latest
             .as_ref()
-            .is_none_or(|(timestamp, filename, _)| (at, &name) > (*timestamp, filename))
+            .is_none_or(|(timestamp, filename, _, _)| (at, &name) > (*timestamp, filename))
         {
-            latest = Some((at, name, value));
+            latest = Some((at, name, value, hash_bytes(&content)));
         }
     }
-    let Some((previous_timestamp, _, manifest)) = latest else {
+    let Some((previous_timestamp, _, manifest, manifest_sha256)) = latest else {
         return Ok(HistoryRecheck::default());
     };
     let prev_hash = manifest
@@ -2006,6 +2102,10 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, Tool
             mismatches.push(json!({"index": index, "status": "incomplete", "error": "incomplete artifact reference"}));
             continue;
         };
+        if crate::evidence::cleaned(evidence_dir, &manifest_sha256, name, expected)? {
+            mismatches.push(json!({"artifact": name, "expected": expected, "status": "cleaned"}));
+            continue;
+        }
         match read_recorded_artifact(evidence_dir, name) {
             Ok(found) if found != expected => mismatches.push(json!({
                 "artifact": name,
@@ -2275,7 +2375,7 @@ fn languages_arg(arguments: &Value) -> Result<Vec<Language>, ToolError> {
         .collect()
 }
 
-fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
+pub(crate) fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
     match error.failure() {
         Some(codeforge_workspace::WorkspaceFailure::OutsideWorkspace(path)) => ToolError {
             code: "CF_PATH_ESCAPE".to_owned(),
