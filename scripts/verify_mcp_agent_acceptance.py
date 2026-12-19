@@ -533,8 +533,9 @@ def run_evidence_phase(binary, record):
             and exported.get("signature") == "absent"
             and exported.get("provenance", {}).get("category") == "repository"
             and exported.get("provenance", {}).get("trusted_content_source") is False
-            and exported.get("redaction", {}).get("applied") is False,
-            "three separate claims, and `absent`/`false` stated rather than omitted",
+            and exported.get("redaction", {}).get("applied") is True
+            and exported.get("redaction", {}).get("scanned_bytes", 0) > 0,
+            "three separate claims plus an explicit bounded-redaction scan, not a signature",
         )
 
         on_disk = manifest_paths(root)
@@ -674,8 +675,8 @@ def main():
             "crates/codeforge-mcp/tests/stdio_cancellation.rs over a real subprocess)",
             "ADR-0010 a full verification suite: the evidence phase resolves the "
             "plan and run records under `full: false`, not real `full: true` results",
-            "ADR-0010 the redaction pipeline: `redaction.applied` is asserted false "
-            "because no pipeline exists yet, not because redaction was verified",
+            "ADR-0010 all-secret detection: the default credential projection is bounded, "
+            "and this harness does not prove every credential carrier is detected",
             "ADR-0010 provenance categories `trusted` and `synthesized`: unreachable "
             "in this build, so only `repository` is exercised",
         ],

@@ -291,8 +291,89 @@ fn verify_manifest_against_disk(manifest_path: &Path, root: &Path) -> Value {
         "unsigned must be stated on disk, not omitted"
     );
     assert_eq!(manifest["provenance"]["category"], json!("repository"));
-    assert_eq!(manifest["redaction"]["applied"], json!(false));
+    assert_eq!(manifest["redaction"]["applied"], json!(true));
+    assert!(manifest["redaction"]["scanned_bytes"].as_u64().unwrap() > 0);
     manifest
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redaction_stdio_keeps_raw_apply_and_history_but_projects_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = "password = \"synthetic-private-original\"\n";
+    let replacement = "password = \"synthetic-private-applied\"\n";
+    std::fs::write(dir.path().join("a.py"), original).unwrap();
+    let evidence_dir = dir.path().join(".codeforge/evidence");
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    let historical = b"password=synthetic-historical-evidence";
+    std::fs::write(evidence_dir.join("legacy.txt"), historical).unwrap();
+    let mut session = Session::spawn(dir.path()).await;
+    session.initialize().await;
+    let root = dir.path().to_string_lossy().into_owned();
+    let search = session
+        .call_ok("code_search", json!({"root":root,"query":"password"}), None)
+        .await;
+    assert!(!search.to_string().contains("synthetic-private-original"));
+    assert!(search.to_string().contains("[REDACTED]"));
+    let preview = session.call_ok("change_preview", json!({"root":root,"source":{"kind":"edits","edits":[{"path":"a.py","replacement":replacement}]}}), None).await;
+    assert!(!preview.to_string().contains("synthetic-private-original"));
+    assert!(!preview.to_string().contains("synthetic-private-applied"));
+    let applied = session
+        .call_ok(
+            "change_apply",
+            json!({"root":root,"preview_id":preview["preview_id"]}),
+            None,
+        )
+        .await;
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        applied["applied"][0]["after_hash"],
+        sha256_hex(replacement.as_bytes())
+    );
+    let inline = session
+        .call_ok(
+            "evidence_export",
+            json!({"root":root,"format":"json"}),
+            None,
+        )
+        .await;
+    for artifact in inline["artifacts"].as_array().unwrap() {
+        let name = artifact["kind"].as_str().unwrap();
+        let hash = inline["hashes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["artifact"] == name)
+            .unwrap();
+        assert_eq!(
+            hash["sha256"],
+            sha256_hex(artifact["content"].as_str().unwrap().as_bytes())
+        );
+    }
+    let exported = session
+        .call_ok(
+            "evidence_export",
+            json!({"root":root,"format":"json","destination":{"kind":"path"}}),
+            None,
+        )
+        .await;
+    let manifest = std::path::PathBuf::from(exported["manifest"]["path"].as_str().unwrap());
+    verify_manifest_against_disk(&manifest, dir.path());
+    assert_eq!(
+        std::fs::read(evidence_dir.join("legacy.txt")).unwrap(),
+        historical
+    );
+    let shared = session
+        .call_ok(
+            "evidence_export",
+            json!({"root":root,"format":"json","mode":"share"}),
+            None,
+        )
+        .await;
+    assert_eq!(shared["share_summary"]["redaction"]["applied"], true);
+    session.close_input().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1284,11 +1365,12 @@ async fn share_summary_omits_private_fields_and_never_writes_artifacts() {
     }
     let summary = &shared["share_summary"];
     assert_eq!(shared.as_object().expect("share data").len(), 1);
-    assert_eq!(summary.as_object().expect("summary").len(), 5);
+    assert_eq!(summary.as_object().expect("summary").len(), 6);
+    assert_eq!(summary["redaction"]["applied"], true);
     assert_eq!(summary["schema_version"], 1);
     assert_eq!(
         summary["privacy"],
-        "fields omitted; no credential scan performed"
+        "allow-listed fields plus bounded credential redaction; not all-secret detection"
     );
     assert_eq!(
         summary["diagnostics_by_severity"],
