@@ -218,7 +218,7 @@ async fn cancelling_a_running_tool_call_over_stdio_terminates_it_and_keeps_servi
             .as_array()
             .expect("tools array")
             .len(),
-        12,
+        13,
         "tools/list must answer while another call is running"
     );
 

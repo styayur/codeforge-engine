@@ -39,6 +39,10 @@ impl Drop for Session {
 
 impl Session {
     async fn spawn(root: &Path) -> Self {
+        Self::spawn_with_env(root, &[]).await
+    }
+
+    async fn spawn_with_env(root: &Path, variables: &[(&str, &str)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_codeforge-mcp"));
         command
             .stdin(Stdio::piped())
@@ -54,7 +58,8 @@ impl Session {
                 "CODEFORGE_GRANT_WORKSPACES",
                 root.to_string_lossy().as_ref(),
             )
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            .envs(variables.iter().copied());
         let mut child = command.spawn().expect("spawn codeforge-mcp");
         let stdin = child.stdin.take().expect("stdin pipe");
         let stdout = child.stdout.take().expect("stdout pipe");
@@ -480,6 +485,10 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
         "the artifacts the first manifest recorded are still on disk unchanged"
     );
     assert_eq!(second["duplicate"], json!(true));
+    assert!(
+        second["generated_at"].as_u64().expect("second stamp")
+            > exported["generated_at"].as_u64().expect("first stamp")
+    );
     assert_eq!(
         second["manifest"]["prev_hash"], manifest["bundle_hash"],
         "the second manifest must chain onto the first"
@@ -491,7 +500,43 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
         .as_str()
         .expect("artifact name")
         .to_owned();
-    std::fs::write(evidence_dir(&root).join(&tampered), b"tampered").expect("tamper");
+    let tampered_path = evidence_dir(&root).join(&tampered);
+    std::fs::write(&tampered_path, b"tampered").expect("tamper");
+    let before_share = manifests(&root)
+        .into_iter()
+        .map(|path| (std::fs::read(&path).expect("manifest"), path))
+        .collect::<Vec<_>>();
+    let shared = session
+        .call_ok(
+            "evidence_export",
+            json!({ "root": root_argument, "mode": "share" }),
+            Some(REQUEST_ID),
+        )
+        .await;
+    let summary = &shared["share_summary"];
+    let statuses = exported["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .map(|entry| {
+            json!({
+                "category": entry["category"], "slot": entry["slot"], "status": entry["status"],
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(summary["categories"], json!(statuses));
+    assert_eq!(
+        summary["stages"],
+        json!({ "resolved": correlation["resolved"], "missing": [] })
+    );
+    assert_eq!(manifests(&root).len(), before_share.len());
+    for (bytes, path) in before_share {
+        assert_eq!(std::fs::read(path).expect("manifest after share"), bytes);
+    }
+    assert_eq!(
+        std::fs::read(tampered_path).expect("unmodified artifact"),
+        b"tampered"
+    );
     let third = session
         .call_ok("evidence_export", export_arguments, Some(REQUEST_ID))
         .await;
@@ -505,12 +550,773 @@ async fn a_chain_exported_over_stdio_can_be_rehashed_by_a_third_party() {
         .expect("mismatches");
     assert_eq!(mismatches.len(), 1, "the tampered artifact must be named");
     assert_eq!(mismatches[0]["artifact"], json!(tampered));
+    assert_eq!(mismatches[0]["status"], "hash_mismatch");
     assert_eq!(
         mismatches[0]["found"].as_str().expect("found"),
         sha256_hex(b"tampered"),
         "the mismatch records the hash of the tampered copy"
     );
 
+    session.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_deletion_failure_reports_actual_bytes_and_retries_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let clock = temp.path().join("clock");
+    std::fs::write(&clock, "2026-12-19T00:00:00Z").unwrap();
+    let path = clock.to_str().unwrap();
+    let mut failing = Session::spawn_with_env(
+        &root,
+        &[
+            ("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", path),
+            ("CODEFORGE_TEST_FAIL_CLEANUP_COUNT", "1"),
+        ],
+    )
+    .await;
+    failing.initialize().await;
+    let args = json!({"root": root, "destination": {"kind": "path"}, "expires_at": "2026-12-19T00:01:00Z"});
+    let json_export = failing.call_ok("evidence_export", args.clone(), None).await;
+    let mut md_args = args;
+    md_args["format"] = json!("markdown");
+    let md_export = failing.call_ok("evidence_export", md_args, None).await;
+    let unknown = evidence_dir(&root).join("operator-notes.txt");
+    std::fs::write(&unknown, b"unattributable object").unwrap();
+    let artifacts = [&json_export["artifacts"][0], &md_export["artifacts"][0]];
+    std::fs::write(&clock, "2026-12-19T00:01:00Z").unwrap();
+    let error = payload(&retention_cleanup(&mut failing, &root).await);
+    assert_eq!(error["error"]["code"], "CF_EVIDENCE_CLEANUP_FAILED");
+    let deleted = error["error"]["details"]["deleted"].as_array().unwrap();
+    assert_eq!(deleted.len(), 1);
+    let removed = artifacts.iter().find(|a| a["name"] == deleted[0]).unwrap();
+    assert_eq!(
+        error["error"]["details"]["released_bytes"],
+        removed["bytes"]
+    );
+    assert_eq!(
+        error["error"]["details"]["occupied_bytes"],
+        disk_occupancy(&root)
+    );
+    assert_eq!(
+        artifacts
+            .iter()
+            .filter(|a| evidence_dir(&root)
+                .join(a["name"].as_str().unwrap())
+                .exists())
+            .count(),
+        1
+    );
+    failing.close_input().await;
+    let mut retry =
+        Session::spawn_with_env(&root, &[("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", path)]).await;
+    retry.initialize().await;
+    let result = unwrap_ok(&retention_cleanup(&mut retry, &root).await);
+    assert_eq!(result["deleted"].as_array().unwrap().len(), 1);
+    assert_eq!(result["occupied_bytes"], disk_occupancy(&root));
+    assert_eq!(std::fs::read(unknown).unwrap(), b"unattributable object");
+    assert!(
+        retention_status(&mut retry, &root).await["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["artifact_status"] == "cleaned")
+    );
+    retry.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_refuses_linked_and_foreign_records_and_reports_corruption() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let clock = temp.path().join("clock");
+    std::fs::write(&clock, "2026-12-19T00:00:00Z").unwrap();
+    let path = clock.to_str().unwrap();
+    let mut session =
+        Session::spawn_with_env(&root, &[("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", path)]).await;
+    session.initialize().await;
+    let export = session.call_ok("evidence_export", json!({"root": root, "destination": {"kind": "path"}, "expires_at": "2026-12-19T00:01:00Z"}), None).await;
+    let artifact = evidence_dir(&root).join(export["artifacts"][0]["name"].as_str().unwrap());
+    let bytes = std::fs::read(&artifact).unwrap();
+    std::fs::write(&clock, "2026-12-19T00:01:00Z").unwrap();
+    std::fs::write(&artifact, b"corrupted bytes").unwrap();
+    let skipped = unwrap_ok(&retention_cleanup(&mut session, &root).await);
+    assert_eq!(skipped["complete"], false);
+    assert_eq!(skipped["skipped"][0]["reason"], "corrupted");
+    assert_eq!(skipped["released_bytes"], 0);
+    assert_eq!(std::fs::read(&artifact).unwrap(), b"corrupted bytes");
+    std::fs::write(&artifact, &bytes).unwrap();
+    let alias = temp.path().join("hardlink");
+    std::fs::hard_link(&artifact, &alias).unwrap();
+    let linked = payload(&retention_cleanup(&mut session, &root).await);
+    assert_eq!(linked["error"]["code"], "CF_EVIDENCE_LIFECYCLE_INVALID");
+    assert_eq!(std::fs::read(&alias).unwrap(), bytes);
+    assert!(artifact.exists());
+    std::fs::remove_file(alias).unwrap();
+    let lease_path = std::fs::read_dir(evidence_dir(&root))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("retention-")
+        })
+        .unwrap();
+    let lease_bytes = std::fs::read(&lease_path).unwrap();
+    let mut lease: Value = serde_json::from_slice(&lease_bytes).unwrap();
+    lease["repository"] = json!(temp.path());
+    std::fs::write(&lease_path, serde_json::to_vec_pretty(&lease).unwrap()).unwrap();
+    let foreign = payload(&retention_cleanup(&mut session, &root).await);
+    assert_eq!(foreign["error"]["code"], "CF_EVIDENCE_LIFECYCLE_INVALID");
+    assert!(artifact.exists());
+    std::fs::write(&lease_path, b"{incomplete").unwrap();
+    let invalid = payload(&retention_cleanup(&mut session, &root).await);
+    assert_eq!(invalid["error"]["code"], "CF_EVIDENCE_LIFECYCLE_INVALID");
+    assert!(artifact.exists());
+    std::fs::write(&lease_path, lease_bytes).unwrap();
+    assert_eq!(
+        unwrap_ok(&retention_cleanup(&mut session, &root).await)["deleted"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    session.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_publication_pins_shared_artifact_against_another_process_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let clock = temp.path().join("clock");
+    let barrier = temp.path().join("publication");
+    std::fs::write(&clock, "2026-12-19T00:00:00Z").unwrap();
+    let path = clock.to_str().unwrap();
+    let mut cleaner =
+        Session::spawn_with_env(&root, &[("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", path)]).await;
+    cleaner.initialize().await;
+    let args = json!({"root": root, "destination": {"kind": "path"}, "expires_at": "2026-12-19T00:01:00Z"});
+    let old = cleaner.call_ok("evidence_export", args.clone(), None).await;
+    std::fs::write(&clock, "2026-12-19T00:01:00Z").unwrap();
+    let mut exporter = Session::spawn_with_env(
+        &root,
+        &[
+            ("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", path),
+            (
+                "CODEFORGE_TEST_EVIDENCE_PUBLICATION_BARRIER",
+                barrier.to_str().unwrap(),
+            ),
+        ],
+    )
+    .await;
+    exporter.initialize().await;
+    let mut new_args = args;
+    new_args["expires_at"] = json!("2026-12-19T00:02:00Z");
+    exporter.send(json!({"jsonrpc": "2.0", "id": "paused-export", "method": "tools/call", "params": {"name": "evidence_export", "arguments": new_args}})).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !barrier.with_extension("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("export paused while holding the shared workspace lock");
+    let denied = payload(&retention_cleanup(&mut cleaner, &root).await);
+    assert_eq!(denied["error"]["code"], "CF_WORKSPACE_BUSY");
+    let artifact = evidence_dir(&root).join(old["artifacts"][0]["name"].as_str().unwrap());
+    assert!(artifact.exists());
+    std::fs::write(barrier.with_extension("release"), b"continue").unwrap();
+    let new = unwrap_ok(&exporter.read_response(&json!("paused-export")).await);
+    assert_eq!(new["artifacts"], old["artifacts"]);
+    assert_eq!(
+        unwrap_ok(&retention_cleanup(&mut cleaner, &root).await)["deleted"],
+        json!([])
+    );
+    assert!(artifact.exists());
+    let status = retention_status(&mut cleaner, &root).await;
+    assert_eq!(
+        status["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["reference_status"] == "valid" && r["artifact_status"] == "present")
+            .count(),
+        1
+    );
+    exporter.close_input().await;
+    cleaner.close_input().await;
+}
+
+fn disk_occupancy(root: &Path) -> u64 {
+    std::fs::read_dir(evidence_dir(root))
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .sum()
+}
+
+async fn retention_status(session: &mut Session, root: &Path) -> Value {
+    session
+        .call_ok(
+            "evidence_retention",
+            json!({"root": root, "action": "status"}),
+            None,
+        )
+        .await
+}
+
+async fn retention_cleanup(session: &mut Session, root: &Path) -> Value {
+    session
+        .call(
+            "evidence_retention",
+            json!({"root": root, "action": "cleanup", "authorize_cleanup": true}),
+            None,
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_retention_restart_boundary_failure_retry_and_reexport() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let clock = temp.path().join("clock");
+    std::fs::write(&clock, "2026-12-19T00:00:00Z").unwrap();
+    let clock_path = clock.to_str().unwrap();
+    let args = json!({"root": root, "destination": {"kind": "path"}, "expires_at": "2026-12-19T00:10:00Z"});
+    let mut first =
+        Session::spawn_with_env(&root, &[("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", clock_path)]).await;
+    first.initialize().await;
+    let original = first
+        .call_ok("evidence_export", args.clone(), Some("old-reference"))
+        .await;
+    let mut markdown = args.clone();
+    markdown["format"] = json!("markdown");
+    let md = first.call_ok("evidence_export", markdown, None).await;
+    let mut shared = args.clone();
+    shared["expires_at"] = json!("2026-12-19T00:20:00Z");
+    let newer = first.call_ok("evidence_export", shared, None).await;
+    assert_eq!(newer["artifacts"], original["artifacts"]);
+    let immutable = manifests(&root)
+        .iter()
+        .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+        .collect::<Vec<_>>();
+    first.close_input().await;
+
+    std::fs::write(&clock, "2026-12-19T00:09:59.999999999Z").unwrap();
+    let mut failing = Session::spawn_with_env(
+        &root,
+        &[
+            ("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", clock_path),
+            ("CODEFORGE_TEST_FAIL_CLEANUP_COUNT", "0"),
+        ],
+    )
+    .await;
+    failing.initialize().await;
+    let before = retention_status(&mut failing, &root).await;
+    assert!(
+        before["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["reference_status"] == "valid")
+    );
+    std::fs::write(&clock, "2026-12-19T00:10:00Z").unwrap();
+    let at = retention_status(&mut failing, &root).await;
+    assert_eq!(
+        at["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["reference_status"] == "expired")
+            .count(),
+        2
+    );
+    let failed = payload(&retention_cleanup(&mut failing, &root).await);
+    assert_eq!(failed["error"]["code"], "CF_EVIDENCE_CLEANUP_FAILED");
+    assert_eq!(failed["error"]["retryable"], true);
+    assert_eq!(failed["error"]["details"]["released_bytes"], 0);
+    assert_eq!(
+        failed["error"]["details"]["occupied_bytes"],
+        disk_occupancy(&root)
+    );
+    let md_name = md["artifacts"][0]["name"].as_str().unwrap();
+    assert!(evidence_dir(&root).join(md_name).is_file());
+    failing.close_input().await;
+
+    std::fs::write(&clock, "2026-12-19T00:10:00.000000001Z").unwrap();
+    let mut retry =
+        Session::spawn_with_env(&root, &[("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", clock_path)]).await;
+    retry.initialize().await;
+    let cleaned = unwrap_ok(&retention_cleanup(&mut retry, &root).await);
+    assert_eq!(cleaned["deleted"], json!([md_name]));
+    assert_eq!(cleaned["released_bytes"], md["artifacts"][0]["bytes"]);
+    assert_eq!(cleaned["occupied_bytes"], disk_occupancy(&root));
+    assert!(!evidence_dir(&root).join(md_name).exists());
+    let json_name = original["artifacts"][0]["name"].as_str().unwrap();
+    assert!(evidence_dir(&root).join(json_name).is_file());
+    let after = retention_status(&mut retry, &root).await;
+    assert_eq!(
+        after["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["artifact_status"] == "cleaned")
+            .count(),
+        1
+    );
+    for (path, bytes) in &immutable {
+        assert_eq!(std::fs::read(path).unwrap(), *bytes);
+    }
+
+    std::fs::write(&clock, "2026-12-18T23:59:59Z").unwrap();
+    let backwards = payload(&retention_cleanup(&mut retry, &root).await);
+    assert_eq!(backwards["error"]["code"], "CF_EVIDENCE_CLOCK_BACKWARDS");
+    assert!(evidence_dir(&root).join(json_name).is_file());
+    std::fs::write(&clock, "2026-12-19T00:20:00Z").unwrap();
+    let all = unwrap_ok(&retention_cleanup(&mut retry, &root).await);
+    assert_eq!(all["deleted"], json!([json_name]));
+    let old_status = retention_status(&mut retry, &root).await;
+    assert!(
+        old_status["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["artifact_status"] == "cleaned")
+    );
+    let frozen = unwrap_ok(&retention_cleanup(&mut retry, &root).await);
+    assert_eq!(frozen["deleted"], json!([]));
+    let mut reexport = args;
+    reexport["expires_at"] = json!("2026-12-19T00:30:00Z");
+    let recreated = retry
+        .call_ok("evidence_export", reexport.clone(), None)
+        .await;
+    assert_eq!(recreated["artifacts"], original["artifacts"]);
+    assert_eq!(recreated["content_integrity"], "unverified");
+    let now = retention_status(&mut retry, &root).await;
+    let refs = now["references"].as_array().unwrap();
+    assert_eq!(
+        refs.iter()
+            .filter(|r| r["artifact_status"] == "cleaned")
+            .count(),
+        3
+    );
+    assert_eq!(
+        refs.iter()
+            .filter(|r| r["reference_status"] == "valid" && r["artifact_status"] == "present")
+            .count(),
+        1
+    );
+    reexport["max_retained_bytes"] = json!(disk_occupancy(&root));
+    let quota = payload(&retry.call("evidence_export", reexport, None).await);
+    assert_eq!(quota["error"]["code"], "CF_EVIDENCE_QUOTA_EXCEEDED");
+    assert_eq!(
+        quota["error"]["details"]["occupied_bytes"],
+        disk_occupancy(&root)
+    );
+    for (path, bytes) in immutable {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    retry.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deletion_without_completion_recovers_from_persisted_intent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let clock = temp.path().join("clock");
+    std::fs::write(&clock, "2026-12-19T00:00:00Z").unwrap();
+    let path = clock.to_str().unwrap();
+    let mut failing = Session::spawn_with_env(
+        &root,
+        &[
+            ("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", path),
+            ("CODEFORGE_TEST_FAIL_DISPOSAL_COMPLETION", "1"),
+        ],
+    )
+    .await;
+    failing.initialize().await;
+    let export = failing.call_ok("evidence_export", json!({"root": root, "destination": {"kind": "path"}, "expires_at": "2026-12-19T00:01:00Z"}), None).await;
+    std::fs::write(&clock, "2026-12-19T00:01:00Z").unwrap();
+    let error = payload(&retention_cleanup(&mut failing, &root).await);
+    assert_eq!(error["error"]["code"], "CF_EVIDENCE_CLEANUP_FAILED");
+    assert_eq!(
+        error["error"]["details"]["released_bytes"],
+        export["artifacts"][0]["bytes"]
+    );
+    assert_eq!(
+        retention_status(&mut failing, &root).await["references"][0]["artifact_status"],
+        "cleanup_pending"
+    );
+    failing.close_input().await;
+    let mut retry =
+        Session::spawn_with_env(&root, &[("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", path)]).await;
+    retry.initialize().await;
+    let reexport = payload(&retry.call("evidence_export", json!({"root": root, "destination": {"kind": "path"}, "expires_at": "2026-12-19T00:02:00Z"}), None).await);
+    assert_eq!(reexport["error"]["code"], "CF_EVIDENCE_CLEANUP_PENDING");
+    assert_eq!(manifests(&root).len(), 1);
+    assert!(
+        !evidence_dir(&root)
+            .join(export["artifacts"][0]["name"].as_str().unwrap())
+            .exists()
+    );
+    let result = unwrap_ok(&retention_cleanup(&mut retry, &root).await);
+    assert_eq!(result["released_bytes"], 0);
+    assert_eq!(result["deleted"], json!([]));
+    assert_eq!(result["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        retention_status(&mut retry, &root).await["references"][0]["artifact_status"],
+        "cleaned"
+    );
+    retry.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_lock_grants_unleased_references_and_corruption_are_distinct() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let clock = temp.path().join("clock");
+    std::fs::write(&clock, "2026-12-19T00:00:00Z").unwrap();
+    let path = clock.to_str().unwrap();
+    let vars = [("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", path)];
+    let mut exporter = Session::spawn_with_env(&root, &vars).await;
+    let mut cleaner = Session::spawn_with_env(&root, &vars).await;
+    exporter.initialize().await;
+    cleaner.initialize().await;
+    let args = json!({"root": root, "destination": {"kind": "path"}, "expires_at": "2026-12-19T00:01:00Z"});
+    let original = exporter
+        .call_ok("evidence_export", args.clone(), None)
+        .await;
+    let name = original["artifacts"][0]["name"].as_str().unwrap();
+    std::fs::write(&clock, "2026-12-19T00:01:00Z").unwrap();
+    let workspace = codeforge_workspace::WorkspaceManager::open(&root).unwrap();
+    let lock = workspace.lock_artifacts().unwrap();
+    let busy = payload(&retention_cleanup(&mut cleaner, &root).await);
+    assert_eq!(busy["error"]["code"], "CF_WORKSPACE_BUSY");
+    assert!(evidence_dir(&root).join(name).is_file());
+    drop(lock);
+    exporter
+        .call_ok(
+            "evidence_export",
+            json!({"root": root, "destination": {"kind": "path"}}),
+            None,
+        )
+        .await;
+    let consent = payload(
+        &cleaner
+            .call(
+                "evidence_retention",
+                json!({"root": root, "action": "cleanup"}),
+                None,
+            )
+            .await,
+    );
+    assert_eq!(
+        consent["error"]["code"],
+        "CF_EVIDENCE_CLEANUP_AUTHORIZATION"
+    );
+    let pinned = unwrap_ok(&retention_cleanup(&mut cleaner, &root).await);
+    assert_eq!(pinned["deleted"], json!([]));
+    std::fs::write(evidence_dir(&root).join(name), b"changed bytes").unwrap();
+    let states = retention_status(&mut cleaner, &root).await;
+    assert!(
+        states["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["artifact_status"] == "corrupted")
+    );
+    let mut future = args;
+    future["expires_at"] = json!("2026-12-19T00:02:00Z");
+    let conflict = payload(&exporter.call("evidence_export", future, None).await);
+    assert_eq!(
+        conflict["error"]["code"],
+        "CF_EVIDENCE_PUBLICATION_CONFLICT"
+    );
+    assert_eq!(
+        std::fs::read(evidence_dir(&root).join(name)).unwrap(),
+        b"changed bytes"
+    );
+    std::fs::remove_file(evidence_dir(&root).join(name)).unwrap();
+    assert!(
+        retention_status(&mut cleaner, &root).await["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["artifact_status"] == "missing")
+    );
+    exporter.close_input().await;
+    cleaner.close_input().await;
+    let mut denied = Session::spawn_with_env(
+        &root,
+        &[
+            ("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE", path),
+            ("CODEFORGE_ALLOW_WRITE", "0"),
+        ],
+    )
+    .await;
+    denied.initialize().await;
+    let error = payload(&retention_cleanup(&mut denied, &root).await);
+    assert_eq!(error["error"]["kind"], "denied");
+    denied.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capped_export_counts_disk_history_after_restart_and_refuses_overwrites() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let mut first = Session::spawn(root).await;
+    first.initialize().await;
+    let mut args =
+        json!({ "root": root, "destination": { "kind": "path" }, "max_retained_bytes": 0 });
+    let response = first.call("evidence_export", args.clone(), None).await;
+    assert_eq!(
+        payload(&response)["error"]["code"],
+        "CF_EVIDENCE_QUOTA_EXCEEDED"
+    );
+    assert!(!evidence_dir(root).exists());
+    args["max_retained_bytes"] = json!(1_000_000);
+    let original = first.call_ok("evidence_export", args.clone(), None).await;
+    first.close_input().await;
+    let files = std::fs::read_dir(evidence_dir(root))
+        .expect("evidence")
+        .map(|entry| {
+            let path = entry.expect("entry").path();
+            let bytes = std::fs::read(&path).expect("bytes");
+            (path, bytes)
+        })
+        .collect::<Vec<_>>();
+    let occupancy = files
+        .iter()
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum::<u64>();
+    args["max_retained_bytes"] = json!(occupancy);
+    let mut second = Session::spawn(root).await;
+    second.initialize().await;
+    let response = second.call("evidence_export", args.clone(), None).await;
+    let err = &payload(&response)["error"];
+    assert_eq!(err["code"], "CF_EVIDENCE_QUOTA_EXCEEDED");
+    assert_eq!(err["details"]["occupied_bytes"], occupancy);
+    assert!(
+        err["details"]["projected_bytes"]
+            .as_u64()
+            .expect("projected bytes")
+            > occupancy
+    );
+    assert_eq!(
+        std::fs::read_dir(evidence_dir(root))
+            .expect("evidence")
+            .count(),
+        files.len()
+    );
+    for (path, bytes) in files {
+        assert_eq!(std::fs::read(path).expect("unchanged evidence"), bytes);
+    }
+    args["max_retained_bytes"] = json!(1_000_000);
+    let reused = second.call_ok("evidence_export", args.clone(), None).await;
+    assert_eq!(reused["duplicate"], true);
+    assert_eq!(
+        reused["manifest"]["prev_hash"],
+        original["manifest"]["bundle_hash"]
+    );
+    let artifact =
+        evidence_dir(root).join(original["artifacts"][0]["name"].as_str().expect("name"));
+    std::fs::write(&artifact, b"fixture mutation").expect("fixture mutation");
+    let response = second.call("evidence_export", args, None).await;
+    assert_eq!(
+        payload(&response)["error"]["code"],
+        "CF_EVIDENCE_QUOTA_CONFLICT"
+    );
+    assert_eq!(
+        std::fs::read(artifact).expect("retained bytes"),
+        b"fixture mutation"
+    );
+    assert_eq!(manifests(root).len(), 2);
+    second.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_export_does_not_confuse_unreadable_history_with_an_empty_chain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let args = json!({ "root": root, "destination": { "kind": "path" } });
+    let mut session = Session::spawn(root).await;
+    session.initialize().await;
+    let first = session.call_ok("evidence_export", args.clone(), None).await;
+    assert_eq!(first["content_integrity"], "unverified");
+    let original = manifests(root).pop().expect("first manifest");
+    let bytes = std::fs::read(&original).expect("original bytes");
+    let bad = evidence_dir(root).join("manifest-fixture.json");
+    std::fs::write(&bad, b"not JSON").expect("malformed manifest fixture");
+    let response = session.call("evidence_export", args.clone(), None).await;
+    assert_eq!(
+        payload(&response)["error"]["code"],
+        "CF_EVIDENCE_HISTORY_INVALID"
+    );
+    assert_eq!(
+        std::fs::read(&bad).expect("unchanged malformed file"),
+        b"not JSON"
+    );
+    std::fs::remove_file(&bad).expect("remove malformed fixture");
+    std::fs::create_dir(&bad).expect("non-regular manifest fixture");
+    let response = session.call("evidence_export", args.clone(), None).await;
+    assert_eq!(
+        payload(&response)["error"]["code"],
+        "CF_EVIDENCE_HISTORY_UNREADABLE"
+    );
+    assert_eq!(
+        std::fs::read_dir(evidence_dir(root))
+            .expect("evidence")
+            .count(),
+        3
+    );
+    assert_eq!(std::fs::read(&original).expect("unchanged original"), bytes);
+    std::fs::remove_dir(&bad).expect("remove directory fixture");
+    let next = session.call_ok("evidence_export", args, None).await;
+    assert_eq!(
+        next["manifest"]["prev_hash"],
+        first["manifest"]["bundle_hash"]
+    );
+    assert_eq!(next["content_integrity"], "verified");
+    session.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_servers_retry_path_exports_after_workspace_contention() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("a.py"), "x = 1\n").expect("write fixture");
+    let workspace = codeforge_workspace::WorkspaceManager::open(root).expect("workspace");
+    let lock = workspace.lock_artifacts().expect("hold publication lock");
+    let mut first = Session::spawn(root).await;
+    let mut second = Session::spawn(root).await;
+    first.initialize().await;
+    second.initialize().await;
+    let json_args = json!({ "root": root, "format": "json", "destination": { "kind": "path" } });
+    let markdown_args =
+        json!({ "root": root, "format": "markdown", "destination": { "kind": "path" } });
+    for (primary, args, request, artifact) in [
+        (true, &json_args, REQUEST_ID, "evidence.json"),
+        (false, &json_args, REQUEST_ID, "evidence.json"),
+        (false, &markdown_args, "another-request", "report.md"),
+    ] {
+        let session = if primary { &mut first } else { &mut second };
+        let response = session
+            .call("evidence_export", args.clone(), Some(request))
+            .await;
+        let error = &payload(&response)["error"];
+        assert_eq!(error["code"], "CF_WORKSPACE_BUSY");
+        assert_eq!(error["retryable"], true);
+        assert_eq!(
+            error["details"],
+            json!({ "written": [], "pending": [artifact] })
+        );
+        assert!(!evidence_dir(root).exists());
+    }
+    drop(lock);
+    let published = first
+        .call_ok("evidence_export", json_args.clone(), Some(REQUEST_ID))
+        .await;
+    let reused = second
+        .call_ok("evidence_export", json_args, Some(REQUEST_ID))
+        .await;
+    let next = second
+        .call_ok("evidence_export", markdown_args, Some("another-request"))
+        .await;
+    assert_eq!(reused["duplicate"], true);
+    assert_eq!(
+        reused["manifest"]["prev_hash"],
+        published["manifest"]["bundle_hash"]
+    );
+    assert_eq!(
+        next["manifest"]["prev_hash"],
+        reused["manifest"]["bundle_hash"]
+    );
+    assert_eq!(next["content_integrity"], "verified");
+    for path in manifests(root) {
+        verify_manifest_against_disk(&path, root);
+    }
+    assert_eq!(manifests(root).len(), 3);
+    first.close_input().await;
+    second.close_input().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn share_summary_omits_private_fields_and_never_writes_artifacts() {
+    let dir = tempfile::Builder::new()
+        .prefix("fixture_root_marker_")
+        .tempdir()
+        .expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("fixture_filename_marker.rs"),
+        "pub fn empty(fixture_receiver_marker: &str) -> bool { fixture_receiver_marker.len() == 0 }\n",
+    ).expect("write Rust source");
+    let request = "fixture_request_marker";
+    let mut session = Session::spawn(root).await;
+    session.initialize().await;
+    let full = session
+        .call_ok("evidence_export", json!({ "root": root }), Some(request))
+        .await;
+    let full = full.to_string();
+    let shared = session
+        .call_ok(
+            "evidence_export",
+            json!({ "root": root, "mode": "share" }),
+            Some(request),
+        )
+        .await;
+    for marker in [
+        "fixture_root_marker_",
+        "fixture_filename_marker.rs",
+        "fixture_receiver_marker.is_empty()",
+        request,
+    ] {
+        assert!(full.contains(marker), "full export lacks {marker}");
+        assert!(
+            !shared.to_string().contains(marker),
+            "share data leaks {marker}"
+        );
+    }
+    let summary = &shared["share_summary"];
+    assert_eq!(shared.as_object().expect("share data").len(), 1);
+    assert_eq!(summary.as_object().expect("summary").len(), 5);
+    assert_eq!(summary["schema_version"], 1);
+    assert_eq!(
+        summary["privacy"],
+        "fields omitted; no credential scan performed"
+    );
+    assert_eq!(
+        summary["diagnostics_by_severity"],
+        json!({"hint": 0, "info": 1, "warning": 0, "error": 0})
+    );
+    assert_eq!(
+        summary["stages"],
+        json!({"resolved": [], "missing": ["workspace", "preview", "transaction", "verification"]})
+    );
+    for (options, code) in [
+        (json!({"format": "sarif"}), "CF_EVIDENCE_SHARE_OPTIONS"),
+        (
+            json!({"destination": {"kind": "path"}}),
+            "CF_EVIDENCE_SHARE_OPTIONS",
+        ),
+        (
+            json!({"correlation": {"preview_id": "unbacked"}}),
+            "CF_EVIDENCE_CORRELATION",
+        ),
+    ] {
+        let mut args = json!({ "root": root, "mode": "share" });
+        args.as_object_mut()
+            .expect("args")
+            .extend(options.as_object().expect("options").clone());
+        let response = session.call("evidence_export", args, Some(request)).await;
+        assert_eq!(payload(&response)["error"]["code"], code);
+    }
+    assert!(!evidence_dir(root).exists());
     session.close_input().await;
 }
 

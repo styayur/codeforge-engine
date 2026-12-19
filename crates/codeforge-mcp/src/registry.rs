@@ -36,6 +36,7 @@ fn title_for(name: &str) -> &'static str {
         "verification_plan" => "Verification plan",
         "verification_run" => "Verification run",
         "evidence_export" => "Evidence export",
+        "evidence_retention" => "Evidence retention",
         _ => "CodeForge tool",
     }
 }
@@ -293,13 +294,16 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "evidence_export",
-            description: "Export an evidence bundle inline or to a workspace path. The conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
+            description: "Export an evidence bundle inline or to a workspace path, or use mode=share for an inline summary with fields omitted (not scanned). For bundles, the conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
             // path mode writes under .codeforge/evidence/, so readOnlyHint must not be true
             annotations: json!({ "readOnlyHint": false }),
             input_schema: schema(
                 json!({
                     "root": root_property(),
                     "format": { "type": "string", "enum": ["json", "sarif", "markdown"] },
+                    "mode": { "type": "string", "enum": ["share"], "description": "Requires inline JSON and Read. Share only data.share_summary, not the MCP transcript. No file writes or credential scan." },
+                    "expires_at": { "type": "string", "format": "date-time", "description": "Optional absolute UTC expiry for this path export only. Stored in an immutable manifest-digest-bound retention sidecar. No deletion grant is stored; unleased manifests retain artifacts indefinitely." },
+                    "max_retained_bytes": { "type": "integer", "minimum": 0, "description": "Optional per-call limit for path exports, including all files already present, the next manifest and its retention sidecar. No automatic deletion; capped or lifecycle-managed exports never replace existing different bytes." },
                     "destination": {
                         "type": "object",
                         "description": "Where the bundle goes. `inline` (the default) returns it in the response and needs Read; `path` writes under `.codeforge/evidence/` and needs Write.",
@@ -322,6 +326,19 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                 &["root"],
             ),
         },
+        ToolDef {
+            name: "evidence_retention",
+            description: "Inspect persisted evidence references (Read), or explicitly clean expired store artifacts (Write plus authorize_cleanup=true for this call). Unleased or unexpired references pin shared artifacts. Manifests and disposal journals are never deleted. Cleanup uses the workspace publication lock and durable pre-deletion intents; failed cleanup can be retried after restart. Hash checks are not trust or signature claims.",
+            annotations: json!({ "readOnlyHint": false, "destructiveHint": true }),
+            input_schema: schema(
+                json!({
+                    "root": root_property(),
+                    "action": { "type": "string", "enum": ["status", "cleanup"] },
+                    "authorize_cleanup": { "type": "boolean", "description": "Must be true to authorize cleanup in this invocation; persisted retention records are not permission grants." },
+                }),
+                &["root", "action"],
+            ),
+        },
     ]
 }
 
@@ -330,9 +347,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_all_twelve_tools_in_deterministic_order() {
+    fn exposes_all_thirteen_tools_in_deterministic_order() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let names = tools.iter().map(|tool| tool.name).collect::<Vec<_>>();
         let mut sorted = names.clone();
         sorted.sort_unstable();

@@ -10,7 +10,7 @@
 //! one process. A chain split across sessions is reported as missing rather than
 //! silently joined by root path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -31,10 +31,33 @@ const STAGES: [&str; 4] = ["workspace", "preview", "transaction", "verification"
 #[derive(Default)]
 struct LedgerState {
     records: HashMap<String, TaskRecord>,
-    /// Counted separately because the two produce different `missing` reasons:
-    /// capacity loss and expiry loss are not the same claim about the chain.
-    capacity_evictions: usize,
-    ttl_evictions: usize,
+    evictions: VecDeque<(String, Instant, &'static str)>,
+}
+
+impl LedgerState {
+    fn remember_eviction(&mut self, id: String, now: Instant, reason: &'static str) {
+        if self.evictions.len() == MAX_RECORDS {
+            self.evictions.pop_front();
+        }
+        self.evictions.push_back((id, now, reason));
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.evictions
+            .retain(|(_, removed, _)| now.duration_since(*removed) < RECORD_TTL);
+        let mut expired = Vec::new();
+        self.records.retain(|id, record| {
+            if now.duration_since(record.touched) < RECORD_TTL {
+                true
+            } else {
+                expired.push(id.clone());
+                false
+            }
+        });
+        for id in expired {
+            self.remember_eviction(id, now, "expired");
+        }
+    }
 }
 
 struct TaskRecord {
@@ -71,9 +94,18 @@ struct VerificationRecord {
 
 /// Bounded, TTL'd record of per-request work, safe to share across the dispatch
 /// tasks of one server.
-#[derive(Default)]
 pub struct TaskLedger {
     state: Mutex<LedgerState>,
+    now: Box<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl Default for TaskLedger {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(LedgerState::default()),
+            now: Box::new(Instant::now),
+        }
+    }
 }
 
 impl TaskLedger {
@@ -84,20 +116,17 @@ impl TaskLedger {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Opens the record for `request_id`, applying TTL and capacity eviction, runs
-    /// `f` on it and returns its result.
-    ///
-    /// Eviction happens on write, not on a timer: the ledger is only read at export
-    /// time, so a background task would spend the session's life finding nothing.
+    fn live_state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
+        let mut state = self.lock();
+        state.prune((self.now)());
+        state
+    }
+
     fn with_record(&self, request_id: &str, root: &Path, f: impl FnOnce(&mut TaskRecord)) {
         let mut state = self.lock();
-        let now = Instant::now();
-        let before = state.records.len();
-        state
-            .records
-            .retain(|_, record| now.duration_since(record.touched) < RECORD_TTL);
-        state.ttl_evictions += before.saturating_sub(state.records.len());
-        if state.records.len() >= MAX_RECORDS {
+        let now = (self.now)();
+        state.prune(now);
+        if state.records.len() >= MAX_RECORDS && !state.records.contains_key(request_id) {
             // Drop the least recently touched record other than the one being
             // written, so the incoming request is never the one discarded.
             if let Some(oldest) = state
@@ -108,9 +137,10 @@ impl TaskLedger {
                 .map(|(key, _)| key.clone())
             {
                 state.records.remove(&oldest);
-                state.capacity_evictions += 1;
+                state.remember_eviction(oldest, now, "ledger_overflow");
             }
         }
+        state.evictions.retain(|(id, _, _)| id != request_id);
         let record = state
             .records
             .entry(request_id.to_owned())
@@ -195,7 +225,7 @@ impl TaskLedger {
         request_id: Option<&str>,
         root: &Path,
     ) -> Option<(Value, Option<DetailedVerificationResult>)> {
-        let state = self.lock();
+        let state = self.live_state();
         let record = request_id.and_then(|id| state.records.get(id));
         if record
             .is_some_and(|record| record.mixed_workspaces || record.root.as_deref() != Some(root))
@@ -212,7 +242,7 @@ impl TaskLedger {
 
     /// Whether this request produced the preview carrying `preview_id`.
     pub fn has_preview(&self, request_id: &str, preview_id: &str) -> bool {
-        self.lock()
+        self.live_state()
             .records
             .get(request_id)
             .is_some_and(|record| record.previews.iter().any(|id| id == preview_id))
@@ -220,22 +250,28 @@ impl TaskLedger {
 
     /// Whether this request produced a transaction carrying `transaction_id`.
     pub fn has_transaction(&self, request_id: &str, transaction_id: &str) -> bool {
-        self.lock().records.get(request_id).is_some_and(|record| {
-            record
-                .transactions
-                .iter()
-                .any(|entry| entry.id == transaction_id)
-        })
+        self.live_state()
+            .records
+            .get(request_id)
+            .is_some_and(|record| {
+                record
+                    .transactions
+                    .iter()
+                    .any(|entry| entry.id == transaction_id)
+            })
     }
 
     /// Whether this request produced a verification whose plan hash matches.
     pub fn has_verification_plan(&self, request_id: &str, plan_hash: &str) -> bool {
-        self.lock().records.get(request_id).is_some_and(|record| {
-            record
-                .verification
-                .as_ref()
-                .is_some_and(|entry| entry.plan_hash == plan_hash)
-        })
+        self.live_state()
+            .records
+            .get(request_id)
+            .is_some_and(|record| {
+                record
+                    .verification
+                    .as_ref()
+                    .is_some_and(|entry| entry.plan_hash == plan_hash)
+            })
     }
 
     /// The verification result this request produced, when there was one.
@@ -243,7 +279,7 @@ impl TaskLedger {
     /// An export reports the categories of the run that actually happened rather
     /// than re-deriving a level from a fresh probe.
     pub fn recorded_verification(&self, request_id: &str) -> Option<DetailedVerificationResult> {
-        self.lock()
+        self.live_state()
             .records
             .get(request_id)
             .and_then(|record| record.verification.as_ref())
@@ -257,7 +293,7 @@ impl TaskLedger {
     /// placeholder. Reasons state what the ledger can see, not a reconstruction of
     /// why a record disappeared.
     pub fn correlation(&self, request_id: Option<&str>) -> Value {
-        Self::correlation_from_state(&self.lock(), request_id)
+        Self::correlation_from_state(&self.live_state(), request_id)
     }
 
     fn correlation_from_state(state: &LedgerState, request_id: Option<&str>) -> Value {
@@ -277,20 +313,12 @@ impl TaskLedger {
             );
         };
         let Some(record) = state.records.get(id) else {
-            // The request id was supplied but nothing was ever recorded against it,
-            // which is a different claim from "no request id reached the server".
             let mut missing = STAGES
                 .iter()
                 .map(|stage| gap(stage, "no_record"))
                 .collect::<Vec<_>>();
-            // The record is gone and records have been dropped before, so expiry or
-            // capacity loss is a live candidate. Both are reported as candidates;
-            // neither is claimed as the confirmed cause of this particular gap.
-            if state.ttl_evictions > 0 {
-                missing.push(gap("ledger", "expired"));
-            }
-            if state.capacity_evictions > 0 {
-                missing.push(gap("ledger", "ledger_overflow"));
+            if let Some((_, _, reason)) = state.evictions.iter().find(|(key, _, _)| key == id) {
+                missing.push(gap("ledger", reason));
             }
             return correlation_value(
                 json!(id),
@@ -522,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn capacity_eviction_is_reported_as_a_candidate_not_a_confirmed_cause() {
+    fn capacity_eviction_is_reported_only_for_the_evicted_request() {
         let ledger = TaskLedger::default();
         for index in 0..(MAX_RECORDS + 5) {
             ledger.record_preview(
@@ -552,45 +580,98 @@ mod tests {
     }
 
     #[test]
-    fn ttl_eviction_on_write_reports_expiry_without_waiting() {
-        let ledger = TaskLedger::default();
+    fn idle_reads_expire_all_links_without_invalidating_an_in_flight_snapshot() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        let start = Instant::now();
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&elapsed);
+        let ledger = TaskLedger {
+            now: Box::new(move || start + Duration::from_secs(clock.load(Ordering::SeqCst))),
+            ..TaskLedger::default()
+        };
         let root = Path::new("/workspace");
-        ledger.record_preview("expired", root, "preview-old");
+        ledger.record_preview("first", root, "preview-old");
+        ledger.record_apply("first", root, Some("preview-old"), "transaction-old", 1);
+        ledger.record_plan("first", root, "plan-old", 1);
+        let verification = DetailedVerificationResult::default();
+        ledger.record_verification("first", root, "plan-old", verification.clone());
+        elapsed.store(RECORD_TTL.as_secs() - 1, Ordering::SeqCst);
         ledger.record_preview("live", root, "preview-live");
-        ledger
-            .lock()
-            .records
-            .get_mut("expired")
-            .expect("record")
-            .touched = Instant::now() - RECORD_TTL - Duration::from_secs(1);
+        let (earlier, earlier_verification) = ledger.export_snapshot(Some("first"), root).unwrap();
+        assert!(ledger.has_preview("first", "preview-old"));
+        assert!(ledger.has_transaction("first", "transaction-old"));
+        assert!(ledger.has_verification_plan("first", "plan-old"));
 
-        assert!(ledger.has_preview("expired", "preview-old"));
-        assert_eq!(ledger.lock().ttl_evictions, 0);
-        ledger.record_preview("new", root, "preview-new");
-
-        assert!(!ledger.has_preview("expired", "preview-old"));
+        elapsed.store(RECORD_TTL.as_secs(), Ordering::SeqCst);
+        let (expired, expired_verification) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| ledger.export_snapshot(Some("first"), root).unwrap())
+                .join()
+                .unwrap()
+        });
+        assert_eq!(earlier["previews"], json!(["preview-old"]));
+        assert_eq!(earlier_verification, Some(verification));
+        assert!(expired_verification.is_none());
+        assert_eq!(expired["resolved"], json!([]));
+        assert!(reasons_of(&expired).contains(&"expired".to_owned()));
+        assert!(!ledger.has_preview("first", "preview-old"));
+        assert!(!ledger.has_transaction("first", "transaction-old"));
+        assert!(!ledger.has_verification_plan("first", "plan-old"));
+        assert!(ledger.recorded_verification("first").is_none());
         assert!(ledger.has_preview("live", "preview-live"));
-        assert!(ledger.has_preview("new", "preview-new"));
-        assert_eq!(ledger.lock().ttl_evictions, 1);
-        let correlation = ledger.correlation(Some("expired"));
         assert!(
-            correlation["resolved"]
-                .as_array()
-                .expect("resolved")
-                .is_empty()
+            reasons_of(&ledger.correlation(Some("unknown")))
+                .iter()
+                .all(|r| r == "no_record")
         );
-        for stage in STAGES {
-            assert!(
-                correlation["missing"]
-                    .as_array()
-                    .expect("missing")
-                    .iter()
-                    .any(|entry| entry["stage"] == stage && entry["reason"] == "no_record")
-            );
+        assert!(!ledger.lock().records.contains_key("first"));
+        assert_eq!(ledger.lock().evictions.len(), 1);
+
+        ledger.record_preview("first", root, "preview-new");
+        assert!(ledger.has_preview("first", "preview-new"));
+        assert!(!ledger.has_preview("first", "preview-old"));
+        assert!(!ledger.has_transaction("first", "transaction-old"));
+        assert!(ledger.lock().evictions.is_empty());
+    }
+
+    #[test]
+    fn eviction_markers_are_bounded_and_expire_without_reconstructing_history() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        let start = Instant::now();
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&elapsed);
+        let ledger = TaskLedger {
+            now: Box::new(move || start + Duration::from_secs(clock.load(Ordering::SeqCst))),
+            ..TaskLedger::default()
+        };
+        for index in 0..(MAX_RECORDS * 3) {
+            elapsed.store(index as u64, Ordering::SeqCst);
+            ledger.record_preview(&index.to_string(), Path::new("/workspace"), "preview");
         }
-        let reasons = reasons_of(&correlation);
-        assert!(reasons.iter().any(|reason| reason == "expired"));
-        assert!(!reasons.iter().any(|reason| reason == "ledger_overflow"));
+        assert_eq!(ledger.lock().evictions.len(), MAX_RECORDS);
+        assert!(
+            reasons_of(&ledger.correlation(Some("0")))
+                .iter()
+                .all(|r| r == "no_record")
+        );
+        let recent = (MAX_RECORDS * 2 - 1).to_string();
+        assert!(
+            reasons_of(&ledger.correlation(Some(&recent))).contains(&"ledger_overflow".to_owned())
+        );
+        elapsed.fetch_add(RECORD_TTL.as_secs(), Ordering::SeqCst);
+        assert!(
+            reasons_of(&ledger.correlation(Some(&recent)))
+                .iter()
+                .all(|r| r == "no_record")
+        );
     }
 
     #[test]

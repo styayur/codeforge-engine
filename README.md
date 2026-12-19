@@ -3,7 +3,7 @@
 Inspect a repository locally, preview changes and record which checks passed.
 The CLI and desktop app share the same Rust core. Built-in analysis works offline.
 
-[Download v1.1.1](https://github.com/styayur/codeforge-engine/releases/tag/v1.1.1) · [Guides](docs/README.md) · [简体中文](README.zh-CN.md)
+[Download v1.1.1](https://github.com/styayur/codeforge-engine/releases/tag/v1.1.1) · [Genesis rc.5 prerelease](https://github.com/styayur/codeforge-engine/releases/tag/v2.0.0-rc.5) · [Guides](docs/README.md) · [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml)
 [![Security](https://github.com/styayur/codeforge-engine/actions/workflows/security.yml/badge.svg)](https://github.com/styayur/codeforge-engine/actions/workflows/security.yml)

@@ -16,7 +16,7 @@ use codeforge_core::{CodeForgeEngine, ReviewOptions};
 use codeforge_engines::find_executable;
 use codeforge_git::GitRepository;
 use codeforge_protocol::{
-    DetailedVerificationResult, Diagnostic, FileEdit, Language, SourceRange, TextEdit,
+    DetailedVerificationResult, Diagnostic, FileEdit, Language, Severity, SourceRange, TextEdit,
     Transformation, VerificationStatus, diagnostics_to_sarif,
 };
 use codeforge_transform::{PreparedChange, TransactionManager};
@@ -142,6 +142,7 @@ impl McpServer {
                     .await
             }
             "evidence_export" => self.evidence_export(arguments, request_id).await,
+            "evidence_retention" => self.evidence_retention(arguments).await,
             _ => Err(ToolError::invalid_input(
                 "CF_INVALID_TOOL",
                 format!("unknown tool {name}"),
@@ -1132,6 +1133,30 @@ impl McpServer {
         request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
+        let expires_at = crate::evidence::expiry(arguments)?;
+        let share = match arguments.get("mode") {
+            None => false,
+            Some(value) if value.as_str() == Some("share") => true,
+            Some(_) => {
+                return Err(ToolError::invalid_input(
+                    "CF_EVIDENCE_MODE",
+                    "unknown export mode",
+                ));
+            }
+        };
+        if share
+            && (arguments
+                .get("format")
+                .is_some_and(|value| value.as_str() != Some("json"))
+                || arguments.get("destination").is_some_and(|value| {
+                    value != &json!({}) && value != &json!({ "kind": "inline" })
+                }))
+        {
+            return Err(ToolError::invalid_input(
+                "CF_EVIDENCE_SHARE_OPTIONS",
+                "share mode supports only inline JSON",
+            ));
+        }
         let destination = arguments
             .get("destination")
             .cloned()
@@ -1140,6 +1165,17 @@ impl McpServer {
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("inline");
+        let max_retained_bytes = arguments
+            .get("max_retained_bytes")
+            .map(|value| {
+                value.as_u64().filter(|_| kind == "path").ok_or_else(|| {
+                    ToolError::invalid_input(
+                        "CF_EVIDENCE_QUOTA_OPTIONS",
+                        "max_retained_bytes requires path export and a nonnegative integer",
+                    )
+                })
+            })
+            .transpose()?;
         if kind == "path" {
             self.policy.require(&root, PermissionLevel::Write, None)?;
         } else {
@@ -1168,13 +1204,59 @@ impl McpServer {
             .await
             .map_err(core_error)?;
         let diagnostics = report.diagnostics;
-        let artifacts = render_artifacts(&format, &root, &diagnostics).ok_or_else(|| {
-            ToolError::invalid_input("CF_EVIDENCE_FORMAT", "unknown export format")
-        })?;
-
         let categories = verification
             .map(|result| result.categories())
             .unwrap_or_else(|| DetailedVerificationResult::default().categories());
+
+        if share {
+            let [hint, info, warning, error] =
+                diagnostics.iter().fold([0; 4], |mut counts, item| {
+                    let index = match item.severity {
+                        Severity::Hint => 0,
+                        Severity::Info => 1,
+                        Severity::Warning => 2,
+                        Severity::Error => 3,
+                    };
+                    counts[index] += 1;
+                    counts
+                });
+            let categories = categories
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "category": entry.category,
+                        "slot": entry.slot,
+                        "status": entry.status,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let missing = correlation["missing"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["stage"].as_str())
+                .collect::<Vec<_>>();
+            return Ok((
+                json!({"share_summary": {
+                    "schema_version": 1,
+                    "diagnostics_by_severity": { "hint": hint, "info": info, "warning": warning, "error": error },
+                    "categories": categories,
+                    "stages": { "resolved": correlation["resolved"], "missing": missing },
+                    "privacy": "fields omitted; no credential scan performed",
+                }}),
+                Capability::new("evidence", ["Summary only; no artifact integrity or trust claim"]),
+                vec![Warning {
+                    code: "CF_EVIDENCE_SHARE_SCOPE".to_owned(),
+                    message: "Share only share_summary, not the MCP transcript; even counts and statuses can be sensitive".to_owned(),
+                }],
+                false,
+                Vec::new(),
+            ));
+        }
+
+        let artifacts = render_artifacts(&format, &root, &diagnostics).ok_or_else(|| {
+            ToolError::invalid_input("CF_EVIDENCE_FORMAT", "unknown export format")
+        })?;
 
         let environment = json!({
             "os": std::env::consts::OS,
@@ -1225,12 +1307,38 @@ impl McpServer {
         ];
 
         if kind == "path" {
-            let evidence_dir = root.join(".codeforge").join("evidence");
-            let (prev_hash, mismatches, has_previous) = recheck_previous_manifest(&evidence_dir);
-            let content_integrity = match (has_previous, mismatches.is_empty()) {
-                (false, _) => "unverified",
-                (true, true) => "verified",
-                (true, false) => "corrupted",
+            let workspace = WorkspaceManager::open(&root).map_err(workspace_error)?;
+            let writer = workspace.lock_artifacts().map_err(|error| {
+                workspace_error(error).with_details(json!({
+                    "written": [],
+                    "pending": artifacts.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                }))
+            })?;
+            let evidence_dir = workspace.root().join(".codeforge").join("evidence");
+            match std::fs::symlink_metadata(&evidence_dir) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    workspace.bind(&evidence_dir).map_err(workspace_error)?;
+                }
+                Ok(_) => {
+                    return Err(ToolError::invalid_input(
+                        "CF_EVIDENCE_DIRECTORY",
+                        "the evidence path must be a regular workspace directory",
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(workspace_error(error.into())),
+            }
+            let HistoryRecheck {
+                prev_hash,
+                mismatches,
+                previous_timestamp,
+            } = recheck_previous_manifest(&evidence_dir)?;
+            let content_integrity = if mismatches.iter().any(|entry| entry["status"] != "cleaned") {
+                "corrupted"
+            } else if previous_timestamp.is_none() || !mismatches.is_empty() {
+                "unverified"
+            } else {
+                "verified"
             };
             if content_integrity == "corrupted" {
                 warnings.push(Warning {
@@ -1242,59 +1350,25 @@ impl McpServer {
                 });
             }
 
-            let workspace = WorkspaceManager::open(&root).map_err(workspace_error)?;
-            let mut index = Vec::new();
-            let mut paths = Vec::new();
-            let mut hashes = Vec::new();
-            let mut duplicate = true;
-            for (position, (name, content)) in artifacts.iter().enumerate() {
-                let relative =
-                    Path::new(".codeforge")
-                        .join("evidence")
-                        .join(content_addressed_name(
-                            name,
-                            &hash_bytes(content.as_bytes()),
-                        ));
-                let written = match workspace.write_artifact(&relative, content.as_bytes()) {
-                    Ok(written) => written,
-                    // Decision 5's recovery contract: a partial failure has to say
-                    // which artifacts landed and which did not, so the caller can
-                    // retry without re-reading the directory and guessing.
-                    Err(error) => {
-                        return Err(workspace_error(error).with_details(json!({
-                            "written": index,
-                            "pending": artifacts[position..]
-                                .iter()
-                                .map(|(pending_name, _)| pending_name.as_str())
-                                .collect::<Vec<_>>(),
-                        })));
-                    }
-                };
-                duplicate &= !written.written;
-                let file_name = written
-                    .relative_path
-                    .file_name()
-                    .map(|value| value.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| written.relative_path.to_string_lossy().into_owned());
+            crate::evidence::directory(&workspace)?;
+            let relative_dir = Path::new(".codeforge/evidence");
+            let mut index = Vec::with_capacity(artifacts.len());
+            let mut planned = Vec::with_capacity(artifacts.len());
+            for (name, content) in &artifacts {
+                let hash = hash_bytes(content.as_bytes());
+                let file_name = content_addressed_name(name, &hash);
+                let relative = relative_dir.join(&file_name);
                 index.push(json!({
-                    // `name` is relative to the evidence directory, which is where the
-                    // manifest lives, so a later recheck resolves it without needing to
-                    // know the workspace layout.
                     "name": file_name,
-                    "relative_path": portable_relative(&written.relative_path),
+                    "relative_path": portable_relative(&relative),
                     "logical_name": name,
-                    "sha256": written.hash,
-                    "bytes": written.bytes,
+                    "sha256": hash,
+                    "bytes": content.len(),
                 }));
-                paths.push(written.path.absolute().to_path_buf());
-                hashes.push(json!({
-                    "artifact": name,
-                    "sha256": written.hash,
-                    "written_as": portable_relative(&written.relative_path),
-                }));
+                planned.push((relative, content.as_bytes()));
             }
             let bundle_hash = bundle_hash(&index);
-            let generated_at = manifest_timestamp();
+            let generated_at = next_manifest_timestamp(manifest_timestamp(), previous_timestamp)?;
             let manifest = json!({
                 "schema_version": 2,
                 "generated_at": generated_at,
@@ -1316,12 +1390,75 @@ impl McpServer {
             });
             let manifest_bytes = serde_json::to_string_pretty(&manifest)
                 .map_err(|error| ToolError::internal(error.to_string()))?;
-            let manifest_relative = Path::new(".codeforge").join("evidence").join(format!(
+            let manifest_relative = relative_dir.join(format!(
                 "manifest-{}.json",
                 &hash_bytes(manifest_bytes.as_bytes())[..12]
             ));
+            let lease = expires_at
+                .map(|expires_at| {
+                    crate::evidence::lease(
+                        &workspace,
+                        &manifest_relative,
+                        manifest_bytes.as_bytes(),
+                        crate::evidence::now()?,
+                        expires_at,
+                    )
+                    .and_then(|lease| crate::evidence::lease_bytes(&lease))
+                })
+                .transpose()?;
+            if let Some(limit) = max_retained_bytes {
+                check_evidence_quota(
+                    &evidence_dir,
+                    limit,
+                    planned
+                        .iter()
+                        .map(|(relative, bytes)| (relative.as_path(), *bytes))
+                        .chain(std::iter::once((
+                            manifest_relative.as_path(),
+                            manifest_bytes.as_bytes(),
+                        )))
+                        .chain(
+                            lease
+                                .iter()
+                                .map(|(path, bytes)| (path.as_path(), bytes.as_slice())),
+                        ),
+                )?;
+            }
+            if lease.is_some() || crate::evidence::has_lifecycle(&evidence_dir)? {
+                crate::evidence::prepare_publication(&workspace, &planned)?;
+                crate::evidence::check_publication(
+                    &evidence_dir,
+                    &manifest_relative,
+                    manifest_bytes.as_bytes(),
+                )?;
+                if let Some((path, bytes)) = &lease {
+                    crate::evidence::check_publication(&evidence_dir, path, bytes)?;
+                }
+            }
+            crate::evidence::publication_barrier()?;
+            let mut paths = Vec::new();
+            let mut hashes = Vec::new();
+            let mut duplicate = true;
+            for (position, (relative, bytes)) in planned.into_iter().enumerate() {
+                let written = writer.write_artifact(&relative, bytes).map_err(|error| {
+                    workspace_error(error).with_details(json!({
+                        "written": index[..position],
+                        "pending": artifacts[position..].iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                    }))
+                })?;
+                duplicate &= !written.written;
+                paths.push(written.path.absolute().to_path_buf());
+                hashes.push(json!({
+                    "artifact": index[position]["logical_name"],
+                    "sha256": written.hash,
+                    "written_as": portable_relative(&written.relative_path),
+                }));
+            }
+            if let Some((relative, bytes)) = &lease {
+                crate::evidence::publish(&writer, &evidence_dir, relative, bytes)?;
+            }
             let manifest_written =
-                match workspace.write_artifact(&manifest_relative, manifest_bytes.as_bytes()) {
+                match writer.write_artifact(&manifest_relative, manifest_bytes.as_bytes()) {
                     Ok(written) => written,
                     Err(error) => {
                         return Err(workspace_error(error).with_details(json!({
@@ -1360,6 +1497,7 @@ impl McpServer {
                     "duplicate": duplicate,
                     "generated_at": generated_at,
                     "diagnostics_count": diagnostics.len(),
+                    "retention": lease.as_ref().map(|(path, _)| json!({"relative_path": portable_relative(path), "expires_at": expires_at})),
                 }),
                 Capability::new(
                     "evidence",
@@ -1416,6 +1554,64 @@ impl McpServer {
             warnings,
             false,
             vec![EvidenceItem::new("evidence_export")],
+        ))
+    }
+
+    async fn evidence_retention(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        let root = root_arg(arguments)?;
+        let action = string_arg(arguments, "action")?;
+        let cleanup = match action.as_str() {
+            "status" => false,
+            "cleanup"
+                if arguments.get("authorize_cleanup").and_then(Value::as_bool) == Some(true) =>
+            {
+                true
+            }
+            "cleanup" => {
+                return Err(ToolError::denied(
+                    "CF_EVIDENCE_CLEANUP_AUTHORIZATION",
+                    "cleanup requires authorize_cleanup=true for this call; retention records are not grants",
+                ));
+            }
+            _ => {
+                return Err(ToolError::invalid_input(
+                    "CF_EVIDENCE_RETENTION_OPTIONS",
+                    "action must be status or cleanup",
+                ));
+            }
+        };
+        self.policy.require(
+            &root,
+            if cleanup {
+                PermissionLevel::Write
+            } else {
+                PermissionLevel::Read
+            },
+            None,
+        )?;
+        let workspace = WorkspaceManager::open(&root).map_err(workspace_error)?;
+        let data = if cleanup {
+            let writer = workspace.lock_artifacts().map_err(workspace_error)?;
+            crate::evidence::cleanup(&workspace, &writer)?
+        } else {
+            crate::evidence::inspect(&workspace)?
+        };
+        Ok((
+            data,
+            Capability::new(
+                "evidence",
+                [
+                    "Retention records do not grant deletion authority",
+                    "Status reads are not an isolated snapshot; cleanup shares the workspace publication lock",
+                    "Unleased manifests pin artifacts indefinitely; audit manifests and disposal records are never deleted",
+                ],
+            ),
+            Vec::new(),
+            false,
+            Vec::new(),
         ))
     }
 
@@ -1799,94 +1995,238 @@ fn manifest_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
+fn next_manifest_timestamp(now: u64, previous: Option<u64>) -> Result<u64, ToolError> {
+    match previous {
+        Some(previous) if previous >= now => previous.checked_add(1).ok_or_else(|| {
+            ToolError::new(
+                "CF_EVIDENCE_HISTORY_INVALID",
+                ErrorKind::Conflict,
+                "the previous manifest timestamp cannot be advanced",
+            )
+        }),
+        _ => Ok(now),
+    }
+}
+
+#[derive(Default)]
+struct HistoryRecheck {
+    prev_hash: Option<String>,
+    mismatches: Vec<Value>,
+    previous_timestamp: Option<u64>,
+}
+
 /// Finds the manifest an export chains onto and rechecks the artifacts it recorded.
-///
-/// Returns `(previous bundle hash, mismatches, whether a manifest exists at all)`.
 /// No manifest means the first export: there is nothing to compare against, so
 /// integrity can only be `unverified`. Computing a fresh hash is not the same claim
 /// as matching one that was written earlier.
-fn recheck_previous_manifest(evidence_dir: &Path) -> (Option<String>, Vec<Value>, bool) {
-    let Ok(entries) = std::fs::read_dir(evidence_dir) else {
-        return (None, Vec::new(), false);
+fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, ToolError> {
+    let unreadable = |name: Option<&str>, reason: String| {
+        ToolError::new(
+            "CF_EVIDENCE_HISTORY_UNREADABLE",
+            ErrorKind::Conflict,
+            "the previous manifest cannot be established from disk",
+        )
+        .with_details(json!({"manifest": name, "reason": reason, "written": []}))
     };
-    let mut candidates: Vec<(u64, String, Value)> = Vec::new();
-    for entry in entries.flatten() {
+    let entries = match std::fs::read_dir(evidence_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HistoryRecheck::default());
+        }
+        Err(error) => return Err(unreadable(None, error.to_string())),
+    };
+    let mut latest: Option<(u64, String, Value, String)> = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| unreadable(None, error.to_string()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("manifest-") || !name.ends_with(".json") {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&content) else {
-            continue;
-        };
+        let ty = entry
+            .file_type()
+            .map_err(|error| unreadable(Some(&name), error.to_string()))?;
+        if !ty.is_file() || ty.is_symlink() {
+            return Err(unreadable(
+                Some(&name),
+                "not a regular manifest file".into(),
+            ));
+        }
+        let content = std::fs::read(entry.path())
+            .map_err(|error| unreadable(Some(&name), error.to_string()))?;
+        let value = serde_json::from_slice::<Value>(&content)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| {
+                ToolError::new(
+                    "CF_EVIDENCE_HISTORY_INVALID",
+                    ErrorKind::Conflict,
+                    "a previous manifest is not a JSON object",
+                )
+                .with_details(json!({"manifest": name, "written": []}))
+            })?;
         let at = value
             .get("generated_at")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        candidates.push((at, name, value));
+        if latest
+            .as_ref()
+            .is_none_or(|(timestamp, filename, _, _)| (at, &name) > (*timestamp, filename))
+        {
+            latest = Some((at, name, value, hash_bytes(&content)));
+        }
     }
-    // Newest first, file name as the tie-break so the choice does not depend on
-    // directory order.
-    candidates.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
-    let Some((_, _, manifest)) = candidates.into_iter().next() else {
-        return (None, Vec::new(), false);
+    let Some((previous_timestamp, _, manifest, manifest_sha256)) = latest else {
+        return Ok(HistoryRecheck::default());
     };
     let prev_hash = manifest
         .get("bundle_hash")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let recorded = manifest
+    let Some(recorded) = manifest
         .get("artifacts")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .filter(|entries| !entries.is_empty())
+    else {
+        return Ok(HistoryRecheck {
+            prev_hash,
+            mismatches: vec![json!({"error": "missing artifact index"})],
+            previous_timestamp: Some(previous_timestamp),
+        });
+    };
     let mut mismatches = Vec::new();
-    for artifact in &recorded {
-        let Some(name) = artifact.get("name").and_then(Value::as_str) else {
+    for (index, artifact) in recorded.iter().enumerate() {
+        let (Some(name), Some(expected)) = (
+            artifact.get("name").and_then(Value::as_str),
+            artifact.get("sha256").and_then(Value::as_str),
+        ) else {
+            mismatches.push(json!({"index": index, "status": "incomplete", "error": "incomplete artifact reference"}));
             continue;
         };
-        let Some(expected) = artifact.get("sha256").and_then(Value::as_str) else {
+        if crate::evidence::cleaned(evidence_dir, &manifest_sha256, name, expected)? {
+            mismatches.push(json!({"artifact": name, "expected": expected, "status": "cleaned"}));
             continue;
-        };
-        // The recorded name comes from a manifest **on disk**, which is repository
-        // content rather than a caller argument, so it cannot be trusted to stay
-        // inside the evidence directory: joined unchecked, it turns this recheck into
-        // a hash-and-existence oracle for any path the process can reach. Binding
-        // first means `..`, an absolute spelling, a reserved device name and a
-        // symlink pointing elsewhere all surface as a mismatch instead of a read.
-        let target =
-            match codeforge_protocol::path::WorkspacePath::bind(evidence_dir, Path::new(name)) {
-                Ok(target) => target,
-                Err(error) => {
-                    mismatches.push(json!({
-                        "artifact": name,
-                        "expected": expected,
-                        "error": format!("unusable artifact name: {error}"),
-                    }));
-                    continue;
-                }
-            };
-        match std::fs::read(target.absolute()) {
-            Ok(bytes) => {
-                let found = hash_bytes(&bytes);
-                if found != expected {
-                    mismatches.push(json!({
-                        "artifact": name,
-                        "expected": expected,
-                        "found": found,
-                    }));
-                }
-            }
-            Err(error) => mismatches.push(json!({
+        }
+        match read_recorded_artifact(evidence_dir, name) {
+            Ok(found) if found != expected => mismatches.push(json!({
                 "artifact": name,
                 "expected": expected,
-                "error": error.to_string(),
+                "found": found,
+                "status": "hash_mismatch",
+            })),
+            Ok(_) => {}
+            Err((status, error)) => mismatches.push(json!({
+                "artifact": name,
+                "expected": expected,
+                "status": status,
+                "error": error,
             })),
         }
     }
-    (prev_hash, mismatches, true)
+    Ok(HistoryRecheck {
+        prev_hash,
+        mismatches,
+        previous_timestamp: Some(previous_timestamp),
+    })
+}
+
+fn read_recorded_artifact(
+    evidence_dir: &Path,
+    name: &str,
+) -> Result<String, (&'static str, String)> {
+    use codeforge_protocol::path::{RelativePath, WorkspacePath};
+    let unusable = |reason: String| ("unusable", format!("unusable artifact name: {reason}"));
+    let io_status = |error: std::io::Error| {
+        let status = if error.kind() == std::io::ErrorKind::NotFound {
+            "missing"
+        } else {
+            "unreadable"
+        };
+        (status, error.to_string())
+    };
+    let relative = RelativePath::parse(Path::new(name))
+        .map_err(|error| unusable(error.to_string()))?
+        .to_pathbuf();
+    // Published artifacts are flat; never probe an untrusted ancestor to classify a missing entry.
+    if relative.components().count() != 1 {
+        return Err(unusable("expected a single file name".into()));
+    }
+    let metadata = std::fs::symlink_metadata(evidence_dir.join(&relative)).map_err(io_status)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(unusable("not a regular artifact file".into()));
+    }
+    let target = WorkspacePath::bind(evidence_dir, &relative)
+        .map_err(|error| unusable(error.to_string()))?;
+    let bytes = std::fs::read(target.absolute()).map_err(io_status)?;
+    Ok(hash_bytes(&bytes))
+}
+
+fn check_evidence_quota<'a>(
+    evidence_dir: &Path,
+    limit: u64,
+    planned: impl Iterator<Item = (&'a Path, &'a [u8])>,
+) -> Result<(), ToolError> {
+    let unreadable = |error: std::io::Error| {
+        ToolError::new(
+            "CF_EVIDENCE_QUOTA_UNREADABLE",
+            ErrorKind::Conflict,
+            "cannot measure evidence occupancy",
+        )
+        .with_details(json!({"reason": error.to_string(), "written": []}))
+    };
+    let mut occupied_bytes = 0u128;
+    match std::fs::read_dir(evidence_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(unreadable)?;
+                let ty = entry.file_type().map_err(unreadable)?;
+                if !ty.is_file() || ty.is_symlink() {
+                    return Err(unreadable(std::io::Error::other(
+                        "evidence contains a non-regular entry",
+                    )));
+                }
+                occupied_bytes += u128::from(entry.metadata().map_err(unreadable)?.len());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(unreadable(error)),
+    }
+    let mut projected_bytes = occupied_bytes;
+    for (relative, bytes) in planned {
+        let name = relative.file_name().expect("planned evidence filename");
+        let path = evidence_dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if !metadata.is_file()
+                    || metadata.file_type().is_symlink()
+                    || metadata.len() != bytes.len() as u64
+                    || std::fs::read(&path).map_err(unreadable)? != bytes
+                {
+                    return Err(ToolError::new(
+                        "CF_EVIDENCE_QUOTA_CONFLICT", ErrorKind::Conflict,
+                        "capped export will not replace different bytes at an existing evidence path",
+                    ).with_details(json!({"artifact": name.to_string_lossy(), "written": []})));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                projected_bytes += bytes.len() as u128;
+            }
+            Err(error) => return Err(unreadable(error)),
+        }
+    }
+    if projected_bytes > u128::from(limit) {
+        return Err(ToolError::new(
+            "CF_EVIDENCE_QUOTA_EXCEEDED",
+            ErrorKind::Conflict,
+            "the export would exceed max_retained_bytes; no evidence was written or removed",
+        )
+        .with_details(json!({
+            "limit_bytes": limit,
+            "occupied_bytes": u64::try_from(occupied_bytes).unwrap_or(u64::MAX),
+            "projected_bytes": u64::try_from(projected_bytes).unwrap_or(u64::MAX),
+            "written": [],
+        })));
+    }
+    Ok(())
 }
 
 fn render_artifacts(
@@ -2035,7 +2375,7 @@ fn languages_arg(arguments: &Value) -> Result<Vec<Language>, ToolError> {
         .collect()
 }
 
-fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
+pub(crate) fn workspace_error(error: codeforge_workspace::WorkspaceError) -> ToolError {
     match error.failure() {
         Some(codeforge_workspace::WorkspaceFailure::OutsideWorkspace(path)) => ToolError {
             code: "CF_PATH_ESCAPE".to_owned(),
@@ -3886,6 +4226,84 @@ mod tests {
         assert_eq!(third["signature"], "absent");
     }
 
+    #[test]
+    fn manifest_publication_order_survives_frozen_and_backwards_clocks() {
+        assert_eq!(next_manifest_timestamp(100, None).unwrap(), 100);
+        assert_eq!(next_manifest_timestamp(100, Some(100)).unwrap(), 101);
+        assert_eq!(next_manifest_timestamp(90, Some(101)).unwrap(), 102);
+        assert_eq!(next_manifest_timestamp(103, Some(102)).unwrap(), 103);
+        assert_eq!(
+            next_manifest_timestamp(90, Some(u64::MAX))
+                .unwrap_err()
+                .code,
+            "CF_EVIDENCE_HISTORY_INVALID"
+        );
+    }
+
+    #[test]
+    fn a_present_directory_is_not_a_readable_evidence_artifact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("artifact.json")).expect("directory fixture");
+        let (status, _) =
+            read_recorded_artifact(dir.path(), "artifact.json").expect_err("not a file");
+        assert_eq!(status, "unusable");
+    }
+
+    #[test]
+    fn evidence_quota_counts_a_duplicate_once_and_includes_the_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("existing.json"), b"12345").expect("fixture");
+        let planned = [
+            (Path::new("existing.json"), b"12345".as_slice()),
+            (Path::new("manifest-next.json"), b"{}".as_slice()),
+        ];
+        assert!(check_evidence_quota(dir.path(), 7, planned.into_iter()).is_ok());
+        let error =
+            check_evidence_quota(dir.path(), 6, planned.into_iter()).expect_err("over budget");
+        assert_eq!(error.code, "CF_EVIDENCE_QUOTA_EXCEEDED");
+        assert!(!dir.path().join("manifest-next.json").exists());
+    }
+
+    #[test]
+    fn previous_manifest_reports_missing_and_incomplete_references() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest = dir.path().join("manifest-test.json");
+        let expected = hash_bytes(b"kept");
+        std::fs::write(dir.path().join("kept.json"), b"kept").unwrap();
+        std::fs::write(
+            &manifest,
+            json!({"artifacts": [
+                {"name": "kept.json", "sha256": expected},
+                {"name": "removed.json", "sha256": expected},
+                {"name": "incomplete.json"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let HistoryRecheck {
+            mismatches,
+            previous_timestamp,
+            ..
+        } = recheck_previous_manifest(dir.path()).expect("read manifest");
+        assert!(previous_timestamp.is_some());
+        assert_eq!(mismatches.len(), 2);
+        assert_eq!(mismatches[0]["artifact"], "removed.json");
+        assert_eq!(mismatches[0]["status"], "missing");
+        assert!(mismatches[0].get("found").is_none());
+        assert_eq!(mismatches[1]["index"], 2);
+        assert_eq!(mismatches[1]["status"], "incomplete");
+        assert_eq!(mismatches[1]["error"], "incomplete artifact reference");
+
+        std::fs::write(manifest, b"{\"artifacts\": []}").unwrap();
+        let HistoryRecheck {
+            mismatches,
+            previous_timestamp,
+            ..
+        } = recheck_previous_manifest(dir.path()).expect("read manifest");
+        assert!(previous_timestamp.is_some());
+        assert_eq!(mismatches, vec![json!({"error": "missing artifact index"})]);
+    }
+
     /// PB-07b: the recheck reads artifact names from a manifest **on disk**. Disk
     /// content is repository content, not a caller grant, so a name is not allowed to
     /// select which file gets hashed. Joined unchecked, `../secret.txt` turns this
@@ -3922,9 +4340,16 @@ mod tests {
         )
         .expect("write manifest");
 
-        let (prev_hash, mismatches, has_manifest) = recheck_previous_manifest(&evidence_dir);
+        let HistoryRecheck {
+            prev_hash,
+            mismatches,
+            previous_timestamp,
+        } = recheck_previous_manifest(&evidence_dir).expect("read manifest");
         assert_eq!(prev_hash.as_deref(), Some("b1"));
-        assert!(has_manifest, "a readable manifest means a prior export");
+        assert!(
+            previous_timestamp.is_some(),
+            "a readable manifest means a prior export"
+        );
         assert_eq!(
             mismatches.len(),
             2,

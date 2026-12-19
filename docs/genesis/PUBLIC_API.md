@@ -23,3 +23,27 @@
 JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CLI history 保留 `+00:00`。Option 的缺失/null/省略、必填字段拒绝缺失/null、benchmark 缺失取 now、legacy 导入失败取有界 now 均不改。`StoredTransactionRecord` 继续承担持久化摘要，`TransactionRecord` 继续提供不带摘要的公共视图；canonical JSON、固定旧 SHA-256、纳秒排序、时间篡改拒绝及无摘要历史未验证状态保持，不升级或重写旧文件。
 
 运行 cargo test -p codeforge-core --test main_api 检查旧调用方式、未授权命令及被篡改的预览。完整验收还需执行工作区测试与 MCP 脚本。程序化服务端测试不代表外部自主客户端验收。
+
+## 第三方诊断适配器握手（开发分支）
+
+[Adapter v1 JSON Schema](../../crates/codeforge-protocol/adapter-v1.schema.json) 与 `codeforge_protocol::adapter_v1` 定义清单和 UTF-8 JSON 行握手，适配器程序不需要链接任何 CodeForge crate。
+
+- `codeforge adapter discover --root <manifest-dir>`、`codeforge adapter describe --root <manifest-dir> <id>` 读取显式目录或一级子目录的 `adapter.json`，不启动进程。
+- `codeforge adapter register --catalog <catalog-dir> --workspace <workspace-dir> --manifest <file>` 将经过 v1 校验的清单写入已存在、由调用者管理且位于分析工作区之外的目录。ID 按 ASCII 大小写折叠后不得重复；注册不启动程序，也不存储任何授权。`discover`、`describe`、Windows `probe` 和 `diagnose` 可用 `--catalog` 代替 `--root`，执行仍须每次显式授权。
+- 注册需要目录所在文件系统支持硬链接，以完整文件发布且不覆盖现有条目；并发发现若遇到尚未移除的暂存硬链接会拒绝读取，可在注册结束后重试。发布完成但暂存清理失败会返回「published, but staging cleanup failed」，区别于「cannot publish adapter registration」，已发布条目保留。暂存名 `.adapter-<id>-<pid>.tmp` 记录发布进程；下一次 `register` 只回收「所有者已不存活、内容解析出同一 ID、且与 `registered-<id>.json` 是同一 inode（硬链接）」的暂存名；活跃所有者、无法证明归属或 ID 不符的暂存一律不动，留给操作者按其前提处理。不要把目录交给不受信任的进程写入。
+- Windows 上，`codeforge adapter probe --root <manifest-dir> <id> --grant-executable <absolute-local-exe>` 只启动操作者信任且明确指定的 `.exe`，校验 ID、v1 版本和 `diagnostics` 能力声明；不从清单取执行路径，不传工作区源码。
+- Windows 上，`codeforge adapter diagnose --root <manifest-dir> <id> --grant-executable <absolute-local-exe> --workspace <absolute-workspace> --grant-source-workspace <same-workspace> --file <relative-file>` 需要独立的程序与源工作区授权。仓库策略可进一步拒绝执行或读取；适配器须安装在工作区外。只有通过握手才发送单个 UTF-8 文件（最多 64 KiB），并在验证请求 ID、结果长度、诊断条数与 UTF-8 字节区间且进程成功退出后才输出结果。
+- 进程启动目录为受信任程序的安装目录，环境默认清空。诊断会话限时 2 秒，Ctrl+C 进入取消路径，超时或取消时只回收直接子进程，不返回部分结果。不是沙箱，适配器仍以调用者身份运行，诊断消息也是不可信数据；未验收物理 Ctrl+C、后代清理或非 Windows 执行。
+
+## MCP 持久证据保留（依赖 #104 的独立开发增量）
+
+正式 rc.5 仍有 12 工具；此开发分支的 legacy `2024-11-05` stdio 增加第 13 个 `evidence_retention`，未增加现代协议支持或 SDK 依赖。
+
+- `evidence_export` 的 path bundle 可选 `expires_at`：严格 RFC3339 的绝对未来时刻，使用 `Timestamp`。不适用于 inline 或 share。清单 schema 2 不改，响应增加 `retention`（无规则时 null；否则含 `relative_path`、`expires_at`）。规则绑定清单完整摘要，不保存删除授权。
+- `evidence_retention {root, action:"status"}` 需要 Read，返回 `observed_at`、`clock_moved_backwards`、`occupied_bytes` 与独立的引用/工件状态，不写磁盘、不恢复会话关联，也不是隔离快照。
+- `evidence_retention {root, action:"cleanup", authorize_cleanup:true}` 另需宿主 Write，并持有与 path export/apply/undo 相同的工作区锁。仅删除本存储内所有有效引用均已到期的可归属工件；无期限旧引用永久固定工件。规则到期、配额不足或重启都不会自动删除。
+- 清理先持久写意图，删除后追加完成记录；返回 `deleted`、`completed`、`released_bytes`、`occupied_before`、实测 `occupied_bytes`、`skipped`、`complete`。部分失败是可重试错误，详情保留实际已删除与占用；新进程读取意图重试。未完成意图阻止同工件重新导出，恢复完成后允许新引用，旧引用仍显示 `cleaned`。
+- `CF_EVIDENCE_LIFECYCLE_INVALID` 保留 `conflict` 分类与拒绝行为：非法 JSON/名称/摘要、外工作区记录、链接对象、孤立规则或缺失/不一致处置关联标记 `retryable:false`，须修复或恢复后再调用；读取时记录消失、对象身份变化和暂时性 I/O 标记 `retryable:true`，条件改变后可重试。此分类不改变 `CF_WORKSPACE_BUSY`、删除授权或完整性检查。
+- 回拨到持久观测高水位之前拒绝清理。篡改/缺失不记为清理成功，非法/外根/链接记录保守拒绝，不删除清单、规则、处置日志或未知文件。已清理旧引用使导出续链 `content_integrity` 为 `unverified`，重哈希不升级来源或签名。
+
+参见 [EVIDENCE_MODEL §11](EVIDENCE_MODEL.md#11-g4-持久保留到期与可重试清理独立开发增量)。跨 sink、非协作写入竞态、所有发布崩溃恢复、默认凭据脱敏与签名不是此增量的完成声明。

@@ -13,6 +13,8 @@ use codeforge_protocol::{
 };
 use serde::Serialize;
 
+mod adapter;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "codeforge",
@@ -66,6 +68,9 @@ enum Command {
     ImportSarif(ImportSarifArgs),
     /// Explicitly run an installed CodeQL CLI on an existing local database.
     Codeql(CodeqlArgs),
+    /// Inspect local SDK adapter declarations or explicitly probe a trusted adapter.
+    #[command(subcommand)]
+    Adapter(adapter::AdapterCommand),
 }
 
 #[derive(Debug, Args)]
@@ -440,6 +445,7 @@ async fn main() -> ExitCode {
         Command::Impact(args) => impact(args).await,
         Command::ImportSarif(args) => import_sarif(args),
         Command::Codeql(args) => codeql(args).await,
+        Command::Adapter(args) => adapter::run(args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
