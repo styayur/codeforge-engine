@@ -43,6 +43,7 @@ JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CL
 - `evidence_retention {root, action:"status"}` 需要 Read，返回 `observed_at`、`clock_moved_backwards`、`occupied_bytes` 与独立的引用/工件状态，不写磁盘、不恢复会话关联，也不是隔离快照。
 - `evidence_retention {root, action:"cleanup", authorize_cleanup:true}` 另需宿主 Write，并持有与 path export/apply/undo 相同的工作区锁。仅删除本存储内所有有效引用均已到期的可归属工件；无期限旧引用永久固定工件。规则到期、配额不足或重启都不会自动删除。
 - 清理先持久写意图，删除后追加完成记录；返回 `deleted`、`completed`、`released_bytes`、`occupied_before`、实测 `occupied_bytes`、`skipped`、`complete`。部分失败是可重试错误，详情保留实际已删除与占用；新进程读取意图重试。未完成意图阻止同工件重新导出，恢复完成后允许新引用，旧引用仍显示 `cleaned`。
+- `CF_EVIDENCE_LIFECYCLE_INVALID` 保留 `conflict` 分类与拒绝行为：非法 JSON/名称/摘要、外工作区记录、链接对象、孤立规则或缺失/不一致处置关联标记 `retryable:false`，须修复或恢复后再调用；读取时记录消失、对象身份变化和暂时性 I/O 标记 `retryable:true`，条件改变后可重试。此分类不改变 `CF_WORKSPACE_BUSY`、删除授权或完整性检查。
 - 回拨到持久观测高水位之前拒绝清理。篡改/缺失不记为清理成功，非法/外根/链接记录保守拒绝，不删除清单、规则、处置日志或未知文件。已清理旧引用使导出续链 `content_integrity` 为 `unverified`，重哈希不升级来源或签名。
 
 参见 [EVIDENCE_MODEL §11](EVIDENCE_MODEL.md#11-g4-持久保留到期与可重试清理独立开发增量)。跨 sink、非协作写入竞态、所有发布崩溃恢复、默认凭据脱敏与签名不是此增量的完成声明。

@@ -2,7 +2,7 @@ name: Native auto-merge
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   enable:
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -69,44 +69,57 @@ jobs:
               path = path.replace("\\", "/")
               return any(path == prefix or path.startswith(prefix) for prefix in SENSITIVE)
 
-          author_id = int(os.environ["AUTHOR_ID"])
-          author_login = os.environ["AUTHOR_LOGIN"]
-          head_repo = os.environ["HEAD_REPO"]
           base_repo = os.environ["BASE_REPO"]
-          draft = os.environ["DRAFT"].lower() == "true"
+          number = os.environ["PR_NUMBER"]
           update_types = [part.strip() for part in os.environ.get("UPDATE_TYPE", "").split(",") if part.strip()]
+
+          def current():
+              repository = json.loads(gh(["api", f"repos/{base_repo}"]))
+              view = json.loads(gh(["api", f"repos/{base_repo}/pulls/{number}"]))
+              return view, repository["default_branch"]
+
+          def eligible(view, default_branch, files):
+              if view["state"] != "open":
+                  return False, "not_open"
+              if view["draft"]:
+                  return False, "draft"
+              if view["base"]["ref"] != default_branch:
+                  return False, "non_default_base"
+              if view["head"]["sha"] != os.environ["HEAD_SHA"]:
+                  return False, "head_changed"
+              if (view["head"].get("repo") or {}).get("full_name") != base_repo or view["base"]["repo"]["full_name"] != base_repo:
+                  return False, "fork_or_unknown_head"
+              if any(sensitive(path) for path in files):
+                  return False, "trust_root"
+              author = view["user"]
+              if author["id"] != int(os.environ["AUTHOR_ID"]) or author["login"] != os.environ["AUTHOR_LOGIN"]:
+                  return False, "author_changed"
+              if author["id"] == OWNER_ID and author["login"] == OWNER_LOGIN:
+                  return True, "owner"
+              if author["id"] == DEPENDABOT_ID and author["login"] == DEPENDABOT_LOGIN:
+                  if not update_types:
+                      return False, "dependabot_metadata_missing"
+                  if all(kind in ALLOWED for kind in update_types):
+                      return True, "dependabot_patch_or_minor"
+                  return False, "dependabot_not_patch_or_minor"
+              return False, "external_or_untrusted"
+
+          view, default_branch = current()
+          enable, reason = eligible(view, default_branch, [])
+          if not enable:
+              print(json.dumps({"enable": False, "reason": reason}))
+              raise SystemExit(0)
           files = [
               line.strip()
-              for line in gh(["api", "--paginate", f"repos/{base_repo}/pulls/{os.environ['PR_NUMBER']}/files", "--jq", ".[] | .filename, (.previous_filename // empty)"]).splitlines()
+              for line in gh(["api", "--paginate", f"repos/{base_repo}/pulls/{number}/files", "--jq", ".[] | .filename, (.previous_filename // empty)"]).splitlines()
               if line.strip()
           ]
-          reason = "external_or_untrusted"
-          enable = False
-          if draft:
-              reason = "draft"
-          elif head_repo != base_repo:
-              reason = "fork_or_unknown_head"
-          elif any(sensitive(path) for path in files):
-              reason = "trust_root"
-          elif author_id == OWNER_ID and author_login == OWNER_LOGIN:
-              enable = True
-              reason = "owner"
-          elif author_id == DEPENDABOT_ID and author_login == DEPENDABOT_LOGIN:
-              if not update_types:
-                  reason = "dependabot_metadata_missing"
-              elif all(kind in ALLOWED for kind in update_types):
-                  enable = True
-                  reason = "dependabot_patch_or_minor"
-              else:
-                  reason = "dependabot_not_patch_or_minor"
+          view, default_branch = current()
+          enable, reason = eligible(view, default_branch, files)
           print(json.dumps({"enable": enable, "reason": reason, "files": len(files), "update_types": update_types}))
           if not enable:
               raise SystemExit(0)
-          view = json.loads(gh(["pr", "view", os.environ["PR_NUMBER"], "--repo", base_repo, "--json", "autoMergeRequest,state"]))
-          if view.get("state") != "OPEN":
-              print("pull request is not open")
-              raise SystemExit(0)
-          if view.get("autoMergeRequest"):
+          if view.get("auto_merge"):
               print("auto-merge already enabled")
               raise SystemExit(0)
           gh([

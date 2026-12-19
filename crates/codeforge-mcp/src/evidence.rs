@@ -55,6 +55,12 @@ struct Snapshot {
 }
 
 fn conflict(message: impl Into<String>) -> ToolError {
+    let mut error = transient(message);
+    error.retryable = false;
+    error
+}
+
+fn transient(message: impl Into<String>) -> ToolError {
     ToolError::new(
         "CF_EVIDENCE_LIFECYCLE_INVALID",
         ErrorKind::Conflict,
@@ -62,10 +68,21 @@ fn conflict(message: impl Into<String>) -> ToolError {
     )
 }
 
+fn io_error(error: std::io::Error) -> ToolError {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
+    ) {
+        conflict(error.to_string())
+    } else {
+        transient(error.to_string())
+    }
+}
+
 pub(crate) fn now() -> Result<Timestamp, ToolError> {
     #[cfg(debug_assertions)]
     if let Ok(path) = std::env::var("CODEFORGE_TEST_EVIDENCE_CLOCK_FILE") {
-        let value = std::fs::read_to_string(path).map_err(|e| conflict(e.to_string()))?;
+        let value = std::fs::read_to_string(path).map_err(io_error)?;
         return value
             .trim()
             .parse()
@@ -110,7 +127,7 @@ pub(crate) fn directory(workspace: &WorkspaceManager) -> Result<PathBuf, ToolErr
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(conflict(e.to_string())),
+            Err(e) => return Err(io_error(e)),
         }
     }
     Ok(dir)
@@ -142,7 +159,7 @@ fn read(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ToolError> {
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(conflict(e.to_string())),
+        Err(e) => return Err(io_error(e)),
     };
     if !meta.is_file() || linked(&meta) {
         return Err(conflict("evidence entry is not an unlinked regular file"));
@@ -161,16 +178,19 @@ fn read(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ToolError> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000);
     }
-    let mut file = options.open(path).map_err(|e| conflict(e.to_string()))?;
-    let opened = file.metadata().map_err(|e| conflict(e.to_string()))?;
+    let mut file = options.open(path).map_err(io_error)?;
+    let opened = file.metadata().map_err(io_error)?;
     if !opened.is_file() || linked(&opened) {
         return Err(conflict("opened evidence is not a regular file"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if opened.nlink() != 1 || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
-            return Err(conflict("evidence identity changed or has multiple links"));
+        if opened.nlink() != 1 {
+            return Err(conflict("evidence has multiple hard links"));
+        }
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+            return Err(transient("evidence identity changed during read"));
         }
     }
     #[cfg(windows)]
@@ -178,7 +198,7 @@ fn read(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ToolError> {
         return Err(conflict("evidence has multiple hard links"));
     }
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| conflict(e.to_string()))?;
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(io_error)?;
     Ok(Some(bytes))
 }
 
@@ -214,7 +234,7 @@ fn windows_links(file: &std::fs::File) -> Result<u32, ToolError> {
         )
     } == 0
     {
-        return Err(conflict(std::io::Error::last_os_error().to_string()));
+        return Err(io_error(std::io::Error::last_os_error()));
     }
     Ok(info.links)
 }
@@ -223,11 +243,11 @@ fn names(dir: &Path) -> Result<Vec<String>, ToolError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(conflict(e.to_string())),
+        Err(e) => return Err(io_error(e)),
     };
     let mut names = entries
         .map(|entry| {
-            let entry = entry.map_err(|e| conflict(e.to_string()))?;
+            let entry = entry.map_err(io_error)?;
             entry
                 .file_name()
                 .into_string()
@@ -364,12 +384,11 @@ pub(crate) fn publication_barrier() -> Result<(), ToolError> {
     #[cfg(debug_assertions)]
     if let Ok(path) = std::env::var("CODEFORGE_TEST_EVIDENCE_PUBLICATION_BARRIER") {
         let path = PathBuf::from(path);
-        std::fs::write(path.with_extension("ready"), b"locked")
-            .map_err(|e| conflict(e.to_string()))?;
+        std::fs::write(path.with_extension("ready"), b"locked").map_err(io_error)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !path.with_extension("release").exists() {
             if std::time::Instant::now() >= deadline {
-                return Err(conflict("publication test barrier timed out"));
+                return Err(transient("publication test barrier timed out"));
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -402,7 +421,7 @@ fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
         }
         if name.starts_with("retention-") {
             let bytes =
-                read(&dir, &name)?.ok_or_else(|| conflict("retention disappeared during read"))?;
+                read(&dir, &name)?.ok_or_else(|| transient("retention disappeared during read"))?;
             let lease: Lease =
                 serde_json::from_slice(&bytes).map_err(|e| conflict(e.to_string()))?;
             if lease.schema_version != 1
@@ -423,7 +442,7 @@ fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
             }
         } else if name.starts_with("disposal-") {
             let bytes =
-                read(&dir, &name)?.ok_or_else(|| conflict("disposal disappeared during read"))?;
+                read(&dir, &name)?.ok_or_else(|| transient("disposal disappeared during read"))?;
             if name != format!("disposal-{}.json", hash_bytes(&bytes)) {
                 return Err(conflict("disposal filename digest mismatch"));
             }
@@ -443,7 +462,7 @@ fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
             journals.push((hash_bytes(&bytes), journal));
         } else if name.starts_with("manifest-") {
             let bytes =
-                read(&dir, &name)?.ok_or_else(|| conflict("manifest disappeared during read"))?;
+                read(&dir, &name)?.ok_or_else(|| transient("manifest disappeared during read"))?;
             let value: Value =
                 serde_json::from_slice(&bytes).map_err(|e| conflict(e.to_string()))?;
             let artifacts = artifact_index(&value)?;
@@ -630,7 +649,7 @@ fn journal(writer: &ArtifactWriter<'_>, dir: &Path, value: &Disposal) -> Result<
 pub(crate) fn occupancy(dir: &Path) -> Result<u64, ToolError> {
     names(dir)?.into_iter().try_fold(0u64, |sum, name| {
         let bytes = read(dir, &name)?
-            .ok_or_else(|| conflict("evidence disappeared during occupancy measurement"))?;
+            .ok_or_else(|| transient("evidence disappeared during occupancy measurement"))?;
         sum.checked_add(bytes.len() as u64)
             .ok_or_else(|| conflict("evidence occupancy overflow"))
     })
@@ -807,4 +826,87 @@ pub(crate) fn cleaned(
             && journal.artifact.sha256 == sha256
             && journal.manifests.iter().any(|v| v == manifest_sha256)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_invalid(error: ToolError, retryable: bool) {
+        assert_eq!(error.code, "CF_EVIDENCE_LIFECYCLE_INVALID");
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(error.retryable, retryable);
+        let envelope = crate::envelope::failure("synthetic", "evidence_retention", error);
+        assert_eq!(envelope["error"]["retryable"], retryable);
+    }
+
+    #[test]
+    fn lifecycle_invalid_records_require_repair_not_unchanged_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceManager::open(root.path()).unwrap();
+        let dir = directory(&workspace).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let artifact = Artifact {
+            name: format!("evidence-{}.json", &hash_bytes(b"{}")[..12]),
+            sha256: hash_bytes(b"{}"),
+            bytes: 2,
+        };
+        for bytes in [
+            b"not json".to_vec(),
+            serde_json::to_vec(&json!({"schema_version":2,"repository":"foreign-root","artifacts":[artifact]})).unwrap(),
+            serde_json::to_vec(&json!({"schema_version":2,"repository":workspace.root(),"artifacts":[{"name":"../outside","sha256":"invalid","bytes":2}]})).unwrap(),
+        ] {
+            let name = format!("manifest-{}.json", &hash_bytes(&bytes)[..12]);
+            std::fs::write(dir.join(&name), bytes).unwrap();
+            assert_invalid(snapshot(&workspace).err().unwrap(), false);
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        let bytes = serde_json::to_vec(
+            &json!({"schema_version":2,"repository":workspace.root(),"artifacts":[artifact]}),
+        )
+        .unwrap();
+        let manifest = format!("manifest-{}.json", &hash_bytes(&bytes)[..12]);
+        let lease = lease(
+            &workspace,
+            Path::new(&manifest),
+            &bytes,
+            "2026-12-19T00:00:00Z".parse().unwrap(),
+            "2026-12-20T00:00:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        let (relative, rules) = lease_bytes(&lease).unwrap();
+        std::fs::write(workspace.root().join(relative), rules).unwrap();
+        assert_invalid(snapshot(&workspace).err().unwrap(), false);
+        std::fs::write(dir.join(&manifest), &bytes).unwrap();
+        assert!(snapshot(&workspace).is_ok());
+        std::fs::write(dir.join(manifest), b"changed digest").unwrap();
+        assert_invalid(snapshot(&workspace).err().unwrap(), false);
+    }
+
+    #[test]
+    fn lifecycle_transient_io_remains_retryable_without_global_conflict_change() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            assert_invalid(io_error(std::io::Error::from(kind)), true);
+        }
+        for kind in [
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::InvalidData,
+        ] {
+            assert_invalid(io_error(std::io::Error::from(kind)), false);
+        }
+        assert_invalid(transient("record disappeared during read"), true);
+        assert!(ToolError::new("CF_WORKSPACE_BUSY", ErrorKind::Conflict, "busy").retryable);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("linked.json"), b"{}").unwrap();
+        std::fs::hard_link(
+            root.path().join("linked.json"),
+            root.path().join("alias.json"),
+        )
+        .unwrap();
+        assert_invalid(read(root.path(), "linked.json").err().unwrap(), false);
+    }
 }
