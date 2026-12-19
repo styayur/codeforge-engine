@@ -490,10 +490,15 @@ impl VerificationPipeline {
         match command {
             None => DetailedVerificationCheck::skipped("no verifier configured"),
             Some(command) => {
-                let command_line = command.command_line();
+                let raw_command = command.command_line();
+                let mut redactor = codeforge_protocol::redaction::CredentialRedactor::from_command(
+                    &raw_command,
+                    &command.env,
+                );
+                let command_line = redactor.command(&raw_command);
                 match self.run_scoped_command(command).await {
                     Ok(result) if result.success() => {
-                        let summary = summarize_process(&result);
+                        let summary = summarize_process(&result, &mut redactor);
                         DetailedVerificationCheck {
                             status: VerificationStatus::Passed,
                             message: Some(summary),
@@ -504,7 +509,7 @@ impl VerificationPipeline {
                         }
                     }
                     Ok(result) => {
-                        let summary = summarize_process(&result);
+                        let summary = summarize_process(&result, &mut redactor);
                         DetailedVerificationCheck {
                             status: VerificationStatus::Failed,
                             message: Some(summary),
@@ -530,7 +535,7 @@ impl VerificationPipeline {
                             } else {
                                 VerificationStatus::Unavailable
                             },
-                            message: Some(error.to_string()),
+                            message: Some(redactor.text(&error.to_string())),
                             duration_ms: None,
                             command: Some(command_line),
                             exit_code: None,
@@ -767,16 +772,23 @@ fn kill_tree(pid: u32) -> std::io::Result<()> {
     }
 }
 
-fn summarize_process(result: &ProcessResult) -> String {
+fn summarize_process(
+    result: &ProcessResult,
+    redactor: &mut codeforge_protocol::redaction::CredentialRedactor,
+) -> String {
     let mut summary = if result.timed_out {
         "timed out".to_owned()
     } else {
         format!("exit code {}", result.exit_code.unwrap_or(-1))
     };
-    let details = if result.stderr.trim().is_empty() {
-        result.stdout.trim()
+    let stdout = redactor.text(&result.stdout);
+    let stderr = redactor.text(&result.stderr);
+    let details = if result.output_truncated {
+        "captured output omitted because it was truncated"
+    } else if stderr.trim().is_empty() {
+        stdout.trim()
     } else {
-        result.stderr.trim()
+        stderr.trim()
     };
     if !details.is_empty() {
         summary.push_str(": ");
@@ -806,6 +818,90 @@ mod tests {
             [PermissionLevel::Execute],
             [program],
         )
+    }
+
+    #[test]
+    #[ignore = "redaction subprocess fixture"]
+    fn redaction_process_helper() {
+        let value = std::env::var("API_KEY").expect("synthetic key");
+        println!("fixture stdout {value}");
+        eprintln!("fixture stderr {value}; exit explanation retained");
+    }
+
+    #[tokio::test]
+    async fn redaction_projects_real_streams_without_changing_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let spec = ScopedCommandSpec::new(
+            &executable,
+            [
+                "--exact",
+                "tests::redaction_process_helper",
+                "--ignored",
+                "--nocapture",
+            ],
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(dir.path(), &executable))
+        .env("API_KEY", "synthetic-verification-env-value");
+        let raw = VerificationPipeline
+            .run_scoped_command(spec.clone())
+            .await
+            .unwrap();
+        assert!(raw.success());
+        assert!(raw.stdout.contains("synthetic-verification-env-value"));
+        assert!(raw.stderr.contains("synthetic-verification-env-value"));
+        let detailed = VerificationPipeline.run_optional_detailed(Some(spec)).await;
+        assert_eq!(detailed.status, VerificationStatus::Passed);
+        assert_eq!(detailed.exit_code, Some(0));
+        let message = detailed.message.unwrap();
+        assert!(!message.contains("synthetic-verification-env-value"));
+        assert!(message.contains("[REDACTED]"));
+        assert!(message.contains("exit explanation retained"));
+        let denied = VerificationPipeline
+            .run_optional_detailed(Some(
+                ScopedCommandSpec::new("rustc", ["--version"], dir.path())
+                    .label("synthetic-denied-env-value")
+                    .env("GITHUB_TOKEN", "synthetic-denied-env-value"),
+            ))
+            .await;
+        assert_eq!(denied.reason.as_deref(), Some("denied"));
+        assert!(
+            !denied
+                .message
+                .unwrap()
+                .contains("synthetic-denied-env-value")
+        );
+    }
+
+    #[test]
+    fn redaction_precedes_summary_truncation_and_omits_partial_capture() {
+        let raw = format!(
+            "{} Bearer synthetic-secret-beyond-display-boundary",
+            "x".repeat(489)
+        );
+        let result = ProcessResult {
+            exit_code: Some(7),
+            stdout: raw,
+            stderr: String::new(),
+            elapsed: Duration::ZERO,
+            timed_out: false,
+            output_truncated: false,
+        };
+        let mut redactor = codeforge_protocol::redaction::CredentialRedactor::default();
+        let summary = summarize_process(&result, &mut redactor);
+        assert!(!summary.contains("synthetic-secret"));
+        assert!(summary.contains("exit code 7"));
+        let mut clipped = result;
+        clipped.stdout = "ghp_partial_secret".to_owned();
+        clipped.output_truncated = true;
+        let summary = summarize_process(&clipped, &mut redactor);
+        assert!(!summary.contains("ghp_partial"));
+        assert!(summary.contains("output truncated"));
     }
 
     #[test]

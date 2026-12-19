@@ -126,7 +126,7 @@ impl McpServer {
         cancellation: Option<codeforge_protocol::CancellationToken>,
         request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
-        match name {
+        let result = match name {
             "project_inspect" => self.project_inspect(arguments).await,
             "project_map" => self.project_map(arguments).await,
             "code_search" => self.code_search(arguments).await,
@@ -147,6 +147,44 @@ impl McpServer {
                 "CF_INVALID_TOOL",
                 format!("unknown tool {name}"),
             )),
+        };
+        let mut redactor =
+            codeforge_protocol::redaction::CredentialRedactor::from_arguments(arguments);
+        match result {
+            Ok((mut data, capability, mut warnings, truncated, mut evidence)) => {
+                // Exported artifact bytes are already projected before their hashes are computed.
+                if name != "evidence_export" && name != "evidence_retention" {
+                    redactor.value(&mut data);
+                }
+                if name == "verification_run" {
+                    let hash = hash_bytes(
+                        &serde_json::to_vec(&data)
+                            .map_err(|error| ToolError::internal(error.to_string()))?,
+                    );
+                    for item in &mut evidence {
+                        if item.kind == "verification" {
+                            item.hash = Some(hash.clone());
+                        }
+                    }
+                }
+                for warning in &mut warnings {
+                    warning.message = redactor.text(&warning.message);
+                }
+                if redactor.metadata()["replacements"].as_u64().unwrap() > 0 {
+                    warnings.push(Warning {
+                        code: "CF_OUTPUT_REDACTION_SCOPE".to_owned(),
+                        message: "credential output projection applied; structural paths, execution identities and raw transactions are unchanged; not all-secret detection".to_owned(),
+                    });
+                }
+                Ok((data, capability, warnings, truncated, evidence))
+            }
+            Err(mut error) => {
+                error.message = redactor.text(&error.message);
+                if let Some(details) = &mut error.details {
+                    redactor.value(details);
+                }
+                Err(error)
+            }
         }
     }
 
@@ -1116,14 +1154,7 @@ impl McpServer {
             ),
             Vec::new(),
             false,
-            vec![EvidenceItem::hashed(
-                "verification",
-                hash_bytes(
-                    serde_json::to_string(&result)
-                        .unwrap_or_default()
-                        .as_bytes(),
-                ),
-            )],
+            vec![EvidenceItem::new("verification")],
         ))
     }
 
@@ -1236,14 +1267,19 @@ impl McpServer {
                 .flatten()
                 .filter_map(|entry| entry["stage"].as_str())
                 .collect::<Vec<_>>();
+            let mut summary = json!({
+                "schema_version": 1,
+                "diagnostics_by_severity": { "hint": hint, "info": info, "warning": warning, "error": error },
+                "categories": categories,
+                "stages": { "resolved": correlation["resolved"], "missing": missing },
+                "privacy": "allow-listed fields plus bounded credential redaction; not all-secret detection",
+            });
+            let mut redactor =
+                codeforge_protocol::redaction::CredentialRedactor::from_arguments(arguments);
+            redactor.value(&mut summary);
+            summary["redaction"] = redactor.metadata();
             return Ok((
-                json!({"share_summary": {
-                    "schema_version": 1,
-                    "diagnostics_by_severity": { "hint": hint, "info": info, "warning": warning, "error": error },
-                    "categories": categories,
-                    "stages": { "resolved": correlation["resolved"], "missing": missing },
-                    "privacy": "fields omitted; no credential scan performed",
-                }}),
+                json!({"share_summary": summary}),
                 Capability::new("evidence", ["Summary only; no artifact integrity or trust claim"]),
                 vec![Warning {
                     code: "CF_EVIDENCE_SHARE_SCOPE".to_owned(),
@@ -1254,9 +1290,16 @@ impl McpServer {
             ));
         }
 
-        let artifacts = render_artifacts(&format, &root, &diagnostics).ok_or_else(|| {
-            ToolError::invalid_input("CF_EVIDENCE_FORMAT", "unknown export format")
-        })?;
+        let mut redactor =
+            codeforge_protocol::redaction::CredentialRedactor::from_arguments(arguments);
+        let mut correlation = correlation;
+        redactor.value(&mut correlation);
+        let mut categories = json!(categories);
+        redactor.value(&mut categories);
+        let artifacts =
+            render_artifacts(&format, &root, &diagnostics, &mut redactor).ok_or_else(|| {
+                ToolError::invalid_input("CF_EVIDENCE_FORMAT", "unknown export format")
+            })?;
 
         let environment = json!({
             "os": std::env::consts::OS,
@@ -1283,15 +1326,7 @@ impl McpServer {
                 .collect::<Vec<_>>(),
             "trusted_content_source": false,
         });
-        // Decision 6 of ADR-0010: `applied: false` with no pipeline connected must
-        // not be indistinguishable from "scanned and found nothing", so the scanned
-        // count is reported as zero rather than omitted.
-        let redaction = json!({
-            "applied": false,
-            "rules": [],
-            "scanned_bytes": 0,
-            "note": "no redaction pipeline is connected; artifact bytes are written as produced",
-        });
+        let redaction = redactor.metadata();
         let mut warnings = vec![
             Warning {
                 code: "CF_EVIDENCE_UNVERIFIED".to_owned(),
@@ -1299,10 +1334,8 @@ impl McpServer {
                     .to_owned(),
             },
             Warning {
-                code: "CF_EVIDENCE_UNREDACTED".to_owned(),
-                message:
-                    "no redaction pipeline is connected; exported bytes may carry workspace content"
-                        .to_owned(),
+                code: "CF_EVIDENCE_REDACTION_SCOPE".to_owned(),
+                message: "bounded credential redaction is applied; structural paths and unidentified secrets may remain; hashes are of the new output, not the raw source".to_owned(),
             },
         ];
 
@@ -2233,7 +2266,11 @@ fn render_artifacts(
     format: &str,
     root: &Path,
     diagnostics: &[Diagnostic],
+    redactor: &mut codeforge_protocol::redaction::CredentialRedactor,
 ) -> Option<Vec<(String, String)>> {
+    let mut projection = serde_json::to_value(diagnostics).ok()?;
+    redactor.value(&mut projection);
+    let diagnostics: Vec<Diagnostic> = serde_json::from_value(projection).ok()?;
     match format {
         "json" => Some(vec![(
             "evidence.json".to_owned(),
@@ -2250,11 +2287,11 @@ fn render_artifacts(
         )]),
         "sarif" => Some(vec![(
             "diagnostics.sarif".to_owned(),
-            serde_json::to_string_pretty(&diagnostics_to_sarif(diagnostics)).ok()?,
+            serde_json::to_string_pretty(&diagnostics_to_sarif(&diagnostics)).ok()?,
         )]),
         "markdown" => Some(vec![(
             "report.md".to_owned(),
-            render_markdown(root, diagnostics),
+            redactor.text(&render_markdown(root, &diagnostics)),
         )]),
         _ => None,
     }
@@ -2863,6 +2900,20 @@ mod tests {
             syntax["command"]
         );
         assert_eq!(data["plan_hash"], json!(plan_hash));
+        use sha2::{Digest, Sha256};
+        let output_hash = Sha256::digest(serde_json::to_vec(&data).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            evidence
+                .iter()
+                .find(|item| item.kind == "verification")
+                .unwrap()
+                .hash
+                .as_deref(),
+            Some(output_hash.as_str())
+        );
         assert!(
             evidence
                 .iter()
@@ -4588,10 +4639,134 @@ mod tests {
         );
     }
 
-    /// ADR-0010 decision 6: with no redaction pipeline connected the export says so,
-    /// and "scanned nothing" stays distinguishable from "scanned and found nothing".
+    #[test]
+    fn redaction_artifacts_project_before_serialization_and_hashing() {
+        use codeforge_protocol::{Confidence, DiagnosticCategory, Fix};
+        use sha2::{Digest, Sha256};
+        let mut diagnostic = Diagnostic::new(
+            "synthetic",
+            Language::Rust,
+            "SYNTHETIC",
+            Severity::Warning,
+            DiagnosticCategory::Security,
+            Confidence::High,
+            PathBuf::from("main.rs"),
+            SourceRange::new(0, 1, 1, 1, 1, 2).unwrap(),
+            "Authorization: Bearer synthetic-message",
+        );
+        diagnostic.explanation =
+            Some("password=\"synthetic explanation\"; explanation preserved".to_owned());
+        diagnostic.fixes.push(Fix::new(
+            "safe synthetic display",
+            vec![TextEdit {
+                range: diagnostic.range.clone(),
+                replacement: "api_key=\"synthetic replacement\"".to_owned(),
+                description: None,
+            }],
+            false,
+        ));
+        let root = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceManager::open(root.path()).unwrap();
+        let writer = workspace.lock_artifacts().unwrap();
+        for format in ["json", "sarif", "markdown"] {
+            let mut redactor = codeforge_protocol::redaction::CredentialRedactor::default();
+            let artifacts =
+                render_artifacts(format, root.path(), &[diagnostic.clone()], &mut redactor)
+                    .unwrap();
+            for (name, content) in artifacts {
+                assert!(!content.contains("synthetic-message"));
+                assert!(!content.contains("synthetic explanation"));
+                assert!(!content.contains("synthetic replacement"));
+                if format != "markdown" {
+                    let parsed: Value = serde_json::from_str(&content).unwrap();
+                    assert!(parsed.to_string().contains("[REDACTED]"));
+                    assert!(content.contains("explanation preserved"));
+                }
+                let digest = Sha256::digest(content.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let relative =
+                    Path::new(".codeforge/evidence").join(content_addressed_name(&name, &digest));
+                let written = writer
+                    .write_artifact(&relative, content.as_bytes())
+                    .unwrap();
+                assert_eq!(written.hash, digest);
+                assert_eq!(
+                    std::fs::read(written.path.absolute()).unwrap(),
+                    content.as_bytes()
+                );
+            }
+            assert!(redactor.metadata()["replacements"].as_u64().unwrap() > 0);
+        }
+        assert!(diagnostic.message.contains("synthetic-message"));
+        assert!(
+            diagnostic.fixes[0].edits[0]
+                .replacement
+                .contains("synthetic replacement")
+        );
+    }
+
     #[tokio::test]
-    async fn evidence_export_warns_when_unredacted() {
+    async fn redaction_plan_display_preserves_execution_identity_and_tool_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |secret: &str| {
+            format!(
+                "[commands.syntax]\nprogram = \"rustc\"\nargs = [\"--token={secret}\"]\ncwd = \".\"\n"
+            )
+        };
+        std::fs::write(
+            dir.path().join(".codeforge.toml"),
+            config("synthetic-first-token"),
+        )
+        .unwrap();
+        let server = McpServer::authorized_for(
+            dir.path(),
+            [PermissionLevel::Read, PermissionLevel::Execute],
+            ["rustc"],
+        );
+        let arguments = json!({"root":dir.path(),"full":false});
+        let (first, ..) = server
+            .handle_tool("verification_plan", &arguments)
+            .await
+            .unwrap();
+        assert!(!first.to_string().contains("synthetic-first-token"));
+        assert!(first.to_string().contains("[REDACTED]"));
+        std::fs::write(
+            dir.path().join(".codeforge.toml"),
+            config("synthetic-second-token"),
+        )
+        .unwrap();
+        let (second, ..) = server
+            .handle_tool("verification_plan", &arguments)
+            .await
+            .unwrap();
+        assert_ne!(first["plan_hash"], second["plan_hash"]);
+        let error = server
+            .handle_tool(
+                "verification_run",
+                &json!({"root":dir.path(),"full":false,"plan_hash":first["plan_hash"]}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "CF_VERIFY_PLAN_MISMATCH");
+        let error = server
+            .handle_tool("unknown Bearer synthetic-error-token", &json!({}))
+            .await
+            .unwrap_err();
+        assert!(!error.message.contains("synthetic-error-token"));
+        assert!(error.message.contains("unknown tool"));
+        let envelope = crate::envelope::failure(
+            "synthetic-request",
+            "unknown Bearer synthetic-error-token",
+            error,
+        );
+        assert!(!envelope.to_string().contains("synthetic-error-token"));
+        assert_eq!(envelope["error"]["code"], "CF_INVALID_TOOL");
+    }
+
+    #[tokio::test]
+    async fn evidence_export_reports_bounded_redaction() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
         let server = McpServer::new();
@@ -4602,13 +4777,10 @@ mod tests {
             )
             .await
             .expect("export");
-        assert_eq!(data["redaction"]["applied"], false);
-        assert_eq!(
-            data["redaction"]["scanned_bytes"], 0,
-            "zero scanned bytes must be stated, not omitted"
-        );
+        assert_eq!(data["redaction"]["applied"], true);
+        assert!(data["redaction"]["scanned_bytes"].as_u64().unwrap() > 0);
         assert!(
-            data["redaction"]["rules"]
+            !data["redaction"]["rules"]
                 .as_array()
                 .expect("rules")
                 .is_empty()
@@ -4616,8 +4788,7 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .any(|warning| warning.code == "CF_EVIDENCE_UNREDACTED"),
-            "an unredacted export must carry the warning"
+                .any(|warning| warning.code == "CF_EVIDENCE_REDACTION_SCOPE")
         );
     }
 

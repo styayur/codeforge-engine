@@ -167,11 +167,16 @@ pub fn success(
     })
 }
 
-pub fn failure(request_id: &str, tool: &str, error: ToolError) -> serde_json::Value {
+pub fn failure(request_id: &str, tool: &str, mut error: ToolError) -> serde_json::Value {
+    let mut redactor = codeforge_protocol::redaction::CredentialRedactor::default();
+    error.message = redactor.text(&error.message);
+    if let Some(details) = &mut error.details {
+        redactor.value(details);
+    }
     serde_json::json!({
         "schema_version": "1",
         "request_id": request_id,
-        "tool": tool,
+        "tool": redactor.text(tool),
         "ok": false,
         "error": error,
     })
