@@ -1,10 +1,12 @@
 # 执行状态（EXECUTION_STATE）
 
 > 本文件是施工期恢复点。每次阶段性提交后更新，不得依赖聊天记录作为唯一进度来源。
-> 收尾基线：main `213124f92cd260d89081e22bdfcff68acb5c6334`；施工分支 `genesis/rc5-post-release`。原 #89 历史保持不变。
+> 收尾基线：main `213124f92cd260d89081e22bdfcff68acb5c6334`；#104 分支 `genesis/rc5-post-release`；持久保留独立依赖分支 `genesis/g4-retention`。原 #89 历史保持不变。
 > 本地验证工具链：`cargo +stable-x86_64-pc-windows-gnu`（排除 `codeforge-desktop`；不作为 MSVC runner 证据）。
 
 ## 1. 当前状态
+
+- **G4 持久保留独立增量（依赖 #104）**：`genesis/g4-retention` 基于 #104 证据头 `49831a0`。path 导出可用 `Timestamp` 的绝对 `expires_at`，以清单完整摘要绑定不可变规则；无期限旧引用固定工件，不保存删除权限。`evidence_retention` 的 status 只读，cleanup 另须每次显式授权及宿主 Write，在与导出/apply/undo 同一锁下先追加持久意图、实际删除后追加完成，重启可重试。清理后旧引用保持 `cleaned`，恢复未完成前禁止同工件再发布；清单/规则/处置审计历史始终保留。真实 stdio 验收新增 6 场景（该测试二进制共 13 项）：重启及到期前/恰好/之后、共享/无期限引用、部分失败实际占用、删除成功但完成失败后新进程补记、篡改/缺失/链接/外根规则拒绝、回拨/冻结时钟，以及在飞导出持锁时另一进程清理拒绝、放行后保护有效新引用。Windows GNU 定向四包测试共 199/0/0 已通过（MCP 95、CLI/协议 84、workspace 20）；首轮旧取消测试仍断言 12 工具而失败，更新为开发期实际 13 后取消通过；严格 Clippy 首轮因新增同步返回类型复杂度失败，改为与其余工具一致的 async 接口后通过。最终固定源码再跑真实 stdio 13/0/0、严格 Clippy 与格式检查成功；本机 MCP SHA-256 `e8209f5b4c1a44175115966ccaf6c95970f2e0a9168994a2dd70e2a0f074d5a0`，不是正式 rc.5 或 MSVC runner 二进制，未用历史 SDK 探针给它背书。原生 CI 待观测。正式 rc.5 身份与 12 工具不变，这不是 SDK/真实 Agent 或整个 G4 的完成声明。规则先于清单的发布崩溃需人工确认、非协作路径竞态、断电目录持久性、跨 sink 清理、默认凭据脱敏、R-22 与签名仍未闭合。实现契约见 [EVIDENCE_MODEL §11](EVIDENCE_MODEL.md#11-g4-持久保留到期与可重试清理独立开发增量) 与 [PUBLIC_API](PUBLIC_API.md#mcp-持久证据保留依赖-104-的独立开发增量)。
 
 - **正式 rc.5：PASS**。标签对象 `24cbae8615b736d04a601099129edea055db7bf2` 指向 `213124f92cd260d89081e22bdfcff68acb5c6334`（#103 合并）。正式 run `50292938382` 四作业通过，包括发布和 Linux 公开下载执行；八项公开资产已独立回下载核验，Windows 公开 MCP 补跑 42/91/42。详情、指纹和 G1 历史归属见 [发行记录](../releases/v2.0.0-rc.5.md)与验收矩阵 §3.10–3.11。Latest 仍为 `v1.1.1`。
 - **签名与桌面复核**：公开 Windows NSIS、CLI 与 MCP 的 Authenticode 均为 `NotSigned`；公开 Linux MCP 查询 GitHub SLSA 证明返回 HTTP 404，未验证到证明，不将 SHA-256 当作签名。Ubuntu 24.04 WSL 可读取公开 DEB 的 `2.0.0-rc.5`/`amd64` 元数据；该环境缺 `libwebkit2gtk-4.1-0` 及 `libfuse2t64`。这不是安装、启动或交互测试；Windows 安装/升级/卸载、Linux 桌面运行与数据迁移仍未执行。

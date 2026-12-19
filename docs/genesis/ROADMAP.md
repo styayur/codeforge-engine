@@ -22,7 +22,7 @@
 | G1 | COMPLETED（限定） | 八条通过：Windows x64、Codex 0.174.0、`07dec52` Windows MSVC 演练归档；宿主 `turn/interrupt` 已验，其他客户端及键盘/控制台未验。正式归档的程序化复验单独记录。 |
 | G2 | PARTIALLY_COMPLETED | 项目结构、语法树、语法符号索引和导入/清单依赖已支持；不等于编译器/LSP 语义解析。 |
 | G3 | PARTIALLY_COMPLETED | 有预览、受控写入、事务历史及 CLI/核心撤销；MCP 无 undo，影响分析不是任意语义重构安全承诺。 |
-| G4 | PARTIALLY_COMPLETED | 有计划、细粒度验证结果、会话关联与可复核导出；保留与清理、脱敏、故障恢复和跨适配器判定仍需验收。 |
+| G4 | PARTIALLY_COMPLETED | 有计划、细粒度验证结果、会话关联与可复核导出；依赖 #104 的独立增量实现 path 工件的持久到期规则、按次授权清理、失败重启重试与共享引用保护，原生结果见 EXECUTION_STATE。默认凭据脱敏、跨 sink/适配器判定及所有崩溃恢复仍未闭合。 |
 | G5 | PARTIALLY_COMPLETED | CLI/MCP/fleet 等接口已存在；独立第三方 Engine SDK 示例、协商与隔离尚未据实验收。 |
 
 ## G0 — 架构重置

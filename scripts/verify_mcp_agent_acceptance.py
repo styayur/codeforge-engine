@@ -719,10 +719,10 @@ def main():
         listing = client.request("tools/list", {})
         names = [t.get("name") for t in listing.get("tools", [])]
         record["tools_listed"] = names
-        record["checks"]["tools_list_has_12"] = len(names) == 12
-        if len(names) != 12:
+        record["checks"]["tools_list_has_13"] = len(names) == 13
+        if len(names) != 13:
             passed = False
-            log("FAIL tools/list expected 12 tools, got %d" % len(names))
+            log("FAIL tools/list expected 13 tools, got %d" % len(names))
 
         # --- Condition 3: read-only chain ---------------------------------
         read_calls = {
