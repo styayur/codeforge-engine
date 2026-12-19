@@ -30,7 +30,7 @@ JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CL
 
 - `codeforge adapter discover --root <manifest-dir>`、`codeforge adapter describe --root <manifest-dir> <id>` 读取显式目录或一级子目录的 `adapter.json`，不启动进程。
 - `codeforge adapter register --catalog <catalog-dir> --workspace <workspace-dir> --manifest <file>` 将经过 v1 校验的清单写入已存在、由调用者管理且位于分析工作区之外的目录。ID 按 ASCII 大小写折叠后不得重复；注册不启动程序，也不存储任何授权。`discover`、`describe`、Windows `probe` 和 `diagnose` 可用 `--catalog` 代替 `--root`，执行仍须每次显式授权。
-- 注册需要目录所在文件系统支持硬链接，以完整文件发布且不覆盖现有条目；并发发现若遇到尚未移除的暂存硬链接会拒绝读取，可在注册结束后重试。若发布后清理失败或进程中断，可能残留 `.adapter-*.tmp`；应先确认没有注册进程正在使用，再处理残留。不要把目录交给不受信任的进程写入。
+- 注册需要目录所在文件系统支持硬链接，以完整文件发布且不覆盖现有条目；并发发现若遇到尚未移除的暂存硬链接会拒绝读取，可在注册结束后重试。发布完成但暂存清理失败会返回「published, but staging cleanup failed」，区别于「cannot publish adapter registration」，已发布条目保留。暂存名 `.adapter-<id>-<pid>.tmp` 记录发布进程；下一次 `register` 只回收「所有者已不存活、内容解析出同一 ID、且与 `registered-<id>.json` 是同一 inode（硬链接）」的暂存名；活跃所有者、无法证明归属或 ID 不符的暂存一律不动，留给操作者按其前提处理。不要把目录交给不受信任的进程写入。
 - Windows 上，`codeforge adapter probe --root <manifest-dir> <id> --grant-executable <absolute-local-exe>` 只启动操作者信任且明确指定的 `.exe`，校验 ID、v1 版本和 `diagnostics` 能力声明；不从清单取执行路径，不传工作区源码。
 - Windows 上，`codeforge adapter diagnose --root <manifest-dir> <id> --grant-executable <absolute-local-exe> --workspace <absolute-workspace> --grant-source-workspace <same-workspace> --file <relative-file>` 需要独立的程序与源工作区授权。仓库策略可进一步拒绝执行或读取；适配器须安装在工作区外。只有通过握手才发送单个 UTF-8 文件（最多 64 KiB），并在验证请求 ID、结果长度、诊断条数与 UTF-8 字节区间且进程成功退出后才输出结果。
 - 进程启动目录为受信任程序的安装目录，环境默认清空。诊断会话限时 2 秒，Ctrl+C 进入取消路径，超时或取消时只回收直接子进程，不返回部分结果。不是沙箱，适配器仍以调用者身份运行，诊断消息也是不可信数据；未验收物理 Ctrl+C、后代清理或非 Windows 执行。

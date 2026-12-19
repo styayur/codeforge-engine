@@ -204,10 +204,35 @@ fn registered_filename(id: &str) -> String {
     format!("{REGISTERED_PREFIX}{}.json", id.to_ascii_lowercase())
 }
 
+fn staging_filename(id: &str, owner: u32) -> String {
+    format!(".adapter-{id}-{owner}.tmp", id = id.to_ascii_lowercase())
+}
+
+fn staging_parts(name: &std::ffi::OsStr) -> Option<(String, u32)> {
+    let name = name.to_str()?;
+    let rest = name.strip_prefix(".adapter-")?;
+    let rest = rest.strip_suffix(".tmp")?;
+    let (id, owner) = rest.rsplit_once('-')?;
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let owner = owner.parse().ok()?;
+    Some((id.to_ascii_lowercase(), owner))
+}
+
 fn register(catalog: &Path, workspace: &Path, input: &Path) -> Result<Manifest> {
     let catalog = catalog_outside_workspace(catalog, workspace)?;
     let input = checked_path(input, false).context("cannot use registration manifest")?;
     let (manifest, bytes) = decode_manifest(open_catalog_manifest(&input)?, &input)?;
+    // A crash or injected failure can leave a staging name behind. Recover only
+    // the ones we can prove are another link to an entry this same catalog has
+    // already published; every other name is left for its owner.
+    recover_staging_residuals(&catalog)?;
     let filename = registered_filename(&manifest.id);
     for entry in fs::read_dir(&catalog)? {
         if entry?.file_name().eq_ignore_ascii_case(&filename) {
@@ -218,7 +243,7 @@ fn register(catalog: &Path, workspace: &Path, input: &Path) -> Result<Manifest> 
         }
     }
     let destination = catalog.join(filename);
-    let staging_path = catalog.join(format!(".adapter-{}.tmp", uuid::Uuid::new_v4()));
+    let staging_path = catalog.join(staging_filename(&manifest.id, std::process::id()));
     let mut staged = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -242,10 +267,181 @@ fn register(catalog: &Path, workspace: &Path, input: &Path) -> Result<Manifest> 
                 Err(error) => Err(error).context("cannot publish adapter registration"),
             }
         });
-    let cleanup = fs::remove_file(&staging_path);
+    if published.is_ok() {
+        pause_after_publish_for_test()?;
+    }
+    let cleanup = if published.is_ok() && fail_staging_cleanup_for_test() {
+        Err(std::io::Error::other("injected staging cleanup failure"))
+    } else {
+        fs::remove_file(&staging_path)
+    };
     published?;
     cleanup.context("adapter registration published, but staging cleanup failed")?;
     Ok(manifest)
+}
+
+/// The hard link publishes a complete file atomically, but the staging name is
+/// not removed in the same instant. A reader meeting the entry in that window
+/// must refuse it (the entry has two links) rather than trust a half JSON or
+/// report a false success. Test builds can hold the window open on a file-based
+/// rendezvous; release builds never wait.
+fn pause_after_publish_for_test() -> Result<()> {
+    #[cfg(debug_assertions)]
+    if let Some(gate) = std::env::var_os("CODEFORGE_ADAPTER_TEST_PAUSE_AFTER_HARDLINK") {
+        let gate = PathBuf::from(gate);
+        let paused = gate.with_extension("paused");
+        fs::write(&paused, b"").context("cannot signal registration pause")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !gate.exists() {
+            if std::time::Instant::now() >= deadline {
+                let _ = fs::remove_file(&paused);
+                bail!("adapter registration pause timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = fs::remove_file(&paused);
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn fail_staging_cleanup_for_test() -> bool {
+    std::env::var_os("CODEFORGE_ADAPTER_TEST_FAIL_STAGING_CLEANUP").is_some()
+}
+
+#[cfg(not(debug_assertions))]
+fn fail_staging_cleanup_for_test() -> bool {
+    false
+}
+
+/// Remove staging names that are provably the same file as a published entry.
+///
+/// A name is only ever removed when (a) its owner process is gone, (b) it and
+/// the matching `registered-<id>.json` are both regular unlinked files, (c) the
+/// staging content decodes to the same validated ID the filename names, and
+/// (d) both paths resolve to one inode. Anything else — including an active
+/// owner or a name we cannot attribute — is left in place for a human.
+fn recover_staging_residuals(catalog: &Path) -> Result<()> {
+    for entry in fs::read_dir(catalog)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((id, owner)) = staging_parts(&name) else {
+            continue;
+        };
+        if process_alive(owner) {
+            continue;
+        }
+        let staging = entry.path();
+        let destination = catalog.join(registered_filename(&id));
+        let attributable = (|| -> Result<bool> {
+            let (manifest, _) = decode_manifest(read_unlinked_file(&staging)?, &staging)?;
+            if manifest.id.to_ascii_lowercase() != id {
+                return Ok(false);
+            }
+            let (registered, _) = decode_manifest(read_unlinked_file(&destination)?, &destination)?;
+            if registered.id.to_ascii_lowercase() != id {
+                return Ok(false);
+            }
+            same_file(&staging, &destination)
+        })();
+        let Ok(true) = attributable else {
+            continue;
+        };
+        // The published entry is the source of truth and survives; drop only
+        // the extra link this same run left behind.
+        fs::remove_file(&staging).with_context(|| {
+            format!("adapter staging recovery failed after ownership check: {staging:?}")
+        })?;
+    }
+    Ok(())
+}
+
+fn same_file(one: &Path, two: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let one = one.canonicalize()?;
+        let two = two.canonicalize()?;
+        let one = fs::metadata(one)?;
+        let two = fs::metadata(two)?;
+        Ok(one.dev() == two.dev() && one.ino() == two.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct ByHandleInfo {
+            attrs: u32,
+            create_lo: u32,
+            create_hi: u32,
+            access_lo: u32,
+            access_hi: u32,
+            write_lo: u32,
+            write_hi: u32,
+            volume: u32,
+            size_high: u32,
+            size_low: u32,
+            links: u32,
+            index_high: u32,
+            index_low: u32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(handle: RawHandle, info: *mut ByHandleInfo) -> i32;
+        }
+
+        fn identity(path: &Path) -> Result<Option<(u32, u64)>> {
+            let file = read_unlinked_file(path)?;
+            let mut info = ByHandleInfo::default();
+            // SAFETY: the handle is live and the buffer matches the OS struct.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return Ok(None);
+            }
+            let index = ((info.index_high as u64) << 32) | info.index_low as u64;
+            Ok(Some((info.volume, index)))
+        }
+
+        Ok(matches!(
+            (identity(one)?, identity(two)?),
+            (Some(a), Some(b)) if a == b
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (one, two);
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 {
+        return false;
+    }
+    let _ = unsafe { CloseHandle(handle) };
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    fs::metadata(format!("/proc/{pid}")).is_ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_alive(_pid: u32) -> bool {
+    // Unknown platform: assume the owner may still be running so recovery never
+    // deletes anything on its own.
+    true
 }
 
 fn discover_catalog(catalog: &Path) -> Result<BTreeMap<String, Manifest>> {
@@ -332,6 +528,26 @@ fn is_link(meta: &Metadata) -> bool {
 }
 
 fn open_catalog_manifest(path: &Path) -> Result<File> {
+    let file = read_unlinked_file(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() != 1 {
+            bail!("adapter manifest must be an unlinked regular file: {path:?}");
+        }
+    }
+    #[cfg(windows)]
+    if windows_link_count(&file)? != 1 {
+        bail!("adapter manifest must be an unlinked regular file: {path:?}");
+    }
+    Ok(file)
+}
+
+/// Opens a manifest path while refusing symlinks/reparse points and verifying
+/// the opened handle still names the same regular file. Link count is not
+/// asserted here: recovery must be able to read an entry that momentarily has
+/// two links, and the strict callers add that check themselves.
+fn read_unlinked_file(path: &Path) -> Result<File> {
     let before = fs::symlink_metadata(path)?;
     if is_link(&before) || !before.is_file() {
         bail!("adapter manifest must be an unlinked regular file: {path:?}");
@@ -352,13 +568,9 @@ fn open_catalog_manifest(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) || opened.nlink() != 1 {
+        if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
             bail!("adapter manifest must be an unlinked regular file: {path:?}");
         }
-    }
-    #[cfg(windows)]
-    if windows_link_count(&file)? != 1 {
-        bail!("adapter manifest must be an unlinked regular file: {path:?}");
     }
     Ok(file)
 }

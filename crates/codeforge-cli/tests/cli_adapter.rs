@@ -283,6 +283,190 @@ fn concurrent_registrations_have_one_winner_even_with_different_case() {
     );
 }
 
+fn staging_entries(catalog: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(catalog)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".adapter-") && name.ends_with(".tmp"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn registration_publish_window_makes_discovery_refuse_then_recover() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let catalog = tempfile::tempdir().unwrap();
+    let input = workspace.path().join("adapter.json");
+    let metadata = manifest(workspace.path(), Path::new("does-not-exist.exe"));
+    let published = catalog.path().join("registered-fixture.json");
+    let gate = catalog.path().join("release");
+    let paused = catalog.path().join("release.paused");
+
+    let child = registration(workspace.path(), catalog.path(), &input)
+        .env("CODEFORGE_ADAPTER_TEST_PAUSE_AFTER_HARDLINK", &gate)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !paused.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "registration never reached its pause point"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The entry is complete (one link to the fully written staging) but still
+    // momentarily has two links. A reader must refuse it, not report success.
+    assert_eq!(
+        fs::read(&published).unwrap(),
+        metadata.to_string().as_bytes()
+    );
+    refused(
+        catalog_command(workspace.path(), catalog.path(), "discover")
+            .output()
+            .unwrap(),
+        "unlinked regular file",
+    );
+    fs::write(&gate, b"go").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(json_output(output), metadata);
+    assert_eq!(
+        json_output(
+            catalog_command(workspace.path(), catalog.path(), "discover")
+                .output()
+                .unwrap()
+        ),
+        json!([metadata])
+    );
+    assert!(staging_entries(catalog.path()).is_empty());
+}
+
+#[test]
+fn registration_cleanup_failure_keeps_entry_and_recovers_with_verified_ownership() {
+    let workspace = tempfile::tempdir().unwrap();
+    let catalog = tempfile::tempdir().unwrap();
+    let write_manifest = |path: &Path, id: &str, name: &str| -> Value {
+        let metadata = json!({
+            "manifest_version": 1,
+            "id": id,
+            "name": name,
+            "capabilities": ["diagnostics"],
+            "executable": "never-run.exe",
+        });
+        fs::write(path, metadata.to_string()).unwrap();
+        metadata
+    };
+    let one = workspace.path().join("one.json");
+    let two = workspace.path().join("two.json");
+    let adapter_one = write_manifest(&one, "one", "Adapter one");
+    let adapter_two = write_manifest(&two, "two", "Adapter two");
+
+    let failure = registration(workspace.path(), catalog.path(), &one)
+        .env("CODEFORGE_ADAPTER_TEST_FAIL_STAGING_CLEANUP", "1")
+        .output()
+        .unwrap();
+    let failure_stderr = String::from_utf8_lossy(&failure.stderr).into_owned();
+    refused(failure, "published, but staging cleanup failed");
+    assert!(!failure_stderr.contains("cannot publish adapter registration"));
+    assert_eq!(
+        fs::read(catalog.path().join("registered-one.json")).unwrap(),
+        adapter_one.to_string().as_bytes()
+    );
+    assert_eq!(staging_entries(catalog.path()).len(), 1);
+
+    // The next registration proves its ownership first: only the staging name
+    // that is the same inode as an already published, same-ID entry is removed.
+    assert_eq!(
+        json_output(
+            registration(workspace.path(), catalog.path(), &two)
+                .output()
+                .unwrap()
+        ),
+        adapter_two
+    );
+    assert!(staging_entries(catalog.path()).is_empty());
+    assert_eq!(
+        fs::read(catalog.path().join("registered-one.json")).unwrap(),
+        adapter_one.to_string().as_bytes()
+    );
+    assert_eq!(
+        fs::read(catalog.path().join("registered-two.json")).unwrap(),
+        adapter_two.to_string().as_bytes()
+    );
+    assert_eq!(
+        json_output(
+            catalog_command(workspace.path(), catalog.path(), "discover")
+                .output()
+                .unwrap()
+        ),
+        json!([adapter_one, adapter_two])
+    );
+}
+
+#[test]
+fn registration_recovery_leaves_unattributable_and_live_staging_untouched() {
+    let workspace = tempfile::tempdir().unwrap();
+    let catalog = tempfile::tempdir().unwrap();
+    let ghost = json!({
+        "manifest_version": 1,
+        "id": "ghost",
+        "name": "Ghost",
+        "capabilities": ["diagnostics"],
+        "executable": "never-run.exe",
+    });
+    let alive = json!({
+        "manifest_version": 1,
+        "id": "alive",
+        "name": "Alive",
+        "capabilities": ["diagnostics"],
+        "executable": "never-run.exe",
+    });
+    let dead = catalog
+        .path()
+        .join(format!(".adapter-ghost-{}.tmp", 999999999u32));
+    let live = catalog
+        .path()
+        .join(format!(".adapter-alive-{}.tmp", std::process::id()));
+    fs::write(&dead, ghost.to_string()).unwrap();
+    fs::write(&live, alive.to_string()).unwrap();
+
+    let input = workspace.path().join("two.json");
+    let metadata = json!({
+        "manifest_version": 1,
+        "id": "two",
+        "name": "Adapter two",
+        "capabilities": ["diagnostics"],
+        "executable": "never-run.exe",
+    });
+    fs::write(&input, metadata.to_string()).unwrap();
+    assert_eq!(
+        json_output(
+            registration(workspace.path(), catalog.path(), &input)
+                .output()
+                .unwrap()
+        ),
+        metadata
+    );
+
+    // No registered entry matches the ghost staging, and the live staging's
+    // owner is still running: neither may be reclaimed by filename alone.
+    assert!(dead.exists());
+    assert!(live.exists());
+    assert_eq!(
+        json_output(
+            catalog_command(workspace.path(), catalog.path(), "discover")
+                .output()
+                .unwrap()
+        ),
+        json!([metadata])
+    );
+}
+
 #[cfg(windows)]
 fn build_fixture(executable: &Path) {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
