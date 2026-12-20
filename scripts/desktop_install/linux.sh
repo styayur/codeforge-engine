@@ -56,11 +56,12 @@ wait_for() {
 }
 
 window_present() { xdotool search --name "^${title}\$" >/dev/null 2>&1; }
+test_picker_closed() { ! xdotool search --onlyvisible --name '^Open repository$' >/dev/null 2>&1; }
 app_alive() { kill -0 "$app_pid" 2>/dev/null; }
 
 launch() {
   local label=$1; shift
-  "$@" > "$out/app-$label.log" 2>&1 &
+  env -u GH_TOKEN "$@" > "$out/app-$label.log" 2>&1 &
   app_pid=$!
   if ! wait_for 90 window_present; then
     echo "no '$title' window for $label (alive: $(app_alive && echo yes || echo no))" >&2
@@ -75,6 +76,19 @@ launch() {
   [ "$colors" -gt 64 ] || { echo "$label frame looks blank ($colors colours)" >&2; exit 1; }
   step --arg label "$label" --argjson colors "$colors" --argjson data "$( [ -d "$HOME/.local/share/$identifier" ] && echo true || echo false )" \
     '{step:"launch", label:$label, window_mapped:true, alive_after_8s:true, screenshot_unique_colours:$colors, webview_data_dir_exists:$data}'
+  if [ "$label" = deb-to ]; then
+    local win width picker
+    win=$(xdotool search --onlyvisible --name "^${title}\$" | head -1)
+    width=$(xdotool getwindowgeometry --shell "$win" | awk -F= '/^WIDTH=/ {print $2}')
+    xdotool windowfocus "$win" mousemove --window "$win" "$((width - 95))" 28 click 1
+    wait_for 20 xdotool search --onlyvisible --name '^Open repository$'
+    picker=$(xdotool search --onlyvisible --name '^Open repository$' | head -1)
+    import -display "$DISPLAY" -window root "$out/repository-picker.png"
+    xdotool windowfocus "$picker" key Escape
+    wait_for 15 test_picker_closed
+    app_alive && window_present || exit 1
+    step '{step:"interaction",action:"open native repository picker and cancel"}'
+  fi
   kill "$app_pid"
   wait "$app_pid" 2>/dev/null || true
   app_pid=
@@ -82,8 +96,20 @@ launch() {
 
 package_binary() { dpkg -L "$1" | grep -E '^/usr/bin/' | head -n1; }
 
+[[ "$from_tag" =~ ^v[0-9][0-9A-Za-z.-]+$ && "$to_tag" =~ ^v[0-9][0-9A-Za-z.-]+$ ]]
 download "$from_tag"
-download "$to_tag"
+if [ -n "${4:-}" ]; then
+  mkdir -p "$work/$to_tag"
+  for ext in deb AppImage; do
+    files=("$4/$ext/"*_amd64."$ext")
+    [ "${#files[@]}" = 1 ] && [ -f "${files[0]}" ] || exit 1
+    cp "${files[0]}" "$work/$to_tag/"
+    step --arg name "$(basename "${files[0]}")" --arg sha "$(sha256sum "${files[0]}" | cut -d' ' -f1)" \
+      '{step:"internal_build",asset:$name,sha256:$sha}'
+  done
+else
+  download "$to_tag"
+fi
 
 export DISPLAY=:99
 Xvfb "$DISPLAY" -screen 0 1600x1000x24 >/dev/null 2>&1 &
@@ -103,6 +129,8 @@ mkdir -p "$data_dir"
 echo 'kept across upgrade' > "$data_dir/upgrade-sentinel.txt"
 
 sudo apt-get install -y "$new_deb"
+test "$(dpkg-query -W -f='${Version}' "$package")" = "$(dpkg-deb -f "$new_deb" Version)"
+grep -Fxq 'kept across upgrade' "$data_dir/upgrade-sentinel.txt"
 step --arg version "$(dpkg-query -W -f='${Version}' "$package")" --argjson kept "$( [ -f "$data_dir/upgrade-sentinel.txt" ] && echo true || echo false )" \
   '{step:"deb_upgrade", installed_version:$version, sentinel_kept:$kept}'
 launch deb-to "$(package_binary "$package")"
@@ -119,6 +147,7 @@ appimage=$(ls "$work/$to_tag"/*_amd64.AppImage)
 chmod +x "$appimage"
 launch appimage-to "$appimage"
 
+[ -z "${4:-}" ] || exit 0  # Internal bundles have no release identity.
 for asset in "$new_deb" "$appimage"; do
   set +e
   result=$(gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY" 2>&1)

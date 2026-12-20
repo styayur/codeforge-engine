@@ -1,5 +1,7 @@
 # CodeForge Engine
 
+[Genesis 联合开发版的接口、迁移与验收边界](docs/genesis/INTEGRATION.md)
+
 在本地检查仓库、预览修改，并记录各项验证结果。命令行和桌面应用共用 Rust 核心，内置分析可离线运行。
 
 [下载 v1.1.1](https://github.com/styayur/codeforge-engine/releases/tag/v1.1.1) · [使用指南](docs/README.md) · [English](README.md)

@@ -1,5 +1,7 @@
 # CodeForge Engine
 
+[Unreleased Genesis changes and compatibility notes (中文)](docs/genesis/INTEGRATION.md)
+
 Inspect a repository locally, preview changes and record which checks passed.
 The CLI and desktop app share the same Rust core. Built-in analysis works offline.
 

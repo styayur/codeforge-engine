@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Support MCP 2026-07-28 discovery and per-request metadata alongside legacy stdio. Keep read-only defaults. Add explicit evidence retention status and authorized cleanup.
+- Apply credential filtering to outbound reports, CLI, desktop and MCP views. Reacquire verification plans after restart. Treat displayed diffs as previews only.
+- Exercise adapter v1 on Windows and Linux with separate program and source grants. Close workspaces and discard stale previews. Preserve native Windows paths for I/O.
+- Add draft read-back, payload inventory and provenance verification to the release workflow. [Integration notes and limits](docs/genesis/INTEGRATION.md) describe the pending gates.
+
 ## v2.0.0-rc.5 - Prerelease
 
 > Not a stable release or completion of Genesis. See the [rc.5 release notes](docs/releases/v2.0.0-rc.5.md) for the Timestamp migration and verification scope.

@@ -1,6 +1,6 @@
 # Genesis 对主线 Rust 调用方的兼容说明
 
-非时间接口的兼容基线为 8e4cc1c；本次时间迁移集成基线为 main `0bd1b37`，候选分支 `genesis/timestamp-migration`。原 plugin、scheduler、禁用的 AI 提供者及对应协议类型保留，清单发现不会启动插件。Genesis 2.0 下一候选（rc.5 准备，尚未切版）明确将公共时间类型改为 `codeforge_protocol::Timestamp`，不承诺 Chrono 全 API 源码兼容；已发布 v1.1.1 和 rc.4 资产不变。
+非时间接口的兼容基线为 8e4cc1c；本次时间迁移集成基线为 main `0bd1b37`，候选分支 `genesis/timestamp-migration`。原 plugin、scheduler、禁用的 AI 提供者及对应协议类型保留，清单发现不会启动插件。已发布的 Genesis rc.5 明确将公共时间类型改为 `codeforge_protocol::Timestamp`，不承诺 Chrono 全 API 源码兼容；已发布 v1.1.1 和 rc.4 资产不变。
 
 | 原入口 | 新能力与边界 |
 |---|---|
@@ -29,16 +29,16 @@ JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CL
 [Adapter v1 JSON Schema](../../crates/codeforge-protocol/adapter-v1.schema.json) 与 `codeforge_protocol::adapter_v1` 定义清单和 UTF-8 JSON 行握手，适配器程序不需要链接任何 CodeForge crate。
 
 - `codeforge adapter discover --root <manifest-dir>`、`codeforge adapter describe --root <manifest-dir> <id>` 读取显式目录或一级子目录的 `adapter.json`，不启动进程。
-- `codeforge adapter register --catalog <catalog-dir> --workspace <workspace-dir> --manifest <file>` 将经过 v1 校验的清单写入已存在、由调用者管理且位于分析工作区之外的目录。ID 按 ASCII 大小写折叠后不得重复；注册不启动程序，也不存储任何授权。`discover`、`describe`、Windows `probe` 和 `diagnose` 可用 `--catalog` 代替 `--root`，执行仍须每次显式授权。
+- `codeforge adapter register --catalog <catalog-dir> --workspace <workspace-dir> --manifest <file>` 将经过 v1 校验的清单写入已存在、由调用者管理且位于分析工作区之外的目录。ID 按 ASCII 大小写折叠后不得重复；注册不启动程序，也不存储任何授权。`discover`、`describe`、`probe` 和 `diagnose` 可用 `--catalog` 代替 `--root`，执行仍须每次显式授权。
 - 注册需要目录所在文件系统支持硬链接，以完整文件发布且不覆盖现有条目；并发发现若遇到尚未移除的暂存硬链接会拒绝读取，可在注册结束后重试。发布完成但暂存清理失败会返回「published, but staging cleanup failed」，区别于「cannot publish adapter registration」，已发布条目保留。暂存名 `.adapter-<id>-<pid>.tmp` 记录发布进程；下一次 `register` 只回收「所有者已不存活、内容解析出同一 ID、且与 `registered-<id>.json` 是同一 inode（硬链接）」的暂存名；活跃所有者、无法证明归属或 ID 不符的暂存一律不动，留给操作者按其前提处理。不要把目录交给不受信任的进程写入。
-- Windows 上，`codeforge adapter probe --root <manifest-dir> <id> --grant-executable <absolute-local-exe>` 只启动操作者信任且明确指定的 `.exe`，校验 ID、v1 版本和 `diagnostics` 能力声明；不从清单取执行路径，不传工作区源码。
-- Windows 上，`codeforge adapter diagnose --root <manifest-dir> <id> --grant-executable <absolute-local-exe> --workspace <absolute-workspace> --grant-source-workspace <same-workspace> --file <relative-file>` 需要独立的程序与源工作区授权。仓库策略可进一步拒绝执行或读取；适配器须安装在工作区外。只有通过握手才发送单个 UTF-8 文件（最多 64 KiB），并在验证请求 ID、结果长度、诊断条数与 UTF-8 字节区间且进程成功退出后才输出结果。
-- 进程启动目录为受信任程序的安装目录，环境默认清空。诊断会话限时 2 秒，Ctrl+C 进入取消路径，超时或取消时只回收直接子进程，不返回部分结果。不是沙箱，适配器仍以调用者身份运行，诊断消息也是不可信数据；未验收物理 Ctrl+C、后代清理或非 Windows 执行。
-- 独立示例 [`examples/adapters/todo-markers`](../../examples/adapters/todo-markers) 是自带空 `[workspace]`、仅用 std、不链接任何 CodeForge crate 的第三方适配器，报告 `TODO`/`FIXME` 字节区间。`crates/codeforge-cli/tests/cli_adapter_example.rs` 用宿主侧 `adapter_v1` 类型直接校验其握手、乱序转义帧、32 条上限、`unsupported_source` 与错误 hello 拒绝；在任意平台经真实 CLI 注册并由新进程从 catalog 重新发现；在 Windows 经真实 CLI 验证无授权拒绝、显式授权 probe/diagnose、仓库策略拒绝、成功后不留授权且无存活进程。超时与取消仍只由既有 fixture 覆盖，示例未做故障注入；注册不等于授权，发现不等于执行，进程分离不是沙箱。
+- Windows 和 Linux 上，`codeforge adapter probe --root <manifest-dir> <id> --grant-executable <absolute-local-exe>` 只启动操作者信任且明确指定的本机可执行文件（Windows 为 `.exe`），校验 ID、v1 版本和 `diagnostics` 能力声明；不从清单取执行路径，不传工作区源码。
+- Windows 和 Linux 上，`codeforge adapter diagnose --root <manifest-dir> <id> --grant-executable <absolute-local-exe> --workspace <absolute-workspace> --grant-source-workspace <same-workspace> --file <relative-file>` 需要独立的程序与源工作区授权。仓库策略可进一步拒绝执行或读取；适配器须安装在工作区外。只有通过握手才发送单个 UTF-8 文件（最多 64 KiB），并在验证请求 ID、结果长度、诊断条数与 UTF-8 字节区间且进程成功退出后才输出结果。
+- 进程启动目录为受信任程序的安装目录，环境默认清空。诊断会话限时 2 秒，Ctrl+C 进入取消路径，失败不返回部分结果。Windows 用 Job Object，Linux 用进程组回收后代。Windows 启动与加入 Job 之间存在窗口，主动脱离组的进程不在保证内。只运行可信程序，独立进程不提供文件、网络或身份隔离。
+- [独立构建与授权示例](../../examples/adapters/todo-markers/README.md) 说明 v1 约束。宿主回归见 `cli_adapter_example.rs`，异常进程使用独立测试夹具。
 
-## MCP 持久证据保留（依赖 #104 的独立开发增量）
+## MCP 持久证据保留与协议选择
 
-正式 rc.5 仍有 12 工具；此开发分支的 legacy `2024-11-05` stdio 增加第 13 个 `evidence_retention`，未增加现代协议支持或 SDK 依赖。
+rc.5 发行包仍为 12 工具的旧版服务端。当前源码同时支持 `2024-11-05` 和 `2026-07-28` stdio，两者共享 13 个工具、同一权限和证据逻辑。参见 [ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md) 与[迁移说明](INTEGRATION.md)。
 
 - `evidence_export` 的 path bundle 可选 `expires_at`：严格 RFC3339 的绝对未来时刻，使用 `Timestamp`。不适用于 inline 或 share。清单 schema 2 不改，响应增加 `retention`（无规则时 null；否则含 `relative_path`、`expires_at`）。规则绑定清单完整摘要，不保存删除授权。
 - `evidence_retention {root, action:"status"}` 需要 Read，返回 `observed_at`、`clock_moved_backwards`、`occupied_bytes` 与独立的引用/工件状态，不写磁盘、不恢复会话关联，也不是隔离快照。
@@ -59,5 +59,5 @@ JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CL
 - 新 JSON/SARIF 工件在结构化诊断投影之后序列化，Markdown 同样经过扫描；内容寻址、工件 SHA-256、bundle hash 与清单摘要均绑定实际写出的脱敏后字节。清单仍为 schema 2，`redaction.applied:true` 表示执行了投影，`replacements` 另报替换次数，`scanned_bytes` 为累计访问的 UTF-8 文本字节（可含重复投影），不是原始文件覆盖率。
 - share 仍先裁减为允许字段，再真实扫描输出，并报告 `redaction`；字段裁减本身不是脱敏。没有命中不等于没有秘密，路径/ID、未知格式、编码/拆分/混淆或已截断的源片段、原始输入与日志等不受全部秘密识别承诺；错误输出也不构成传输层所有日志的覆盖声明。
 - 识别器还会遮蔽自定义 `*_secret` 字段与 `--*-secret` argv、嵌套数值凭据及其 JSON 转义回显，并覆盖含转义引号或未闭合引号的赋值值。fleet 格式化器失败消息在成功判定之后，以该次命令 argv 投影 stderr 再写入运行摘要。
-- 以下本地出口不在此投影内，属于明确限制：fleet `EvidenceWriter` 的 report/SARIF/patch.diff/工具快照（patch 须保持可应用）、CLI 顶层 `error:` 与 `--json` 输出、Desktop IPC 返回与错误文本、benchmark/doctor 版本探测首行。它们面向本机操作者，转发前须自行处理。
-- 不重新扫描或静默改写旧证据、事务、规则或完整性摘要，历史未脱敏内容仍需操作者按原授权边界处理。该单元独立于 #104，不改变正式 rc.5 的 12 项工具或发布资产，不代表签名、真实 Agent 使用新增清理工具或整个 G4/G5/Genesis/Stable 完成。
+- 联合开发版在 CLI 文本、错误、结构化结果和诊断日志，桌面 IPC 返回，Fleet 报告、SARIF、展示 diff、快照，以及 benchmark/doctor 版本探测中也应用输出投影。截断的版本输出不参与展示。`patch.diff` 可能含遮罩，禁止把展示副本当成原始可应用补丁。私有事务仍保存回滚所需内容。
+- 旧记录经上述展示出口读取时会投影。直接访问旧文件、第三方日志、结构路径和标识符仍可能暴露敏感信息。历史字节和摘要不改，外发前重新生成 share 并检查内容。授权范围与剩余风险见[联合开发版说明](INTEGRATION.md)。

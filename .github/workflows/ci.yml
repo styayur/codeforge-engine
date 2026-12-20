@@ -23,7 +23,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
 
       - name: Check release metadata
-        run: python scripts/check_release_metadata.py
+        run: |
+          python scripts/check_release_metadata.py
+          python scripts/test_release_assets.py
 
       - name: Check auto-merge eligibility with controlled inputs
         run: python scripts/test_native_automerge.py

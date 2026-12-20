@@ -56,7 +56,8 @@ pub fn modern(request: &Request, id: &Value) -> Result<bool, Value> {
             id.clone(),
             -32022,
             "Unsupported protocol version",
-            Some(json!({"supported":SUPPORTED,"requested":version})),
+            Some(json!({"supported":SUPPORTED,
+                "requested":codeforge_protocol::redaction::display_text(version)})),
         ));
     }
     if !meta[CAPS].is_object()

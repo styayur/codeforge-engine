@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Linux system dependencies
         run: |
@@ -65,17 +66,17 @@ jobs:
             python: python
             cli_path: target/release/codeforge.exe
             mcp_path: target/release/codeforge-mcp.exe
-            tauri_args: ""
           - name: linux-x64
             os: ubuntu-22.04
             platform: linux
             python: python3
             cli_path: target/release/codeforge
             mcp_path: target/release/codeforge-mcp
-            tauri_args: "--bundles appimage,deb"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
 
+        with:
+          persist-credentials: false
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
@@ -126,14 +127,37 @@ jobs:
         working-directory: apps/desktop
         run: pnpm typecheck
 
-      - name: Build release bundles
+      - name: Build Linux release bundles
+        if: runner.os == 'Linux'
         working-directory: apps/desktop
-        # Windows prerelease tags use NSIS: the WiX msi bundler
-        # (tauri-bundler windows/msi) rejects an alphanumeric pre-release
-        # identifier like vX.Y.Z-rc.N. Stable tags keep msi + nsis; Linux is
-        # unchanged. Interpolated via a GitHub expression so it is shell-agnostic
-        # (Windows defaults to PowerShell, where a bash env var would not expand).
-        run: pnpm tauri build ${{ matrix.platform == 'windows' && (contains(env.RELEASE_TAG, '-') && '--bundles nsis' || '--bundles msi,nsis') || matrix.tauri_args }}
+        run: pnpm tauri build --bundles appimage,deb
+
+      - name: Build Windows release bundles
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        shell: pwsh
+        env:
+          SIGNER: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+          TSA_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          # WiX rejects alphanumeric prerelease identifiers. Stable ships both installers.
+          $bundles = if ($env:RELEASE_TAG.Contains('-')) { 'nsis' } else { 'msi,nsis' }
+          $options = @('tauri', 'build', '--bundles', $bundles)
+          if ($env:SIGNER -or $env:TSA_URL) {
+            if ($env:SIGNER -notmatch '^[a-fA-F0-9]{40}$' -or $env:TSA_URL -notmatch '^https://\S+$') {
+              throw 'Signing requires a provisioned certificate thumbprint and HTTPS timestamp URL'
+            }
+            $config = @{ bundle = @{ windows = @{
+              certificateThumbprint = $env:SIGNER
+              digestAlgorithm = 'sha256'
+              timestampUrl = $env:TSA_URL
+              tsp = $true
+            } } }
+            $config | ConvertTo-Json -Depth 5 | Set-Content signing.json -Encoding utf8NoBOM
+            $options += @('--config', 'signing.json')
+          }
+          pnpm @options
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Normalize and package release assets
         shell: bash
@@ -145,6 +169,20 @@ jobs:
             --mcp ${{ matrix.mcp_path }} \
             --bundle-dir target/release/bundle \
             --output artifacts
+
+      - name: Record Authenticode and enforce the configured identity
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGNER: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+        run: |
+          foreach ($installer in (Get-ChildItem artifacts -File | Where-Object { $_.Extension -in '.exe', '.msi' })) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+            Write-Output "$($installer.Name) Authenticode $($sig.Status)"
+            if ($env:SIGNER -and ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $env:SIGNER -or -not $sig.TimeStamperCertificate)) {
+              throw 'Configured signing or timestamp validation failed'
+            }
+          }
 
       # ADR-0011 decision 4: verify the bytes that ship, not the build directory.
       # The archive is unpacked and the acceptance harness is pointed at the

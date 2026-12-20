@@ -129,3 +129,17 @@
 | 原始帧：带 modern `_meta`、跳过 `server/discover` 直接 `tools/list`/`tools/call` | 两者均返回结果、无版本错误，`isError:false` | 规格允许的「以 legacy 语义处理时代歧义方法」；**不是** modern 互操作 |
 
 边界：这是 SDK 驱动的程序化探针，不是新的自主 Agent 会话；仅本机 Windows，未探测 Linux 二进制；Modern × Dual-era 不适用（本仓没有 dual-era 服务端）；Streamable HTTP 未实现故未测；最后一行同时观测到「未 `initialize` 即可服务工具」，仍只是观测，不升格为契约（见上文未验证第三条）。实现 dual-era 仍是需单独授权、单独提交与测试的工作单元，不进入 rc.5。
+
+## 联合开发版增补（覆盖此前的旧版服务端决策）
+
+已发行 rc.5 保持原状。联合源码以 [2026-07-28 版本规则](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)、[基础消息](https://modelcontextprotocol.io/specification/2026-07-28/basic)和[工具契约](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)为现代 stdio 目标。仅提供本地工具能力。当前 Genesis 无需联网，暂不开放 Streamable HTTP、远程身份映射或网络监听。
+
+现代请求逐条附带版本和客户端能力。探测可选，返回两代版本和工具能力。示例为单行 JSON-RPC。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+现代调用不需要 `initialize`。`protocol.rs` 检查元数据，版本不支持返回 `-32022` 及支持版本，元数据或参数无效返回 `-32602`。注册表只校验本项目静态工具模式实际使用的约束，拓展模式须同步扩展校验和负例。成功结果带 `_meta` 中的 `io.modelcontextprotocol/serverInfo`，工具返回结构化内容和兼容文本。旧客户端继续 `initialize`、`notifications/initialized`、列举及调用。无现代元数据的普通旧版请求保持兼容，现代握手不改变后续请求授权。两条路径共享执行器。
+
+官方 Rust `rmcp = 3.16.0` 的独立锁文件探针覆盖 Initialize、Discover 和 Auto。它在两个原生归档检查中以 `--require-dual-era` 运行。生产保留当前有界输入、取消和账本逻辑，避免把独立 SDK 依赖和运行时迁移绑到 Rust 1.90 工作区。对新协议版本单独评审，不追随草案。

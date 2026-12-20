@@ -1,0 +1,57 @@
+"""Exercise release-set checks without issuing a tag or network request."""
+import contextlib
+import io
+from pathlib import Path
+import tempfile
+import unittest
+
+import checksum_release_assets as assets
+
+
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.manifest = self.root / "checksums.txt"
+
+    def test_inventory_and_readback(self):
+        for name in ("codeforge.zip", "source.json", "sbom.spdx.json"):
+            (self.root / name).write_bytes(name.encode())
+        with contextlib.redirect_stdout(io.StringIO()):
+            assets.generate(self.root)
+            assets.verify(self.manifest, self.root)
+        with self.assertRaises(SystemExit):
+            assets.generate(self.root)
+        (self.root / "unexpected").touch()
+        with self.assertRaises(SystemExit):
+            assets.verify(self.manifest, self.root)
+        (self.root / "unexpected").unlink()
+        (self.root / "source.json").write_bytes(b"different")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            assets.verify(self.manifest, self.root)
+        (self.root / "source.json").unlink()
+        with self.assertRaises(SystemExit):
+            assets.verify(self.manifest, self.root)
+
+    def test_rejects_invalid_manifest(self):
+        prefix = "a" * 64 + "  "
+        for bad in ("", "00  file", prefix + "../out", prefix + "checksums.txt",
+                    prefix + "file\\n" + prefix + "file", prefix + "file name"):
+            self.manifest.write_text(bad, encoding="utf-8")
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                assets.parse_checksums(self.manifest)
+
+    def test_stable_requires_both_windows_installers(self):
+        for name in ("codeforge-cli-v2.0.0-x86_64-pc-windows-msvc.zip",
+                     "codeforge-mcp-v2.0.0-x86_64-pc-windows-msvc.zip",
+                     "CodeForge.Engine_2.0.0_x64-setup.exe"):
+            (self.root / name).touch()
+        with self.assertRaises(SystemExit):
+            assets.validate_prerelease(self.root, "v2.0.0", "windows")
+        (self.root / "CodeForge.Engine_2.0.0_x64_en-US.msi").touch()
+        assets.validate_prerelease(self.root, "v2.0.0", "windows")
+
+
+if __name__ == "__main__":
+    unittest.main()

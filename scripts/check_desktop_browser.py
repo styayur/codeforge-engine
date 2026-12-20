@@ -20,6 +20,8 @@ window.__TAURI_INTERNALS__={invoke:async(command,args)=>{
  switch(command){
   case 'plugin:dialog|open':return 'C:/fixture';
   case 'open_workspace':return workspace;
+  case 'list_history':return [];
+  case 'close_workspace':return null;
   case 'get_workspace':return workspace;
   case 'run_review':return {diagnostics:[diagnostic],files_analyzed:1,languages:['typescript'],engines_used:['synthetic'],duration_ms:1};
   case 'preview_fix':return {preview_id:'preview',diagnostic,patch:{id:'patch',transformation_ids:[],files:[],additions:1,deletions:1},files:[{path:'src/fixture.ts',before:'var value = 1;\n',after:'let value = 1;\n'}]};
@@ -84,13 +86,24 @@ def main():
             page.screenshot(path=str(output / 'settings.png'), full_page=True)
             page.locator('.nav-item').filter(has_text='Review').click()
             expect(page.locator('.monaco-diff-editor')).to_be_visible(timeout=30000)
+            page.get_by_role('button', name='Close', exact=True).press('Enter')
+            expect(page.locator('.repo-path')).to_contain_text('No repository open')
+            expect(page.locator('.monaco-diff-editor')).to_have_count(0)
+            page.get_by_role('button', name='Open Repository', exact=True).first.click()
+            expect(page.get_by_role('heading', name='Synthetic workspace', exact=True)).to_be_visible()
+            page.locator('.nav-item').filter(has_text='Review').click()
+            expect(page.get_by_role('button', name='Apply fix', exact=True)).to_have_count(0)
             qa = page.evaluate('window.__qa')
+            assert [c['command'] for c in qa['calls'] if c['command'] in
+                    ('open_workspace', 'list_history', 'close_workspace')] == [
+                        'open_workspace', 'list_history', 'close_workspace',
+                        'open_workspace', 'list_history']
             assert not qa['unknown'], qa['unknown']
             assert not qa['csp'], qa['csp']
             assert not any(c['command'] in ['apply_fix', 'undo_fix', 'run_verification'] for c in qa['calls'])
             assert not blocked, blocked
             assert not errors, errors
-            evidence = dict(ok=True, checks=['actual built React rendering', 'synthetic open/review/preview IPC', 'local TypeScript source editor and side-by-side diff', 'unchanged desktop CSP', 'no attempted CDN or remote request', 'theme switch', 'zero page errors'], errors=errors, blocked=blocked, csp_violations=qa['csp'], limits=['Synthetic IPC; no actual native source analysis, patch application, verification process or user file access.'])
+            evidence = dict(ok=True, checks=['actual built React rendering', 'synthetic open/review/preview IPC', 'local TypeScript source editor and side-by-side diff', 'unchanged desktop CSP', 'no attempted CDN or remote request', 'theme switch', 'keyboard close and reopen without stale preview', 'zero page errors'], errors=errors, blocked=blocked, csp_violations=qa['csp'], limits=['Synthetic IPC; no actual native source analysis, patch application, verification process or user file access.'])
             (output / 'report.json').write_text(json.dumps(evidence, indent=2) + '\n', encoding='utf-8')
             browser.close()
     finally:

@@ -66,3 +66,59 @@ jobs:
           name: desktop-install-linux
           path: desktop-install-linux
           if-no-files-found: error
+
+  candidate:
+    if: github.event_name == 'pull_request'
+    name: Internal desktop upgrade on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare GTK and X11
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev xvfb x11-utils xdotool imagemagick libfuse2t64 jq
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 12
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v8.0.2
+        with:
+          node-version: 22
+      - name: Build uniquely versioned internal bundles without a tag
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          version="$(node -p 'require("./package.json").version')"
+          if [[ $version == *-* ]]; then version="$version.dev.$GITHUB_RUN_NUMBER"; else version="$version-dev.$GITHUB_RUN_NUMBER"; fi
+          echo "INTERNAL_VERSION=v$version" >> "$GITHUB_ENV"
+          printf '{"version":"%s"}\n' "$version" > internal-version.json
+          pnpm tauri build --config internal-version.json --bundles ${{ runner.os == 'Windows' && 'nsis' || 'deb,appimage' }}
+      - name: Upgrade installed prerelease with internal NSIS
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/desktop_install/windows.ps1 -FromTag $env:TO_TAG -ToTag $env:INTERNAL_VERSION -CandidateDir target/release/bundle/nsis -OutDir desktop-internal
+      - name: Upgrade installed prerelease with internal DEB and launch AppImage
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/desktop_install/linux.sh "$TO_TAG" "$INTERNAL_VERSION" desktop-internal target/release/bundle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: desktop-internal-${{ matrix.os }}
+          path: desktop-internal
+          if-no-files-found: error

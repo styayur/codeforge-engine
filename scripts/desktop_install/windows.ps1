@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory)] [string] $FromTag,
     [Parameter(Mandatory)] [string] $ToTag,
+    [string] $CandidateDir,
     [Parameter(Mandatory)] [string] $OutDir
 )
 $ErrorActionPreference = 'Stop'
@@ -103,6 +104,13 @@ function Wait-Until([scriptblock] $Condition, [int] $Seconds, [string] $What) {
 
 function Get-Installer([string] $Tag) {
     $dir = Join-Path $Work $Tag
+    if ($CandidateDir -and $Tag -eq $ToTag) {
+        $items = @(Get-ChildItem -LiteralPath $CandidateDir -Filter '*_x64-setup.exe' -File)
+        if ($items.Count -ne 1) { throw 'expected exactly one internal installer' }
+        $item = $items[0]
+        Step 'internal_build' @{ version = $Tag; sha256 = (Get-FileHash -Algorithm SHA256 $item.FullName).Hash; authenticode = "$( (Get-AuthenticodeSignature $item.FullName).Status )" }
+        return $item.FullName
+    }
     gh release download $Tag --repo $env:GITHUB_REPOSITORY --pattern '*_x64-setup.exe' --pattern 'checksums.txt' --dir $dir --clobber
     if ($LASTEXITCODE -ne 0) { throw "download $Tag failed" }
     $setup = Get-ChildItem $dir -Filter '*_x64-setup.exe' | Select-Object -First 1
@@ -220,6 +228,7 @@ function Get-TreeDigest([string] $Path) {
 try {
     $fromSetup = Get-Installer $FromTag
     $toSetup = Get-Installer $ToTag
+    $env:GH_TOKEN = $null
 
     $old = Install-Silently $fromSetup $FromTag
     $app = Start-App $old 'from'
@@ -235,14 +244,20 @@ try {
     Step 'upgrade' @{ from = $FromTag; to = $ToTag; same_install_dir = ($old.Dir -eq $new.Dir); uninstall_entries = $entries.Count; sentinel_kept = (Test-Path $sentinel) }
     if ($entries.Count -ne 1) { throw "expected one uninstall entry after upgrade, found $($entries.Count)" }
 
-    $fixture = Join-Path $Work 'cf-desktop-fixture'
+    if (-not (Test-Path -LiteralPath $sentinel)) { throw 'upgrade lost user data' }
+    $fixture = Join-Path $Work 'cf-desktop-fixture-示例'
     New-Item -ItemType Directory -Force -Path (Join-Path $fixture 'src') | Out-Null
     Set-Content -Path (Join-Path $fixture 'Cargo.toml') -Value "[package]`nname = `"cf-desktop-fixture`"`nversion = `"0.1.0`"`nedition = `"2021`"`n"
     Set-Content -Path (Join-Path $fixture 'src\lib.rs') -Value "pub fn add(a: i32, b: i32) -> i32 {`n    a + b`n}`n"
     $before = Get-TreeDigest $fixture
     $app = Start-App $new 'to'
     Open-Repository $app $fixture
+    if ($CandidateDir) {
+        $null = Wait-Until { Find-Named $app.Root $fixture } 30 'display path without verbatim prefix'
+        Step 'path_display' @{ conventional_path = $true }
+    }
     Stop-App $app
+    if ((Get-TreeDigest $fixture) -ne $before) { throw 'open modified fixture' }
     Step 'workspace' @{ fixture_tree_unchanged_by_open = ((Get-TreeDigest $fixture) -eq $before) }
 
     $process = Start-Process -FilePath $new.Uninstaller -ArgumentList '/S' -PassThru -Wait

@@ -16,6 +16,22 @@ use serde::Serialize;
 
 mod adapter;
 
+// tracing-subscriber formats an entire event into one buffer before writing.
+// Keep ordinary command output separate so JSON is always projected structurally.
+struct DiagnosticWriter;
+
+impl std::io::Write for DiagnosticWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let projected = display_text(&String::from_utf8_lossy(buf));
+        std::io::stderr().write_all(projected.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
 macro_rules! display_line {
     ($($arg:tt)*) => {
         println!("{}", display_text(&format!($($arg)*)))
@@ -419,7 +435,8 @@ async fn main() -> ExitCode {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
-        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_writer(|| DiagnosticWriter)
         .init();
 
     let cli = match Cli::try_parse() {

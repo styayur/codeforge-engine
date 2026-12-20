@@ -399,6 +399,24 @@ mod tests {
     }
 
     #[test]
+    fn credential_projection_applies_before_persisting_fleet_reports() {
+        let temp = tempfile::tempdir().unwrap();
+        let writer = EvidenceWriter::new(temp.path().join("reports"));
+        let mut source = input("run-1", temp.path());
+        source.before_snapshot.note = "token=synthetic-fleet-value".into();
+        let report = writer.write(source).unwrap();
+        for path in [
+            report.report_json,
+            report.report_markdown,
+            report.before_json,
+        ] {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.contains("[REDACTED]"));
+            assert!(!text.contains("synthetic-fleet-value"));
+        }
+    }
+
+    #[test]
     fn writes_complete_evidence_bundle() {
         let temp = tempfile::tempdir().expect("tempdir");
         let writer = EvidenceWriter::new(temp.path().join("reports"));

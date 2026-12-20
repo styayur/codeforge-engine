@@ -142,14 +142,9 @@ async fn version_of(pipeline: &VerificationPipeline, executable: &Path) -> Optio
         ))
         .await
         .ok()?;
-    result.success().then(|| {
-        result
-            .stdout
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
+    (result.success() && !result.output_truncated).then(|| {
+        let text = codeforge_protocol::redaction::display_text(&result.stdout);
+        text.lines().next().unwrap_or_default().trim().to_owned()
     })
 }
 
