@@ -86,12 +86,13 @@ impl ReportTarget<'_> {
                 "report changed since review".to_owned(),
             ));
         }
-        writer.write_artifact(
+        writer.write_if_unchanged(
             &self
                 .path
                 .relative()
                 .expect("report has a relative name")
                 .to_pathbuf(),
+            self.original.as_deref(),
             bytes,
         )?;
         Ok(())

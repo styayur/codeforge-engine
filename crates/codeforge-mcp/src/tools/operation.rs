@@ -185,6 +185,7 @@ impl Operation {
         let tx = self.transactions(root)?;
         let mut facts = BTreeMap::new();
         let mut edited = BTreeMap::new();
+        let mut owners = BTreeMap::new();
         for t in &tx {
             if t.receipt_pending || matches!(t.status, "pending" | "undoing") {
                 return Err(conflict(format!(
@@ -198,6 +199,7 @@ impl Operation {
                     let path = change["path"]
                         .as_str()
                         .ok_or_else(|| journal_error("invalid transaction file"))?;
+                    owners.insert(path, &t.transaction_id);
                     edited.insert(
                         path,
                         change["after_hash"]
@@ -212,8 +214,21 @@ impl Operation {
             reject_links(root, &file).is_ok()
                 && fs::read(file).is_ok_and(|v| hash_bytes(&v) == *hash)
         });
+        let covered: Vec<_> = tx
+            .iter()
+            .filter(|t| {
+                intact
+                    && t.status == "committed"
+                    && t.changes.iter().all(|c| {
+                        c["path"]
+                            .as_str()
+                            .is_some_and(|p| owners.get(p).copied() == Some(&t.transaction_id))
+                    })
+            })
+            .map(|t| &t.transaction_id)
+            .collect();
         Ok(
-            json!({"source_hash":source_hash(root,&tx)?,"transactions":facts,"postimages_match":intact}),
+            json!({"source_hash":source_hash(root,&tx)?,"transactions":facts,"postimages_match":intact,"covered_transactions":covered}),
         )
     }
 
@@ -567,10 +582,19 @@ pub(super) async fn execute_copy(
                 return Ok((result, vec![json!({}); 8]));
             }
             let item = item.map_err(journal_error)?;
-            if matches!(
-                item.file_name().to_str(),
-                Some(".git" | ".codeforge" | "target" | "dist" | ".vite" | "__pycache__")
-            ) {
+            let name = item.file_name();
+            let package_file = dir
+                .strip_prefix(root)
+                .map_err(journal_error)?
+                .iter()
+                .any(|part| part == "node_modules");
+            if matches!(name.to_str(), Some(".git" | ".codeforge"))
+                || (!package_file
+                    && matches!(
+                        name.to_str(),
+                        Some("target" | "dist" | ".vite" | "__pycache__")
+                    ))
+            {
                 continue;
             }
             let path = item.path();

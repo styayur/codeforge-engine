@@ -2080,6 +2080,17 @@ async fn explicit_operations_survive_restart_and_never_lend_results() {
         assert_eq!(payload(&session.call(tool, args, meta).await)["ok"], false);
     }
     assert!(!root.join(".codeforge").exists());
+    let config = root.join(".codeforge.toml");
+    let original = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        original.replace("timeout_secs = 30", "timeout_secs = 31"),
+    )
+    .unwrap();
+    let mismatch = payload(&session.call("verification_run", run(&a, hash), None).await);
+    assert_eq!(mismatch["error"]["code"], "CF_VERIFY_PLAN_MISMATCH");
+    std::fs::write(config, original).unwrap();
+    assert!(!root.join(".codeforge").exists());
     let pre = session
         .call_ok("verification_run", run(&a, hash), None)
         .await;
@@ -2148,6 +2159,28 @@ async fn explicit_operations_survive_restart_and_never_lend_results() {
     );
     assert!(stale["correlation"]["verification"].is_null());
     assert_eq!(stale["correlation"]["executions"][2]["current"], false);
+    // The restarted session must issue a fresh plan before running it.
+    let refreshed = session.call_ok("verification_plan", plan(&a), None).await;
+    let hash = &refreshed["plan_hash"];
+    let latest = session
+        .call_ok("verification_run", run(&a, hash), None)
+        .await;
+    let claim = |tx: &Value| json!({"root":root,"operation_id":a,"correlation":{"transaction_id":tx,"plan_hash":hash}});
+    assert_eq!(
+        payload(
+            &session
+                .call("evidence_export", claim(&committed["transaction_id"]), None)
+                .await
+        )["ok"],
+        false
+    );
+    let bound = session
+        .call_ok("evidence_export", claim(&second["transaction_id"]), None)
+        .await;
+    assert_eq!(
+        bound["correlation"]["verification"]["execution_id"],
+        latest["execution_id"]
+    );
     let tx = second["transaction_id"].as_str().unwrap();
     let manager = codeforge_transform::TransactionManager::new(root).unwrap();
     manager.undo(tx).unwrap();
@@ -2175,22 +2208,22 @@ async fn explicit_operations_survive_restart_and_never_lend_results() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "run"))
         .collect();
     receipts.sort();
-    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts.len(), 4);
     let mut false_pair = export(&a);
     false_pair["correlation"] = json!({"preview_id":p,"transaction_id":tx});
     assert_eq!(
         payload(&session.call("evidence_export", false_pair, None).await)["ok"],
         false
     );
-    let tail = std::fs::read(&receipts[2]).unwrap();
-    std::fs::remove_file(&receipts[2]).unwrap();
+    let tail = std::fs::read(&receipts[3]).unwrap();
+    std::fs::remove_file(&receipts[3]).unwrap();
     let incomplete = session.call_ok("evidence_export", export(&a), None).await;
     assert_eq!(
-        incomplete["correlation"]["executions"][2]["receipt"],
+        incomplete["correlation"]["executions"][3]["receipt"],
         "unconfirmed"
     );
     assert!(incomplete["correlation"]["verification"].is_null());
-    std::fs::write(&receipts[2], tail).unwrap();
+    std::fs::write(&receipts[3], tail).unwrap();
     let original = std::fs::read(&receipts[1]).unwrap();
     let mut altered: Value = serde_json::from_slice(&original).unwrap();
     altered["summary"]["passed"] = json!(99);
@@ -2265,4 +2298,31 @@ async fn operation_cancellation_has_a_durable_non_passing_receipt() {
             .contains(&json!("TestVerified"))
     );
     restarted.close_input().await;
+}
+
+#[tokio::test]
+async fn built_in_syntax_is_selected_without_a_configured_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+    let mut session = Session::spawn(root).await;
+    session.initialize().await;
+    let plan = session
+        .call_ok(
+            "verification_plan",
+            json!({"root":root,"start_operation":true,"full":false}),
+            None,
+        )
+        .await;
+    assert_eq!(plan["slots"][0]["selected"], true);
+    assert!(
+        plan["slots"][0]["rationale"]
+            .as_str()
+            .unwrap()
+            .contains("built-in")
+    );
+    let run=session.call_ok("verification_run",json!({"root":root,"operation_id":plan["operation_id"],"full":false,"plan_hash":plan["plan_hash"]}),None).await;
+    assert_eq!(run["results"][0]["status"], "passed");
+    assert_eq!(plan["slots"][0]["id"], run["results"][0]["id"]);
+    session.close_input().await;
 }

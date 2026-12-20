@@ -418,7 +418,7 @@ pub(crate) fn publish(
 ) -> Result<(), ToolError> {
     check_publication(dir, relative, bytes)?;
     writer
-        .write_artifact(relative, bytes)
+        .publish_immutable(relative, bytes)
         .map_err(workspace_error)?;
     Ok(())
 }

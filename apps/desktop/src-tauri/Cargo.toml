@@ -28,5 +28,4 @@ tauri-plugin-dialog.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-tauri = { workspace = true, features = ["test"] }
 tempfile.workspace = true

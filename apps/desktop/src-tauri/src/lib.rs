@@ -25,6 +25,27 @@ struct DesktopState {
     previews: Mutex<HashMap<String, codeforge_transform::PreparedChange>>,
 }
 
+/// Borrow the same application state in the IPC adapter and in headless
+/// handler tests. Tauri still resolves it from the invoking webview.
+#[derive(Clone)]
+struct CommandState<'a>(&'a DesktopState);
+
+impl std::ops::Deref for CommandState<'_> {
+    type Target = DesktopState;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl<'a, R: tauri::Runtime> tauri::ipc::CommandArg<'a, R> for CommandState<'a> {
+    fn from_command(
+        command: tauri::ipc::CommandItem<'a, R>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        State::<'a, DesktopState>::from_command(command).map(|managed| Self(managed.inner()))
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct WorkspaceResponse {
     summary: WorkspaceSummary,
@@ -49,7 +70,7 @@ struct FixPreviewResponse {
 #[tauri::command]
 async fn open_workspace(
     path: PathBuf,
-    state: State<'_, DesktopState>,
+    state: CommandState<'_>,
 ) -> Result<serde_json::Value, String> {
     let engine = tokio::task::spawn_blocking(move || CodeForgeEngine::open(path))
         .await
@@ -66,7 +87,7 @@ async fn open_workspace(
 }
 
 #[tauri::command]
-async fn close_workspace(state: State<'_, DesktopState>) -> Result<(), String> {
+async fn close_workspace(state: CommandState<'_>) -> Result<(), String> {
     let mut current = state.engine.write().await;
     state.previews.lock().await.clear();
     *current = None;
@@ -74,7 +95,7 @@ async fn close_workspace(state: State<'_, DesktopState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn cancel_verification(state: State<'_, DesktopState>) -> Result<(), String> {
+async fn cancel_verification(state: CommandState<'_>) -> Result<(), String> {
     if let Some(token) = state.verification.lock().await.as_ref() {
         token.cancel();
     }
@@ -82,7 +103,7 @@ async fn cancel_verification(state: State<'_, DesktopState>) -> Result<(), Strin
 }
 
 #[tauri::command]
-async fn get_workspace(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+async fn get_workspace(state: CommandState<'_>) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     present(WorkspaceResponse {
         summary: engine.summary(),
@@ -94,7 +115,7 @@ async fn get_workspace(state: State<'_, DesktopState>) -> Result<serde_json::Val
 async fn run_review(
     changed_only: bool,
     include_external: bool,
-    state: State<'_, DesktopState>,
+    state: CommandState<'_>,
 ) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     engine
@@ -112,7 +133,7 @@ async fn run_review(
 async fn preview_fix(
     diagnostic_id: String,
     fix_index: usize,
-    state: State<'_, DesktopState>,
+    state: CommandState<'_>,
 ) -> Result<serde_json::Value, String> {
     let current = state.engine.read().await;
     let engine = current.as_ref().ok_or("Open a repository first")?;
@@ -150,7 +171,7 @@ async fn preview_fix(
 async fn apply_fix(
     preview_id: String,
     force: bool,
-    state: State<'_, DesktopState>,
+    state: CommandState<'_>,
 ) -> Result<serde_json::Value, String> {
     let current = state.engine.read().await;
     let engine = current.as_ref().ok_or("Open a repository first")?;
@@ -173,7 +194,7 @@ async fn apply_fix(
 }
 
 #[tauri::command]
-async fn undo_fix(transaction_id: String, state: State<'_, DesktopState>) -> Result<(), String> {
+async fn undo_fix(transaction_id: String, state: CommandState<'_>) -> Result<(), String> {
     let engine = current_engine(&state).await?;
     engine
         .undo(&transaction_id)
@@ -181,7 +202,7 @@ async fn undo_fix(transaction_id: String, state: State<'_, DesktopState>) -> Res
 }
 
 #[tauri::command]
-async fn list_history(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+async fn list_history(state: CommandState<'_>) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     engine
         .history()
@@ -192,7 +213,7 @@ async fn list_history(state: State<'_, DesktopState>) -> Result<serde_json::Valu
 #[tauri::command]
 async fn run_verification(
     full: bool,
-    state: State<'_, DesktopState>,
+    state: CommandState<'_>,
 ) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     let token = CancellationToken::new();
@@ -211,7 +232,7 @@ async fn run_verification(
 }
 
 #[tauri::command]
-async fn run_optimization(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+async fn run_optimization(state: CommandState<'_>) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     engine
         .optimize()
@@ -223,7 +244,7 @@ async fn run_optimization(state: State<'_, DesktopState>) -> Result<serde_json::
 #[tauri::command]
 async fn run_benchmark(
     samples: usize,
-    state: State<'_, DesktopState>,
+    state: CommandState<'_>,
 ) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     engine
@@ -276,7 +297,7 @@ async fn save_finding_disposition(
     diagnostic: Diagnostic,
     disposition: FindingDisposition,
     reason: Option<String>,
-    state: State<'_, DesktopState>,
+    state: CommandState<'_>,
 ) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     let target = engine
@@ -300,7 +321,7 @@ async fn save_finding_disposition(
     present(entry)
 }
 
-async fn current_engine(state: &State<'_, DesktopState>) -> Result<Arc<CodeForgeEngine>, String> {
+async fn current_engine(state: &CommandState<'_>) -> Result<Arc<CodeForgeEngine>, String> {
     state
         .engine
         .read()

@@ -27,8 +27,8 @@ Ergondesu 是 CodeForge Engine 的延续。仓库 ID 保持 `1400085574`。改�
 
 1. 在 `project_inspect`、`change_preview` 或 `verification_plan` 的原参数中加入 `"start_operation":true`。保存返回的 `data.operation_id`。后续检查、预览、计划以及 `change_apply`、`verification_run`、`evidence_export` 使用同一规范工作区和该 `operation_id`。每次请求仍有独立的响应和取消 ID。不要同时指定宿主关联元数据或再次要求新建。
 2. 核对预览，再用同一工作项的 `preview_id` 申请写入。每次单独验证权限。工作项与计划最多缓存 64 项，闲置 30 分钟失效，未提交的预览最多保留 5 分钟。准备阶段只在内存中保存。重启后重新获取计划和未提交预览。应用响应丢失可重试原句柄，对已提交事务返回原标识和 `replayed`。撤销后不能复用原预览再次应用。
-3. 执行时须有 Execute、程序授权和写回执所需的 Write。传回本会话签发的 `plan_hash` 并保持 `full` 一致。命令在 `.codeforge/verify-*` 临时副本中运行，工作目录随副本迁移，使用相对工程路径。拒绝链接、联接点、非常规文件和超过 2 GiB 的副本。副本包括本地 node_modules，省略 .git、.codeforge、target、dist、.vite 和 __pycache__。源码摘要另排除 node_modules，并核对事务路径和最新提交内容。预先配置的构建目录可能需要在副本中重新生成。子进程组清理不能阻止绝对路径、外部缓存、网络或不可信构建脚本的副作用。
-4. 用 `evidence_export` 读取 `correlation`。每次验证有独立的 `execution_id`，查看 `executions`、源码状态、事务、分类及缺失原因。只有最近一次回执完整、验证前后及当前摘要一致时才提供当前验证结果。失败和取消也有记录。关联完整并不保证测试通过。缺回执时核查外部副作用，再重新申请验证。只读 inline 导出不写磁盘。路径导出另需 Write。
+3. 执行时须有 Execute、程序授权和写回执所需的 Write。传回本会话签发的 `plan_hash` 并保持 `full` 一致。命令在 `.codeforge/verify-*` 临时副本中运行，工作目录随副本迁移，使用相对工程路径。拒绝链接、联接点、非常规文件和超过 2 GiB 的副本。副本包括本地 node_modules 及包内的 dist。省略 .git、.codeforge 和依赖包以外的 target、dist、.vite、__pycache__。源码摘要另排除 node_modules，并核对事务路径和最新提交内容。预先配置的构建目录可能需要在副本中重新生成。子进程组清理不能阻止绝对路径、外部缓存、网络或不可信构建脚本的副作用。
+4. 用 `evidence_export` 读取 `correlation`。每次验证有独立的 `execution_id`，`covered_transactions` 仅列出当前仍拥有全部后像的事务，查看 `executions`、源码状态、事务、分类及缺失原因。只有最近一次回执完整、验证前后及当前摘要一致时才提供当前验证结果。失败和取消也有记录。关联完整并不保证测试通过。缺回执时核查外部副作用，再重新申请验证。只读 inline 导出不写磁盘。路径导出另需 Write。
 
 ### 事务恢复
 

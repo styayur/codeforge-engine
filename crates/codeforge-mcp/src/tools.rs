@@ -1933,7 +1933,7 @@ impl McpServer {
             let mut hashes = Vec::new();
             let mut duplicate = true;
             for (position, (relative, bytes)) in planned.into_iter().enumerate() {
-                let written = writer.write_artifact(&relative, bytes).map_err(|error| {
+                let written = writer.publish_immutable(&relative, bytes).map_err(|error| {
                     workspace_error(error).with_details(json!({
                         "written": index[..position],
                         "pending": artifacts[position..].iter().map(|(name, _)| name).collect::<Vec<_>>(),
@@ -1958,7 +1958,7 @@ impl McpServer {
                 crate::evidence::after_lease()?;
             }
             let manifest_written =
-                match writer.write_artifact(&manifest_relative, manifest_bytes.as_bytes()) {
+                match writer.publish_immutable(&manifest_relative, manifest_bytes.as_bytes()) {
                     Ok(written) => written,
                     Err(error) => {
                         return Err(workspace_error(error).with_details(json!({
@@ -2179,9 +2179,8 @@ impl McpServer {
                                 .is_none_or(|id| *id == t["transaction_id"])
                             && (!claimed.contains_key("plan_hash")
                                 || (t["status"] == "committed"
-                                    && correlation["verification"]["source_state"]["transactions"]
-                                        [t["transaction_id"].as_str().unwrap_or_default()][0]
-                                        == "committed"))
+                                    && correlation["verification"]["source_state"]["covered_transactions"]
+                                        .as_array().is_some_and(|ids|ids.contains(&t["transaction_id"]))))
                     })
                 });
             if !matched {
@@ -2353,6 +2352,8 @@ fn plan_checks(plan: &ScopedVerificationPlan) -> Vec<Value> {
                     "id": id,
                     "kind": id,
                     "command": { "program": spec.program, "args": spec.args, "cwd": spec.cwd },
+                    "timeout_ms": spec.timeout.as_millis(),
+                    "max_output_bytes":spec.max_output_bytes,
                     "required": required,
                     "available": find_executable(&spec.program).is_some(),
                 })
@@ -2378,11 +2379,12 @@ fn plan_slots(checks: &[Value]) -> Vec<Value> {
     .map(|id| {
         let check = checks.iter().find(|v| v["id"] == id);
         let rationale = match check {
+            None if id == "syntax" => "built-in parser for supported workspace files",
             None => "no verifier selected for this scope",
             Some(c) if c["available"] == false => "configured executable not found during planning",
             Some(_) => "verifier selected for this scope, execution still requires authorization",
         };
-        json!({"id":id,"selected":check.is_some(),"rationale":rationale})
+        json!({"id":id,"selected":check.is_some() || id=="syntax","rationale":rationale})
     })
     .collect()
 }

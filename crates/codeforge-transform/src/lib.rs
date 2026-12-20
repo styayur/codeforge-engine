@@ -537,6 +537,13 @@ impl TransactionManager {
             return Err(TransformError::CorruptTransaction(id.into()));
         }
         self.verify_integrity(&record)?;
+        self.require_workspace(&record)?;
+        if finish.is_none() && source == path.with_extension("revoked") && record.evidence.is_some()
+        {
+            // The rename already committed the undo. Later writes can legitimately
+            // change these files. Only recreate the receipt for this exact record.
+            return self.record_revocation(&record);
+        }
         let mut restore = Vec::new();
         for file in &record.files {
             let target = self.resolve_and_validate(&file.path)?;
@@ -577,6 +584,7 @@ impl TransactionManager {
         let _lock = acquire_lock(&self.root)?;
         self.ensure_no_pending()?;
         let transaction = self.load_history(transaction_id)?;
+        self.require_workspace(&transaction)?;
         // Legacy records remain readable, but cannot authorize file replacement.
         if transaction.integrity.is_none() {
             return Err(TransformError::CorruptTransaction(transaction.id));
@@ -770,6 +778,17 @@ impl TransactionManager {
         }
         self.verify_integrity(&record)?;
         Ok(record)
+    }
+
+    fn require_workspace(&self, record: &StoredTransactionRecord) -> Result<(), TransformError> {
+        if record
+            .evidence
+            .as_ref()
+            .is_some_and(|e| e.workspace_hash != self.workspace_hash())
+        {
+            return Err(TransformError::CorruptTransaction(record.id.clone()));
+        }
+        Ok(())
     }
 
     fn verify_integrity(&self, record: &StoredTransactionRecord) -> Result<(), TransformError> {
@@ -1169,13 +1188,51 @@ mod tests {
                 let stored = fs::read(&receipt).unwrap();
                 fs::rename(&receipt, root.join("saved-receipt")).unwrap();
                 assert!(manager.operation_history(op).unwrap()[0].receipt_pending);
+                fs::write(root.join("a.rs"), "newer edit").unwrap();
                 manager.recover(id).unwrap();
+                assert_eq!(fs::read(root.join("a.rs")).unwrap(), b"newer edit");
+                fs::write(root.join("a.rs"), "old").unwrap();
                 assert_eq!(fs::read(&receipt).unwrap(), stored);
                 assert!(!manager.operation_history(op).unwrap()[0].receipt_pending);
             }
             for file in ["a.rs", "b.rs"] {
                 assert_eq!(fs::read(root.join(file)).unwrap(), b"old");
             }
+        }
+    }
+
+    #[test]
+    fn a_copied_receipt_cannot_change_another_workspace() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let (a, change) = two_files(source.path());
+        let tx = a
+            .apply(
+                &change,
+                "origin",
+                VerificationResult::default(),
+                vec![],
+                ApplyOptions { force: true },
+            )
+            .unwrap();
+        let b = TransactionManager::new(destination.path()).unwrap();
+        fs::create_dir_all(b.history_dir()).unwrap();
+        for name in ["a.rs", "b.rs"] {
+            fs::write(destination.path().join(name), "new").unwrap();
+        }
+        let target = b.history_path(&tx.id);
+        fs::copy(a.history_path(&tx.id), &target).unwrap();
+        assert!(matches!(
+            b.undo(&tx.id),
+            Err(TransformError::CorruptTransaction(_))
+        ));
+        fs::rename(&target, target.with_extension("undoing")).unwrap();
+        assert!(matches!(
+            b.recover(&tx.id),
+            Err(TransformError::CorruptTransaction(_))
+        ));
+        for name in ["a.rs", "b.rs"] {
+            assert_eq!(fs::read(destination.path().join(name)).unwrap(), b"new");
         }
     }
 
