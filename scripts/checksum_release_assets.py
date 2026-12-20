@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -23,9 +24,13 @@ def parse_checksums(path: Path) -> dict[str, str]:
         if not line.strip():
             continue
         parts = line.split("  ", 1)
-        if len(parts) != 2 or len(parts[0]) != 64:
+        if (len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0])
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", parts[1])
+                or parts[1] == "checksums.txt" or parts[1] in expected):
             raise SystemExit(f"invalid checksum line {line_number}: {line!r}")
         expected[parts[1]] = parts[0]
+    if not expected:
+        raise SystemExit("empty checksum manifest")
     return expected
 
 
@@ -34,18 +39,23 @@ def validate_prerelease(directory: Path, tag: str, platform: str) -> None:
     windows = {
         f"codeforge-{kind}-{tag}-x86_64-pc-windows-msvc.zip" for kind in ("cli", "mcp")
     } | {f"CodeForge.Engine_{version}_x64-setup.exe"}
+    if "-" not in tag:
+        windows.add(f"CodeForge.Engine_{version}_x64_en-US.msi")
     linux = {
         f"codeforge-{kind}-{tag}-x86_64-unknown-linux-gnu.tar.gz" for kind in ("cli", "mcp")
     } | {f"CodeForge.Engine_{version}_amd64.{suffix}" for suffix in ("AppImage", "deb")}
     expected = {"windows": windows, "linux": linux, "all": windows | linux}[platform]
     actual = {path.name for path in directory.iterdir() if path.is_file()}
     if actual != expected:
-        raise SystemExit(f"prerelease asset set mismatch; missing={sorted(expected - actual)}, "
+        raise SystemExit(f"release asset set mismatch; missing={sorted(expected - actual)}, "
                          f"extra={sorted(actual - expected)}")
 
 
 def generate(directory: Path) -> None:
-    files = sorted(path for path in directory.iterdir() if path.is_file())
+    files = sorted(directory.iterdir())
+    if any(path.is_symlink() or not path.is_file() or path.name == "checksums.txt"
+           or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", path.name) for path in files):
+        raise SystemExit("unexpected file or existing manifest in release directory")
     if not files:
         raise SystemExit(f"no release assets found in {directory}")
     names = [path.name for path in files]
@@ -61,6 +71,8 @@ def generate(directory: Path) -> None:
 
 def verify(checksums: Path, directory: Path) -> None:
     expected = parse_checksums(checksums)
+    if any(path.is_symlink() or not path.is_file() for path in directory.iterdir()):
+        raise SystemExit("unexpected release directory entry")
     actual_names = {
         path.name
         for path in directory.iterdir()
@@ -86,7 +98,7 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
     generate_parser = subparsers.add_parser("generate")
     generate_parser.add_argument("directory", type=Path)
-    validate_parser = subparsers.add_parser("validate-prerelease")
+    validate_parser = subparsers.add_parser("validate-prerelease", aliases=["validate-payloads"])
     validate_parser.add_argument("directory", type=Path)
     validate_parser.add_argument("tag")
     validate_parser.add_argument("--platform", choices=("windows", "linux", "all"), default="all")
@@ -96,7 +108,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "generate":
         generate(args.directory)
-    elif args.command == "validate-prerelease":
+    elif args.command in ("validate-prerelease", "validate-payloads"):
         validate_prerelease(args.directory, args.tag, args.platform)
     else:
         verify(args.checksums, args.directory)

@@ -66,17 +66,19 @@ async fn open_workspace(
 }
 
 #[tauri::command]
-async fn close_workspace(state: State<'_, DesktopState>) {
+async fn close_workspace(state: State<'_, DesktopState>) -> Result<(), String> {
     let mut current = state.engine.write().await;
     state.previews.lock().await.clear();
     *current = None;
+    Ok(())
 }
 
 #[tauri::command]
-async fn cancel_verification(state: State<'_, DesktopState>) {
+async fn cancel_verification(state: State<'_, DesktopState>) -> Result<(), String> {
     if let Some(token) = state.verification.lock().await.as_ref() {
         token.cancel();
     }
+    Ok(())
 }
 
 #[tauri::command]

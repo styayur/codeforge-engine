@@ -170,10 +170,9 @@ jobs:
           echo "verifying $archive -> $binary"
           ${{ matrix.python }} scripts/verify_mcp_agent_acceptance.py "$binary"
 
-      - name: Validate exact prerelease payloads
-        if: contains(env.RELEASE_TAG, '-')
+      - name: Validate exact release payloads
         shell: bash
-        run: ${{ matrix.python }} scripts/checksum_release_assets.py validate-prerelease artifacts "$RELEASE_TAG" --platform ${{ matrix.platform }}
+        run: ${{ matrix.python }} scripts/checksum_release_assets.py validate-payloads artifacts "$RELEASE_TAG" --platform ${{ matrix.platform }}
 
       - name: Upload release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # originally v7, v7.0.2
@@ -182,27 +181,94 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
-  publish:
-    permissions:
-      contents: write
-    name: Publish and verify release
-    if: github.event_name == 'push'
+  assemble:
+    name: Assemble release inventory
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # originally v8, v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: codeforge-*
           path: artifacts
           merge-multiple: true
-
-      - name: Generate checksums from exact asset filenames
+      - name: Match the payload set and stage the dependency manifests
         run: |
-          if [[ "$RELEASE_TAG" == *-* ]]; then
-            python3 scripts/checksum_release_assets.py validate-prerelease artifacts "$RELEASE_TAG"
-          fi
+          set -euo pipefail
+          python3 scripts/checksum_release_assets.py validate-payloads artifacts "$RELEASE_TAG"
+          mkdir inventory
+          cp Cargo.lock apps/desktop/pnpm-lock.yaml inventory/
+          cp -r artifacts inventory/
+      - name: Inventory release payloads and locked dependencies
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: inventory
+          format: spdx-json
+          output-file: artifacts/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+      - name: Record source and hash the final bytes
+        run: |
+          set -euo pipefail
+          jq -e '(.spdxVersion | startswith("SPDX-")) and
+                 (any(.packages[]; .name == "serde")) and
+                 (any(.packages[]; .name == "react"))' artifacts/sbom.spdx.json
+          jq -n --arg tag "$RELEASE_TAG" --arg commit "$(git rev-parse HEAD)" \
+            --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{repository:$repo,tag:$tag,commit:$commit,run:$run,attempt:$attempt}' > artifacts/source.json
           python3 scripts/checksum_release_assets.py generate artifacts
+          python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt artifacts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-set
+          path: artifacts/*
+          if-no-files-found: error
 
+  provenance:
+    needs: assemble
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-set
+          path: artifacts
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: artifacts/*
+          create-storage-record: false
+
+  publish:
+    permissions:
+      contents: write
+      attestations: read
+    name: Stage and verify release
+    if: github.event_name == 'push'
+    needs: provenance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-set
+          path: artifacts
+      - name: Require the exact tag target before staging
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(jq -r .commit artifacts/source.json)"
+          test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+          test "$RELEASE_TAG" = "$(jq -r .tag artifacts/source.json)"
+          python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt artifacts
       - name: Create GitHub release without updating an existing release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -215,28 +281,22 @@ jobs:
             echo "Cannot establish that the release is absent"
             exit 1
           fi
-          flags=(--latest=true)
-          if [[ "$RELEASE_TAG" == *-* ]]; then flags=(--prerelease --latest=false); fi
+          title="CodeForge Engine $RELEASE_TAG"
+          if [[ "$RELEASE_TAG" == v2.0.0 ]]; then title="v2.0.0 — Genesis"; fi
+          flags=(--draft --latest=false)
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$RELEASE_TAG" artifacts/* --verify-tag \
-            --title "CodeForge Engine $RELEASE_TAG" \
-            --notes-file "docs/releases/$RELEASE_TAG.md" "${flags[@]}"
-
-      - name: Verify published asset names and checksums
+            --title "$title" --notes-file "docs/releases/$RELEASE_TAG.md" "${flags[@]}"
+      - name: Download the draft independently and verify every subject
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p published
-          gh release download "$RELEASE_TAG" --dir published --clobber
-          cmp artifacts/checksums.txt published/checksums.txt
-          python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt published
+          set -euo pipefail
+          mkdir published
+          gh release download "$RELEASE_TAG" --dir published
+          bash scripts/verify_release_set.sh artifacts published
 
-      # ADR-0011 decision 5: this is the only place the MCP server is verified from
-      # bytes actually downloaded from the release page. This job runs on
-      # ubuntu-latest, so it covers the Linux archive only; the Windows archive is
-      # verified in the build job from the bytes that job produced and uploaded,
-      # which is the same origin but not a release-page read-back. Do not report the
-      # two as equivalent.
-      - name: Verify the published MCP archive from the downloaded copy
+      - name: Verify the staged MCP archive from the downloaded copy
         run: |
           set -euo pipefail
           archive_root="codeforge-mcp-$RELEASE_TAG-x86_64-unknown-linux-gnu"
@@ -248,3 +308,18 @@ jobs:
           test -x "$binary"
           echo "verifying downloaded $archive -> $binary"
           python3 scripts/verify_mcp_agent_acceptance.py "$binary"
+
+      # Stable remains a draft until both native read-backs, required reviews,
+      # installer tests and real-client acceptance cover the same source.
+      - name: Publish verified prerelease and recheck public bytes
+        if: contains(env.RELEASE_TAG, '-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+          gh release download "$RELEASE_TAG" --dir public-assets
+          bash scripts/verify_release_set.sh artifacts public-assets
+          root="codeforge-mcp-$RELEASE_TAG-x86_64-unknown-linux-gnu"
+          python3 scripts/extract_release_archive.py --archive "public-assets/$root.tar.gz" --destination public-mcp
+          python3 scripts/verify_mcp_agent_acceptance.py "public-mcp/$root/codeforge-mcp"
