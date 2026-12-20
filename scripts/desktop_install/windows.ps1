@@ -9,6 +9,63 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class FolderDialogWin32 {
+    delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int max);
+    [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wParam, string lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wParam, StringBuilder lParam);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    static string Class(IntPtr hwnd) { var s = new StringBuilder(256); GetClassName(hwnd, s, s.Capacity); return s.ToString(); }
+    static string Label(IntPtr hwnd) { return Class(hwnd) + "#" + GetDlgCtrlID(hwnd); }
+
+    static List<IntPtr> Children(IntPtr parent) {
+        var all = new List<IntPtr>();
+        EnumChildWindows(parent, (h, l) => { all.Add(h); return true; }, IntPtr.Zero);
+        return all;
+    }
+
+    public static string[] Describe(IntPtr dialog) {
+        var labels = new List<string>();
+        foreach (var h in Children(dialog)) labels.Add(Label(h) + "<" + Label(GetParent(h)));
+        return labels.ToArray();
+    }
+
+    // The Folder field is the visible Edit with control ID 1152; the address bar's ComboBox Edit uses another ID.
+    public static Tuple<IntPtr, string> FindFolderEdit(IntPtr dialog) {
+        foreach (var h in Children(dialog)) {
+            if (Class(h) == "Edit" && GetDlgCtrlID(h) == 1152 && IsWindowVisible(h))
+                return Tuple.Create(h, Label(h) + "<" + Label(GetParent(h)));
+        }
+        return null;
+    }
+
+    public static void SetText(IntPtr edit, string text) { SendMessage(edit, 0x000C, IntPtr.Zero, text); }
+
+    public static string GetText(IntPtr edit) {
+        int length = (int) SendMessage(edit, 0x000E, IntPtr.Zero, IntPtr.Zero);
+        var s = new StringBuilder(length + 1);
+        SendMessage(edit, 0x000D, (IntPtr) s.Capacity, s);
+        return s.ToString();
+    }
+
+    // Posted, not sent, so the script is not blocked while the dialog's modal loop unwinds.
+    public static void Click(IntPtr button) { PostMessage(button, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
+}
+'@
 
 $Product = 'CodeForge Engine'
 $Identifier = 'dev.codeforge.engine'
@@ -132,37 +189,24 @@ function Open-Repository($App, [string] $Path) {
         $owned = $App.Root.FindFirst($Tree::Descendants, $dialogCondition)
         if ($owned) { $owned } else { $Auto::RootElement.FindFirst($Tree::Children, $dialogCondition) }
     } 60 'native folder dialog'
-    $fieldCondition = [System.Windows.Automation.OrCondition]::new(
-        [System.Windows.Automation.PropertyCondition]::new($Auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit),
-        [System.Windows.Automation.PropertyCondition]::new($Auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox))
-    $script:seen = @()
-    $script:locator = $null
-    # The Folder field is created after the dialog window appears, so a single enumeration can miss it.
-    $folder = try {
-        Wait-Until {
-            $fields = @($dialog.FindAll($Tree::Descendants, $fieldCondition))
-            $script:seen = $fields | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''):$($_.Current.Name):$($_.Current.AutomationId)" }
-            $match = $fields | Where-Object { $_.Current.Name -like 'Folder*' -or $_.Current.AutomationId -eq '1152' } |
-                Sort-Object { $_.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit } | Select-Object -First 1
-            if ($match) { $script:locator = "uia:$($match.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''):$($match.Current.AutomationId)"; $match }
-        } 20 'Folder field'
-    } catch { $null }
-    if (-not $folder) {
-        $focused = $Auto::FocusedElement
-        if ($focused -and $focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $focused.Current.ProcessId -eq $dialog.Current.ProcessId) {
-            $folder = $focused
-            $script:locator = 'focused-edit-in-dialog-process'
-        }
-    }
-    if (-not $folder) { throw "folder field not found; fields: $($script:seen -join ', ')" }
-    $folder.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Path)
-    $okCondition = [System.Windows.Automation.PropertyCondition]::new($Auto::AutomationIdProperty, '1')
-    $ok = Wait-Until { $dialog.FindFirst($Tree::Descendants, $okCondition) } 20 'Select Folder button'
-    $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    # The Folder field and Select Folder button are classic Win32 controls the managed UIA tree does not expose,
+    # so they are addressed through the dialog's own window handle.
+    $hwnd = [IntPtr] $dialog.Current.NativeWindowHandle
+    $script:found = $null
+    $null = try { Wait-Until { $script:found = [FolderDialogWin32]::FindFolderEdit($hwnd); $script:found } 20 'Folder field' } catch { $null }
+    if (-not $script:found) { throw "folder field not found; child windows: $([FolderDialogWin32]::Describe($hwnd) -join ', ')" }
+    $edit = $script:found.Item1
+    [FolderDialogWin32]::SetText($edit, $Path)
+    $readBack = [FolderDialogWin32]::GetText($edit)
+    if ($readBack -ne $Path) { throw "folder field reads back '$readBack' after setting '$Path'" }
+    $ok = [FolderDialogWin32]::GetDlgItem($hwnd, 1)
+    if ($ok -eq [IntPtr]::Zero) { throw "Select Folder button (control 1) not found" }
+    [FolderDialogWin32]::Click($ok)
+    $null = Wait-Until { -not ([FolderDialogWin32]::IsWindow($hwnd)) } 30 'folder dialog to close'
     $name = Split-Path -Leaf $Path
     $null = Wait-Until { (Find-Named $App.Root $name) -and (Find-Named $App.Root 'Languages') } 90 'workspace summary'
     Save-Screenshot 'interaction-open-repository'
-    Step 'interaction' @{ action = 'Open Repository button -> native folder dialog -> open_workspace'; folder_field_locator = $script:locator; workspace_heading_rendered = $name; languages_section_rendered = $true }
+    Step 'interaction' @{ action = 'Open Repository button -> native folder dialog -> open_workspace'; folder_field = "win32:$($script:found.Item2)"; folder_field_read_back_matches = $true; dialog_closed = $true; workspace_heading_rendered = $name; languages_section_rendered = $true }
 }
 
 function Get-TreeDigest([string] $Path) {
