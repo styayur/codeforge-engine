@@ -467,7 +467,7 @@ fn registration_recovery_leaves_unattributable_and_live_staging_untouched() {
     );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn build_fixture(executable: &Path) {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let fixture_source =
@@ -579,9 +579,9 @@ fn registered_windows_adapter_stays_inert_until_explicit_launch_and_source_grant
     assert!(disclosed.exists());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
-fn explicit_windows_probe_runs_only_the_granted_standalone_process() {
+fn explicit_native_probe_runs_only_the_granted_standalone_process() {
     use std::time::{Duration, Instant};
 
     let install = tempfile::tempdir().unwrap();
@@ -618,7 +618,10 @@ fn explicit_windows_probe_runs_only_the_granted_standalone_process() {
             .args(["fixture", "--grant-executable", "wrong_id.exe"])
             .output()
             .unwrap(),
+        #[cfg(windows)]
         "must name an absolute local .exe",
+        #[cfg(target_os = "linux")]
+        "must name an absolute executable",
     );
     assert!(!started.exists());
     assert!(!root.path().join("adapter-started").exists());
@@ -660,6 +663,8 @@ fn explicit_windows_probe_runs_only_the_granted_standalone_process() {
         if mode == "held_stdout" {
             assert!(install.path().join("adapter-descendant").exists());
             assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5600).saturating_sub(start.elapsed()));
+            assert!(!install.path().join("descendant-late").exists());
         }
         if mode == "stall" {
             assert!(start.elapsed() < Duration::from_secs(5));

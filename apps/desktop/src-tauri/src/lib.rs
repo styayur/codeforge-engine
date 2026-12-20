@@ -3,21 +3,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use codeforge_baseline::BaselineStore;
-use codeforge_core::{
-    BenchmarkSnapshot, CodeForgeEngine, FixPreview, OptimizationReport, ReviewOptions, ReviewReport,
-};
+use codeforge_core::{CodeForgeEngine, FixPreview, ReviewOptions};
 use codeforge_fleet::{FleetCommand, FleetConfig, FleetRunOptions, FleetRunner};
+use codeforge_protocol::redaction::{display_text, display_value};
 use codeforge_protocol::{
-    BaselineEntry, Diagnostic, EngineStatus, FindingDisposition, FleetRunSummary, Patch, RiskLevel,
-    TransactionRecord, VerificationResult, WorkspaceSummary,
+    CancellationToken, Diagnostic, EngineStatus, FindingDisposition, Patch, RiskLevel,
+    VerificationResult, WorkspaceSummary,
 };
 use serde::Serialize;
 use tauri::State;
 use tokio::sync::{Mutex, RwLock};
 
+fn present(value: impl Serialize) -> Result<serde_json::Value, String> {
+    display_value(&value).map_err(|_| "Unable to serialize desktop response".into())
+}
+
 #[derive(Default)]
 struct DesktopState {
     engine: RwLock<Option<Arc<CodeForgeEngine>>>,
+    verification: Mutex<Option<CancellationToken>>,
     previews: Mutex<HashMap<String, codeforge_transform::PreparedChange>>,
 }
 
@@ -46,23 +50,39 @@ struct FixPreviewResponse {
 async fn open_workspace(
     path: PathBuf,
     state: State<'_, DesktopState>,
-) -> Result<WorkspaceResponse, String> {
+) -> Result<serde_json::Value, String> {
     let engine = tokio::task::spawn_blocking(move || CodeForgeEngine::open(path))
         .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| display_text(&error.to_string()))?
+        .map_err(|error| display_text(&error.to_string()))?;
     let response = WorkspaceResponse {
         summary: engine.summary(),
         engines: engine.engine_statuses(),
     };
-    *state.engine.write().await = Some(Arc::new(engine));
-    Ok(response)
+    let mut current = state.engine.write().await;
+    state.previews.lock().await.clear();
+    *current = Some(Arc::new(engine));
+    present(response)
 }
 
 #[tauri::command]
-async fn get_workspace(state: State<'_, DesktopState>) -> Result<WorkspaceResponse, String> {
+async fn close_workspace(state: State<'_, DesktopState>) {
+    let mut current = state.engine.write().await;
+    state.previews.lock().await.clear();
+    *current = None;
+}
+
+#[tauri::command]
+async fn cancel_verification(state: State<'_, DesktopState>) {
+    if let Some(token) = state.verification.lock().await.as_ref() {
+        token.cancel();
+    }
+}
+
+#[tauri::command]
+async fn get_workspace(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
-    Ok(WorkspaceResponse {
+    present(WorkspaceResponse {
         summary: engine.summary(),
         engines: engine.engine_statuses(),
     })
@@ -73,7 +93,7 @@ async fn run_review(
     changed_only: bool,
     include_external: bool,
     state: State<'_, DesktopState>,
-) -> Result<ReviewReport, String> {
+) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     engine
         .review(ReviewOptions {
@@ -82,7 +102,8 @@ async fn run_review(
             include_external,
         })
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| display_text(&error.to_string()))
+        .and_then(present)
 }
 
 #[tauri::command]
@@ -90,14 +111,15 @@ async fn preview_fix(
     diagnostic_id: String,
     fix_index: usize,
     state: State<'_, DesktopState>,
-) -> Result<FixPreviewResponse, String> {
-    let engine = current_engine(&state).await?;
+) -> Result<serde_json::Value, String> {
+    let current = state.engine.read().await;
+    let engine = current.as_ref().ok_or("Open a repository first")?;
     let FixPreview {
         diagnostic,
         preview,
     } = engine
         .preview_fix(&diagnostic_id, fix_index)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| display_text(&error.to_string()))?;
     let preview_id = preview.patch.id.clone();
     let patch = preview.patch.clone();
     let files = preview
@@ -114,7 +136,7 @@ async fn preview_fix(
         .lock()
         .await
         .insert(preview_id.clone(), preview);
-    Ok(FixPreviewResponse {
+    present(FixPreviewResponse {
         preview_id,
         diagnostic,
         patch,
@@ -127,14 +149,15 @@ async fn apply_fix(
     preview_id: String,
     force: bool,
     state: State<'_, DesktopState>,
-) -> Result<TransactionRecord, String> {
-    let engine = current_engine(&state).await?;
+) -> Result<serde_json::Value, String> {
+    let current = state.engine.read().await;
+    let engine = current.as_ref().ok_or("Open a repository first")?;
     let preview = state
         .previews
         .lock()
         .await
         .remove(&preview_id)
-        .ok_or_else(|| format!("preview not found: {preview_id}"))?;
+        .ok_or_else(|| "Preview expired or unavailable".to_owned())?;
     let title = preview
         .patch
         .transformation_ids
@@ -143,7 +166,8 @@ async fn apply_fix(
         .unwrap_or_else(|| "Apply reviewed fix".to_owned());
     engine
         .apply_preview(&preview, title, force)
-        .map_err(|error| error.to_string())
+        .map_err(|error| display_text(&error.to_string()))
+        .and_then(present)
 }
 
 #[tauri::command]
@@ -151,40 +175,61 @@ async fn undo_fix(transaction_id: String, state: State<'_, DesktopState>) -> Res
     let engine = current_engine(&state).await?;
     engine
         .undo(&transaction_id)
-        .map_err(|error| error.to_string())
+        .map_err(|error| display_text(&error.to_string()))
 }
 
 #[tauri::command]
-async fn list_history(state: State<'_, DesktopState>) -> Result<Vec<TransactionRecord>, String> {
+async fn list_history(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
-    engine.history().map_err(|error| error.to_string())
+    engine
+        .history()
+        .map_err(|error| display_text(&error.to_string()))
+        .and_then(present)
 }
 
 #[tauri::command]
 async fn run_verification(
     full: bool,
     state: State<'_, DesktopState>,
-) -> Result<VerificationResult, String> {
+) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
-    engine.verify(full).await.map_err(|error| error.to_string())
+    let token = CancellationToken::new();
+    {
+        let mut active = state.verification.lock().await;
+        if active.is_some() {
+            return Err("Verification is already running".into());
+        }
+        *active = Some(token.clone());
+    }
+    let result = engine.verify_with_cancellation(full, token).await;
+    *state.verification.lock().await = None;
+    result
+        .map(VerificationResult::from)
+        .map_err(|error| display_text(&error.to_string()))
+        .and_then(present)
 }
 
 #[tauri::command]
-async fn run_optimization(state: State<'_, DesktopState>) -> Result<OptimizationReport, String> {
+async fn run_optimization(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
-    engine.optimize().await.map_err(|error| error.to_string())
+    engine
+        .optimize()
+        .await
+        .map_err(|error| display_text(&error.to_string()))
+        .and_then(present)
 }
 
 #[tauri::command]
 async fn run_benchmark(
     samples: usize,
     state: State<'_, DesktopState>,
-) -> Result<BenchmarkSnapshot, String> {
+) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     engine
         .benchmark(samples)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| display_text(&error.to_string()))
+        .and_then(present)
 }
 
 #[tauri::command]
@@ -192,7 +237,7 @@ async fn run_fleet(
     command: String,
     config_path: PathBuf,
     risk: Option<String>,
-) -> Result<FleetRunSummary, String> {
+) -> Result<serde_json::Value, String> {
     let operation = match command.to_ascii_lowercase().as_str() {
         "audit" => FleetCommand::Audit,
         "format" | "beautify" => FleetCommand::Format,
@@ -201,9 +246,10 @@ async fn run_fleet(
         "optimize" => FleetCommand::Optimize,
         "verify" => FleetCommand::Verify,
         "report" => FleetCommand::Report,
-        other => return Err(format!("unsupported fleet command: {other}")),
+        _ => return Err("Unsupported fleet command".into()),
     };
-    let config = FleetConfig::load(&config_path).map_err(|error| error.to_string())?;
+    let config =
+        FleetConfig::load(&config_path).map_err(|error| display_text(&error.to_string()))?;
     let mut options = FleetRunOptions::new(operation);
     options.dry_run = true;
     options.apply = false;
@@ -214,13 +260,14 @@ async fn run_fleet(
             "medium" => RiskLevel::Medium,
             "high" => RiskLevel::High,
             "very-high" | "very_high" => RiskLevel::VeryHigh,
-            other => return Err(format!("invalid risk level: {other}")),
+            _ => return Err("Invalid risk level".into()),
         };
     }
     FleetRunner::new(config)
         .run(options)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| display_text(&error.to_string()))
+        .and_then(present)
 }
 
 #[tauri::command]
@@ -229,19 +276,21 @@ async fn save_finding_disposition(
     disposition: FindingDisposition,
     reason: Option<String>,
     state: State<'_, DesktopState>,
-) -> Result<BaselineEntry, String> {
+) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
     let path = engine.root().join(".codeforge").join("baseline.json");
     let mut store = if path.exists() {
-        BaselineStore::load(&path).map_err(|error| error.to_string())?
+        BaselineStore::load(&path).map_err(|error| display_text(&error.to_string()))?
     } else {
         BaselineStore::new()
     };
     let entry = store
         .review(&diagnostic, engine.root(), disposition, reason)
-        .map_err(|error| error.to_string())?;
-    store.save(&path).map_err(|error| error.to_string())?;
-    Ok(entry)
+        .map_err(|error| display_text(&error.to_string()))?;
+    store
+        .save(&path)
+        .map_err(|error| display_text(&error.to_string()))?;
+    present(entry)
 }
 
 async fn current_engine(state: &State<'_, DesktopState>) -> Result<Arc<CodeForgeEngine>, String> {
@@ -259,6 +308,8 @@ pub fn run() {
         .manage(DesktopState::default())
         .invoke_handler(tauri::generate_handler![
             open_workspace,
+            close_workspace,
+            cancel_verification,
             get_workspace,
             run_review,
             preview_fix,

@@ -72,6 +72,18 @@ fn identity_key(key: &str) -> bool {
         )
 }
 
+/// Project a copy at a display boundary. Callers retain their original value
+/// for verification, hashes, undo and other internal decisions.
+pub fn display_value(value: &impl serde::Serialize) -> serde_json::Result<Value> {
+    let mut copy = serde_json::to_value(value)?;
+    CredentialRedactor::default().value(&mut copy);
+    Ok(copy)
+}
+
+pub fn display_text(text: &str) -> String {
+    CredentialRedactor::default().text(text)
+}
+
 #[derive(Default)]
 pub struct CredentialRedactor {
     known: Vec<String>,
@@ -262,6 +274,16 @@ impl CredentialRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_boundaries_leave_original_records_intact() {
+        let raw = json!({"command":["check","--token","synthetic-example"],
+            "echo":"synthetic-example","files":[{"before":"password=sample-only"}]});
+        let copy = display_value(&raw).unwrap();
+        assert!(!copy.to_string().contains("synthetic-example"));
+        assert!(!copy.to_string().contains("sample-only"));
+        assert_eq!(raw["command"][2], "synthetic-example");
+    }
 
     #[test]
     fn redaction_explicit_fields_commands_and_known_echoes() {

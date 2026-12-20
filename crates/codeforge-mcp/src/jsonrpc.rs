@@ -51,6 +51,16 @@ impl Request {
         // A null id cannot address a response, so it is read as a notification
         // instead of a request that would be answered with `"id": null`.
         let id = object.get("id").filter(|id| !id.is_null()).cloned();
+        if id
+            .as_ref()
+            .is_some_and(|id| !id.is_string() && !id.is_i64() && !id.is_u64())
+        {
+            return Err(ParseFailure {
+                id: None,
+                code: -32600,
+                details: "request id must be an integer or string".into(),
+            });
+        }
         if let Some(version) = object.get("jsonrpc")
             && version != "2.0"
         {
@@ -122,7 +132,7 @@ where
     Fut: Future<Output = Option<Value>> + Send + 'static,
 {
     let handle = Arc::new(handle);
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<String>(MAX_QUEUED_REQUESTS);
     // The writer owns the only sender: when it returns, intake stops, so a dead
     // output pipe cannot leave the server reading requests it will never answer.
     let (shutdown_tx, mut shutdown_rx) = watch::channel(());
@@ -133,6 +143,8 @@ where
     let mut read_failure: Option<std::io::Error> = None;
 
     loop {
+        // Reap completed tasks throughout a long-lived connection.
+        while tasks.try_join_next().is_some() {}
         let frame = tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
@@ -149,15 +161,18 @@ where
         };
         match frame {
             Frame::End => break,
-            Frame::Oversize => enqueue(
-                &out_tx,
-                error(
-                    Value::Null,
-                    -32600,
-                    "Frame exceeds the transport size limit",
-                    Some(serde_json::json!({ "max_bytes": MAX_FRAME_BYTES })),
-                ),
-            ),
+            Frame::Oversize => {
+                enqueue(
+                    &out_tx,
+                    error(
+                        Value::Null,
+                        -32600,
+                        "Frame exceeds the transport size limit",
+                        Some(serde_json::json!({ "max_bytes": MAX_FRAME_BYTES })),
+                    ),
+                )
+                .await
+            }
             Frame::Text(text) => match Request::parse(&text) {
                 Ok(None) => {}
                 Ok(Some(request)) if request.is_notification() => {
@@ -167,17 +182,20 @@ where
                     debug_assert!(response.is_none(), "notifications must not answer");
                 }
                 Ok(Some(request)) => {
-                    spawn_request(request, &handle, &out_tx, &permits, &queued, &mut tasks);
+                    spawn_request(request, &handle, &out_tx, &permits, &queued, &mut tasks).await;
                 }
-                Err(failure) => enqueue(
-                    &out_tx,
-                    error(
-                        failure.id.unwrap_or(Value::Null),
-                        failure.code,
-                        &failure.details,
-                        None,
-                    ),
-                ),
+                Err(failure) => {
+                    enqueue(
+                        &out_tx,
+                        error(
+                            failure.id.unwrap_or(Value::Null),
+                            failure.code,
+                            &failure.details,
+                            None,
+                        ),
+                    )
+                    .await
+                }
             },
         }
     }
@@ -272,10 +290,10 @@ impl Drop for Queued {
     }
 }
 
-fn spawn_request<F, Fut>(
+async fn spawn_request<F, Fut>(
     request: Request,
     handle: &Arc<F>,
-    out_tx: &mpsc::UnboundedSender<String>,
+    out_tx: &mpsc::Sender<String>,
     permits: &Arc<Semaphore>,
     queued: &Arc<AtomicUsize>,
     tasks: &mut JoinSet<()>,
@@ -295,7 +313,8 @@ fn spawn_request<F, Fut>(
                 "Server busy",
                 Some(serde_json::json!({ "max_queued": MAX_QUEUED_REQUESTS })),
             ),
-        );
+        )
+        .await;
         return;
     }
     queued.fetch_add(1, Ordering::Release);
@@ -310,22 +329,22 @@ fn spawn_request<F, Fut>(
             return;
         };
         if let Some(response) = future.await {
-            enqueue(&out, response);
+            enqueue(&out, response).await;
         }
     });
 }
 
-fn enqueue(out: &mpsc::UnboundedSender<String>, response: Value) {
+async fn enqueue(out: &mpsc::Sender<String>, response: Value) {
     let line = serde_json::to_string(&response).unwrap_or_else(|_| {
         r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Unserializable response","data":null}}"#
             .to_owned()
     });
-    let _ = out.send(line);
+    let _ = out.send(line).await;
 }
 
 async fn write_responses<W: AsyncWrite + Unpin>(
     mut writer: BufWriter<W>,
-    mut out: mpsc::UnboundedReceiver<String>,
+    mut out: mpsc::Receiver<String>,
     _shutdown: watch::Sender<()>,
 ) -> Option<std::io::Error> {
     let mut failure: Option<std::io::Error> = None;

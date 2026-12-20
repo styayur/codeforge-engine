@@ -294,14 +294,14 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "evidence_export",
-            description: "Export an evidence bundle inline or to a workspace path, or use mode=share for an inline summary with fields omitted (not scanned). For bundles, the conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
+            description: "Export an evidence bundle inline or to a workspace path, or use mode=share for an inline summary with reduced fields and best-effort credential redaction. For bundles, the conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
             // path mode writes under .codeforge/evidence/, so readOnlyHint must not be true
             annotations: json!({ "readOnlyHint": false }),
             input_schema: schema(
                 json!({
                     "root": root_property(),
                     "format": { "type": "string", "enum": ["json", "sarif", "markdown"] },
-                    "mode": { "type": "string", "enum": ["share"], "description": "Requires inline JSON and Read. Share only data.share_summary, not the MCP transcript. No file writes or credential scan." },
+                    "mode": { "type": "string", "enum": ["share"], "description": "Requires inline JSON and Read. Share only data.share_summary, not the MCP transcript. No file writes. Review before sharing." },
                     "expires_at": { "type": "string", "format": "date-time", "description": "Optional absolute UTC expiry for this path export only. Stored in an immutable manifest-digest-bound retention sidecar. No deletion grant is stored; unleased manifests retain artifacts indefinitely." },
                     "max_retained_bytes": { "type": "integer", "minimum": 0, "description": "Optional per-call limit for path exports, including all files already present, the next manifest and its retention sidecar. No automatic deletion; capped or lifecycle-managed exports never replace existing different bytes." },
                     "destination": {
@@ -340,6 +340,46 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             ),
         },
     ]
+}
+
+/// Validate only the static input shapes authored above. Never resolve a client
+/// schema or network reference. Unknown types fail closed.
+pub fn accepts(schema: &Value, value: &Value) -> bool {
+    if let Some(expected) = schema.get("const") {
+        return expected == value;
+    }
+    if let Some(options) = schema["enum"].as_array()
+        && !options.contains(value)
+    {
+        return false;
+    }
+    if let Some(variants) = schema["oneOf"].as_array() {
+        return variants.iter().filter(|s| accepts(s, value)).count() == 1;
+    }
+    match schema["type"].as_str() {
+        Some("object") => value.as_object().is_some_and(|object| {
+            schema["required"].as_array().is_none_or(|keys| {
+                keys.iter()
+                    .all(|key| key.as_str().is_some_and(|key| object.contains_key(key)))
+            }) && object
+                .iter()
+                .all(|(key, item)| match schema["properties"].get(key) {
+                    Some(prop) => accepts(prop, item),
+                    None => schema["additionalProperties"] != false,
+                })
+        }),
+        Some("array") => value.as_array().is_some_and(|items| {
+            items.len() as u64 >= schema["minItems"].as_u64().unwrap_or(0)
+                && items.iter().all(|item| accepts(&schema["items"], item))
+        }),
+        Some("integer") => value.as_u64().is_some_and(|n| {
+            n >= schema["minimum"].as_u64().unwrap_or(0)
+                && n <= schema["maximum"].as_u64().unwrap_or(u64::MAX)
+        }),
+        Some("string") => value.is_string(),
+        Some("boolean") => value.is_boolean(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -8,12 +8,19 @@ use codeforge_core::{CodeForgeEngine, ReviewOptions, ReviewSelection};
 use codeforge_fleet::{
     Doctor, FleetCommand as FleetOperation, FleetConfig, FleetRunOptions, FleetRunner,
 };
+use codeforge_protocol::redaction::{display_text, display_value};
 use codeforge_protocol::{
     CancellationToken, Capability, FindingDisposition, Language, Severity, diagnostics_to_sarif,
 };
 use serde::Serialize;
 
 mod adapter;
+
+macro_rules! display_line {
+    ($($arg:tt)*) => {
+        println!("{}", display_text(&format!($($arg)*)))
+    };
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -415,7 +422,14 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() => {
+            eprint!("{}", display_text(&error.to_string()));
+            return ExitCode::from(2);
+        }
+        Err(help) => help.exit(),
+    };
     let cancellation = spawn_ctrl_c_cancellation();
     let result = match cli.command {
         Command::Scan(args) => scan(args).await,
@@ -450,7 +464,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            eprintln!("{}", display_text(&format!("error: {error:#}")));
             ExitCode::from(exit_code_for(&error))
         }
     }
@@ -542,16 +556,16 @@ async fn scan(args: CommonArgs) -> Result<()> {
         return Ok(());
     }
     let summary = engine.summary();
-    println!("Workspace: {}", summary.root.display());
-    println!("Project:   {}", summary.name);
-    println!(
+    display_line!("Workspace: {}", summary.root.display());
+    display_line!("Project:   {}", summary.name);
+    display_line!(
         "Branch:    {}",
         summary
             .git_branch
             .as_deref()
             .unwrap_or("not a Git worktree")
     );
-    println!(
+    display_line!(
         "Markers:   {}",
         if summary.project_markers.is_empty() {
             "none".to_owned()
@@ -559,18 +573,18 @@ async fn scan(args: CommonArgs) -> Result<()> {
             summary.project_markers.join(", ")
         }
     );
-    println!("Languages:");
+    display_line!("Languages:");
     for (language, stats) in &summary.languages {
-        println!(
+        display_line!(
             "  {:<12} {:>5} files  {:>10} bytes",
             language.display_name(),
             stats.files,
             stats.bytes
         );
     }
-    println!("Engines:");
+    display_line!("Engines:");
     for status in engine.engine_statuses() {
-        println!(
+        display_line!(
             "  {:<20} {}",
             status.metadata.name,
             if status.available {
@@ -580,7 +594,7 @@ async fn scan(args: CommonArgs) -> Result<()> {
             }
         );
         if let Some(reason) = status.reason {
-            println!("    {reason}");
+            display_line!("    {reason}");
         }
     }
     Ok(())
@@ -617,7 +631,7 @@ async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
             "diagnostics": diagnostics,
         }))?;
     } else {
-        println!(
+        display_line!(
             "Analyzed {} files in {} ms: {} diagnostics",
             report.files_analyzed,
             report.duration_ms,
@@ -630,7 +644,7 @@ async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
             .filter(|engine| !engine.available)
             .map(|engine| engine.metadata.id.as_str())
             .collect::<Vec<_>>();
-        println!(
+        display_line!(
             "Coverage: {}/{} indexed files selected; external analysis {}; missing engines: {}",
             report.coverage.selected_files,
             report.coverage.discovered_files,
@@ -646,7 +660,7 @@ async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
             }
         );
         for diagnostic in diagnostics {
-            println!(
+            display_line!(
                 "{}:{}:{} [{}] {} ({}, {})",
                 diagnostic.file.display(),
                 diagnostic.range.start_line,
@@ -657,7 +671,7 @@ async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
                 diagnostic.engine
             );
             if !diagnostic.fixes.is_empty() {
-                println!(
+                display_line!(
                     "  fixes: {}",
                     diagnostic
                         .fixes
@@ -711,13 +725,13 @@ fn review_queue(
     if args.json {
         print_json(&rows)?;
     } else if rows.is_empty() {
-        println!("Human-review queue is empty.");
+        display_line!("Human-review queue is empty.");
     } else {
-        println!("Human-review queue: {}", rows.len());
+        display_line!("Human-review queue: {}", rows.len());
         for row in rows {
             let source_context = row["source_context"].as_str().unwrap_or("unknown");
             let confidence = row["confidence"].as_str().unwrap_or("unknown");
-            println!(
+            display_line!(
                 "{} [{}] {}:{} {} ({}, {})",
                 row["fingerprint"].as_str().unwrap_or_default(),
                 row["rule_id"].as_str().unwrap_or_default(),
@@ -744,12 +758,12 @@ async fn refactor(args: CommonArgs, cancellation: CancellationToken) -> Result<(
     if args.json {
         print_json(&diagnostics)?;
     } else {
-        println!(
+        display_line!(
             "{} transformations with previewable edits",
             diagnostics.len()
         );
         for diagnostic in diagnostics {
-            println!(
+            display_line!(
                 "{}:{} [{}] {}",
                 diagnostic.file.display(),
                 diagnostic.range.start_line,
@@ -757,7 +771,7 @@ async fn refactor(args: CommonArgs, cancellation: CancellationToken) -> Result<(
                 diagnostic.message
             );
             for fix in diagnostic.fixes {
-                println!(
+                display_line!(
                     "  {} ({})",
                     fix.title,
                     if fix.safe { "safe" } else { "review required" }
@@ -842,7 +856,7 @@ async fn apply(args: ApplyArgs, cancellation: CancellationToken) -> Result<()> {
                 "applied": false,
             }))?;
         } else {
-            println!(
+            display_line!(
                 "Preview {}:{} [{}] {}",
                 diagnostic.file.display(),
                 diagnostic.range.start_line,
@@ -850,7 +864,7 @@ async fn apply(args: ApplyArgs, cancellation: CancellationToken) -> Result<()> {
                 diagnostic.message
             );
             print_patch(&patch);
-            println!("No files changed. Re-run with --apply after reviewing this patch.");
+            display_line!("No files changed. Re-run with --apply after reviewing this patch.");
         }
         return Ok(());
     }
@@ -874,14 +888,14 @@ async fn apply(args: ApplyArgs, cancellation: CancellationToken) -> Result<()> {
             "applied": true,
         }))?;
     } else {
-        println!(
+        display_line!(
             "Applied {}:{} [{}]",
             diagnostic.file.display(),
             diagnostic.range.start_line,
             diagnostic.rule_id
         );
         print_patch(&patch);
-        println!(
+        display_line!(
             "Transaction: {} (undo with: codeforge undo {} --transaction {})",
             transaction.id,
             engine.root().display(),
@@ -900,7 +914,7 @@ async fn undo(args: UndoArgs) -> Result<()> {
             "undone": true,
         }))?;
     } else {
-        println!("Undid transaction {}.", args.transaction);
+        display_line!("Undid transaction {}.", args.transaction);
     }
     Ok(())
 }
@@ -911,10 +925,10 @@ async fn history(args: HistoryArgs) -> Result<()> {
     if args.json {
         print_json(&records)?;
     } else if records.is_empty() {
-        println!("No transactions.");
+        display_line!("No transactions.");
     } else {
         for record in records {
-            println!(
+            display_line!(
                 "{}  {}  {}  +{} -{}  {} file(s)",
                 record.id,
                 record.created_at.to_rfc3339(),
@@ -942,7 +956,7 @@ fn diagnostic_path_matches(
 
 fn print_patch(patch: &codeforge_protocol::Patch) {
     for file in &patch.files {
-        print!("{}", file.unified_diff);
+        print!("{}", display_text(&file.unified_diff));
         if !file.unified_diff.ends_with('\n') {
             println!();
         }
@@ -955,9 +969,9 @@ async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<(
     if args.json {
         print_json(&report)?;
     } else {
-        println!("{}", report.message);
+        display_line!("{}", report.message);
         for candidate in &report.candidates {
-            println!(
+            display_line!(
                 "  {}:{} {} [{}]",
                 candidate.file.display(),
                 candidate.line,
@@ -965,10 +979,10 @@ async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<(
                 candidate.rule_id
             );
         }
-        println!("Evidence: {:?}", report.verification.evidence_level());
+        display_line!("Evidence: {:?}", report.verification.evidence_level());
         if let Some(benchmark) = report.benchmark {
             if benchmark.has_real_measurements() {
-                println!(
+                display_line!(
                     "Benchmark {}: {:.3} ms -> {:.3} ms ({:+.2}%)",
                     benchmark.metric,
                     benchmark.before.median,
@@ -977,7 +991,7 @@ async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<(
                 );
             }
         } else {
-            println!("Benchmark: no measured comparison available");
+            display_line!("Benchmark: no measured comparison available");
         }
     }
     Ok(())
@@ -989,11 +1003,11 @@ async fn verify(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
     if args.json {
         print_json(&result)?;
     } else {
-        println!("Syntax:      {:?}", result.syntax.status);
-        println!("Typecheck:   {:?}", result.typecheck.status);
-        println!("Build:       {:?}", result.build.status);
-        println!("Tests:       {:?}", result.tests.status);
-        println!("Evidence:    {:?}", result.evidence_level());
+        display_line!("Syntax:      {:?}", result.syntax.status);
+        display_line!("Typecheck:   {:?}", result.typecheck.status);
+        display_line!("Build:       {:?}", result.build.status);
+        display_line!("Tests:       {:?}", result.tests.status);
+        display_line!("Evidence:    {:?}", result.evidence_level());
     }
     Ok(())
 }
@@ -1006,8 +1020,13 @@ async fn benchmark(args: BenchmarkArgs, cancellation: CancellationToken) -> Resu
     if args.json {
         print_json(&snapshot)?;
     } else {
-        println!("Command: {}", snapshot.command.join(" "));
-        println!(
+        display_line!(
+            "Command: {}",
+            codeforge_protocol::redaction::CredentialRedactor::default()
+                .command(&snapshot.command)
+                .join(" ")
+        );
+        display_line!(
             "Samples: {}  median: {:.3} {}  p95: {:.3} {}  variance: {:.6}",
             snapshot.summary.samples.len(),
             snapshot.summary.median,
@@ -1029,9 +1048,9 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
             "gaps": report.gaps,
         }))?;
     } else {
-        println!("Toolchain doctor: {}", report.root.display());
+        display_line!("Toolchain doctor: {}", report.root.display());
         for entry in &report.entries {
-            println!(
+            display_line!(
                 "{:<24} {:<8} {:<20} {}",
                 entry.tool,
                 entry.status,
@@ -1042,12 +1061,12 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| "not found".to_owned())
             );
-            println!("  required for: {}", entry.required_for);
+            display_line!("  required for: {}", entry.required_for);
             if let Some(hint) = &entry.install_hint {
-                println!("  hint: {hint}");
+                display_line!("  hint: {hint}");
             }
         }
-        println!("{} tool gap(s)", report.gaps.len());
+        display_line!("{} tool gap(s)", report.gaps.len());
     }
     Ok(())
 }
@@ -1160,7 +1179,7 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                         report.scan.reasons.join("; ")
                     );
                 }
-                println!(
+                display_line!(
                     "{} {} resolved entries; {} stale entries retained; {} entries retained.",
                     if report.applied {
                         "Removed"
@@ -1172,7 +1191,7 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                     report.retained
                 );
                 for entry in &report.resolved_entries {
-                    println!(
+                    display_line!(
                         "  resolved [{}] {} {} ({:?})",
                         entry.rule_id,
                         entry.path.display(),
@@ -1181,7 +1200,7 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                     );
                 }
                 for entry in &report.stale_entries {
-                    println!(
+                    display_line!(
                         "  stale-retained [{}] {} {} ({:?})",
                         entry.rule_id,
                         entry.path.display(),
@@ -1207,10 +1226,10 @@ async fn show_baseline(args: BaselineShowArgs, review: bool) -> Result<()> {
         if args.json {
             print_json(&store.entries())?;
         } else if store.entries().is_empty() {
-            println!("No baseline entries.");
+            display_line!("No baseline entries.");
         } else {
             for entry in store.entries() {
-                println!(
+                display_line!(
                     "{} [{}] {}:{} {:?}",
                     entry.fingerprint,
                     entry.rule_id,
@@ -1219,7 +1238,7 @@ async fn show_baseline(args: BaselineShowArgs, review: bool) -> Result<()> {
                     entry.disposition
                 );
                 if let Some(reason) = &entry.reason {
-                    println!("  reason: {reason}");
+                    display_line!("  reason: {reason}");
                 }
             }
         }
@@ -1270,10 +1289,10 @@ async fn show_baseline(args: BaselineShowArgs, review: bool) -> Result<()> {
     if args.json {
         print_json(&rows)?;
     } else if rows.is_empty() {
-        println!("No unreviewed or human-review findings.");
+        display_line!("No unreviewed or human-review findings.");
     } else {
         for row in rows {
-            println!(
+            display_line!(
                 "{} [{}] {}:{} {} ({}, {})",
                 row["fingerprint"].as_str().unwrap_or_default(),
                 row["rule_id"].as_str().unwrap_or_default(),
@@ -1329,7 +1348,7 @@ async fn update_baseline(
         store.review(&diagnostic, engine.root(), disposition, reason)?;
     }
     store.save(path)?;
-    println!("Updated {finding} to {disposition}.");
+    display_line!("Updated {finding} to {disposition}.");
     Ok(())
 }
 
@@ -1345,14 +1364,22 @@ async fn stats(args: StatsArgs) -> Result<()> {
 }
 
 fn print_precision_rows(rows: &[PrecisionRow]) {
-    println!(
+    display_line!(
         "{:<28} {:>9} {:>9} {:>9} {:>9}",
-        "rule", "reviewed", "accepted", "false+", "human"
+        "rule",
+        "reviewed",
+        "accepted",
+        "false+",
+        "human"
     );
     for row in rows {
-        println!(
+        display_line!(
             "{:<28} {:>9} {:>9} {:>9} {:>9}",
-            row.rule_id, row.reviewed, row.accepted, row.false_positive, row.human_review
+            row.rule_id,
+            row.reviewed,
+            row.accepted,
+            row.false_positive,
+            row.human_review
         );
     }
 }
@@ -1442,7 +1469,7 @@ async fn ci(args: CiArgs) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, serde_json::to_vec_pretty(&sarif)?)?;
+        std::fs::write(path, serde_json::to_vec_pretty(&display_value(&sarif)?)?)?;
     }
     if args.json {
         print_json(&serde_json::json!({
@@ -1452,10 +1479,10 @@ async fn ci(args: CiArgs) -> Result<()> {
             "verification": verification,
         }))?;
     } else {
-        println!("CI diagnostics: {}", report.diagnostics.len());
-        println!("Syntax:        {:?}", verification.syntax.status);
-        println!("Build:         {:?}", verification.build.status);
-        println!("Tests:         {:?}", verification.tests.status);
+        display_line!("CI diagnostics: {}", report.diagnostics.len());
+        display_line!("Syntax:        {:?}", verification.syntax.status);
+        display_line!("Build:         {:?}", verification.build.status);
+        display_line!("Tests:         {:?}", verification.tests.status);
     }
     if matches!(
         verification.syntax.status,
@@ -1544,10 +1571,10 @@ async fn fleet_doctor(args: &FleetDoctorArgs) -> Result<()> {
     } else {
         for report in reports {
             let repository = report["repository"].as_str().unwrap_or_default();
-            println!("## {repository}");
+            display_line!("## {repository}");
             let entries = report["entries"].as_array().cloned().unwrap_or_default();
             for entry in entries {
-                println!(
+                display_line!(
                     "  {:<24} {}",
                     entry["tool"].as_str().unwrap_or_default(),
                     entry["status"].as_str().unwrap_or_default()
@@ -1570,7 +1597,7 @@ async fn fleet_baseline_report(args: &FleetBaselineArgs) -> Result<()> {
     if report_args.json {
         print_json(&summary)?;
     } else {
-        println!("Baseline entries: {}", store.entries().len());
+        display_line!("Baseline entries: {}", store.entries().len());
         print_precision_rows(&rows);
     }
     Ok(())
@@ -1587,18 +1614,18 @@ fn print_fleet_summary(
     } else if json {
         print_json(summary)?;
     } else {
-        println!("Fleet:  {}", summary.fleet_name);
-        println!("Run:    {}", summary.run_id);
-        println!("Status: {:?}", summary.status);
-        println!("Execution: {:?}", summary.execution_status);
-        println!("Findings:  {:?}", summary.finding_status);
-        println!("Source findings: {}", summary.source_findings);
-        println!("Tool gaps: {}", summary.tool_gaps.len());
-        println!("Verification failures: {}", summary.verification_failures);
-        println!("Configuration failures: {}", summary.configuration_failures);
-        println!("Report: {}", summary.report_dir.display());
+        display_line!("Fleet:  {}", summary.fleet_name);
+        display_line!("Run:    {}", summary.run_id);
+        display_line!("Status: {:?}", summary.status);
+        display_line!("Execution: {:?}", summary.execution_status);
+        display_line!("Findings:  {:?}", summary.finding_status);
+        display_line!("Source findings: {}", summary.source_findings);
+        display_line!("Tool gaps: {}", summary.tool_gaps.len());
+        display_line!("Verification failures: {}", summary.verification_failures);
+        display_line!("Configuration failures: {}", summary.configuration_failures);
+        display_line!("Report: {}", summary.report_dir.display());
         for repository in &summary.repositories {
-            println!(
+            display_line!(
                 "  {:<24} {:<20} source={:<4} gaps={:<3} pending={}",
                 repository.repository,
                 format!("{:?}", repository.status),
@@ -1607,10 +1634,10 @@ fn print_fleet_summary(
                 repository.pending_transformations
             );
             if let Some(report) = &repository.report_path {
-                println!("    report: {}", report.display());
+                display_line!("    report: {}", report.display());
             }
             if !repository.message.is_empty() {
-                println!("    {}", repository.message);
+                display_line!("    {}", repository.message);
             }
         }
     }
@@ -1748,7 +1775,7 @@ fn filter_diagnostics(
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    println!("{}", serde_json::to_string_pretty(&display_value(value)?)?);
     Ok(())
 }
 

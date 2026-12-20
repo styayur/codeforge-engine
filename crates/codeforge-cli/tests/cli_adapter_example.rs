@@ -253,7 +253,7 @@ fn example_adapter_registers_and_is_rediscovered_from_the_catalog() {
     assert!(!persisted.contains(install_dir.path().to_str().unwrap()));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn example_adapter_runs_through_the_cli_only_with_explicit_grants() {
     let install_dir = tempfile::tempdir().unwrap();

@@ -7,6 +7,7 @@ fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("hold-stdout")) {
         std::fs::write("adapter-descendant", "started").unwrap();
         std::thread::sleep(Duration::from_secs(5));
+        std::fs::write("descendant-late", "survived").unwrap();
         return;
     }
     let path = PathBuf::from(std::env::args_os().next().unwrap());

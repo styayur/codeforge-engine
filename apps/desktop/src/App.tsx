@@ -23,6 +23,7 @@ import {
 import { DiffPreview } from "./components/DiffPreview";
 import { ProblemList } from "./components/ProblemList";
 import { VerificationPill } from "./components/StatusPill";
+import { displayPath } from "./lib/displayPath";
 import { useAppStore } from "./store";
 import type {
   Diagnostic,
@@ -136,15 +137,21 @@ export default function App() {
 }
 
 function TopBar() {
-  const { workspace, loading, openRepository, refreshWorkspace, runReview } = useAppStore();
+  const { workspace, loading, verifying, cancelVerification, closeRepository, openRepository, refreshWorkspace, runReview } = useAppStore();
   return (
     <header className="topbar">
       <div className="repo-path">
         <GitBranch size={15} />
-        <span>{workspace?.root ?? "No repository open"}</span>
+        <span title={workspace && displayPath(workspace.root)}>{workspace ? displayPath(workspace.root) : "No repository open"}</span>
         {workspace?.git_branch && <em>{workspace.git_branch}</em>}
       </div>
       <div className="topbar-actions">
+        {verifying && <button className="button secondary" onClick={() => void cancelVerification()}>Cancel verification</button>}
+        {workspace && (
+          <button className="button ghost" onClick={() => void closeRepository()} disabled={loading}>
+            Close
+          </button>
+        )}
         {workspace && (
           <button className="button ghost" onClick={() => void refreshWorkspace()} disabled={loading}>
             <RefreshCw size={15} /> Refresh
@@ -164,7 +171,7 @@ function TopBar() {
 }
 
 function WorkspaceView({ summary }: { summary?: WorkspaceSummary }) {
-  const { openRepository, runReview } = useAppStore();
+  const { openRepository, runReview, loading } = useAppStore();
   if (!summary) {
     return (
       <section className="welcome">
@@ -175,7 +182,7 @@ function WorkspaceView({ summary }: { summary?: WorkspaceSummary }) {
           CodeForge keeps each language’s native AST and tooling while sharing workspace,
           diagnostics, transactions, verification, and benchmark protocols.
         </p>
-        <button className="button primary large" onClick={() => void openRepository()}>
+        <button className="button primary large" disabled={loading} onClick={() => void openRepository()}>
           <FolderOpen size={18} /> Open Repository
         </button>
         <div className="workflow-line">
@@ -393,7 +400,7 @@ function ReviewView({
                 <RotateCcw size={15} /> Undo
               </button>
             )}
-            <button className="button secondary" disabled={loading} onClick={() => void runVerification()}>
+            <button className="button secondary" disabled={loading} title="Runs project commands with your user permissions" onClick={() => void runVerification()}>
               <CircleGauge size={15} /> Verify
             </button>
             {selected && (

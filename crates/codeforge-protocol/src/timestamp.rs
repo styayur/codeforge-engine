@@ -262,7 +262,6 @@ impl<'de> Deserialize<'de> for Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
 
     #[test]
     fn strict_rfc3339_timestamp_parser_keeps_legacy_import_boundaries() {
@@ -518,8 +517,31 @@ mod tests {
         }
     }
 
+    // Frozen from the independent Chrono 0.4.46 serde oracle before removing
+    // the dependency. Each row binds input, JSON result and CLI RFC3339 output.
+    // Reconstruct inputs separately to detect removed, reordered or stale rows.
+    fn assert_legacy(input: &str, line: &str) {
+        let (source, wire, display): (String, Option<String>, Option<String>) =
+            serde_json::from_str(line).unwrap();
+        assert_eq!(source, input);
+        let result = serde_json::from_value::<Timestamp>(serde_json::json!(input));
+        assert_eq!(result.is_ok(), wire.is_some(), "input: {input}");
+        assert_eq!(result.is_ok(), display.is_some(), "input: {input}");
+        if let Ok(stamp) = result {
+            assert_eq!(
+                serde_json::to_string(&stamp).unwrap(),
+                serde_json::to_string(&wire).unwrap(),
+                "input: {input}"
+            );
+            assert_eq!(stamp.to_rfc3339(), display.unwrap(), "input: {input}");
+        }
+    }
+
+    const ORACLE: &str = include_str!("../tests/fixtures/chrono-0.4.46.jsonl");
+
     #[test]
     fn legacy_timestamp_spellings_match_chrono_without_losing_leap_seconds() {
+        let mut oracle = ORACLE.lines().take(29);
         for input in [
             "2026-12-16T12:34:56Z",
             "2026-12-16t12:34:56z",
@@ -551,22 +573,14 @@ mod tests {
             "",
             "2026-12-16T12:34:56+時",
         ] {
-            let old = serde_json::from_value::<DateTime<Utc>>(serde_json::json!(input));
-            let new = serde_json::from_value::<Timestamp>(serde_json::json!(input));
-            assert_eq!(old.is_ok(), new.is_ok(), "input: {input}");
-            if let (Ok(old), Ok(new)) = (old, new) {
-                assert_eq!(
-                    serde_json::to_string(&old).unwrap(),
-                    serde_json::to_string(&new).unwrap(),
-                    "input: {input}"
-                );
-                assert_eq!(old.to_rfc3339(), new.to_rfc3339(), "input: {input}");
-            }
+            assert_legacy(input, oracle.next().unwrap());
         }
+        assert_eq!(oracle.next(), None);
     }
 
     #[test]
     fn legacy_calendar_offsets_and_precision_match_chrono() {
+        let mut oracle = ORACLE.lines().skip(29);
         let mut cases = 0;
         for year in [
             "-262143", "-10000", "-0001", "0000", "0001", "2000", "2026", "9999", "+10000",
@@ -578,24 +592,14 @@ mod tests {
                         for offset in ["Z", "+08:00", "-05:30", "+23:59", "-23:59"] {
                             cases += 1;
                             let input = format!("{year}-{date}T{clock}{fraction}{offset}");
-                            let old =
-                                serde_json::from_value::<DateTime<Utc>>(serde_json::json!(input));
-                            let new = serde_json::from_value::<Timestamp>(serde_json::json!(input));
-                            assert_eq!(old.is_ok(), new.is_ok(), "input: {input}");
-                            if let (Ok(old), Ok(new)) = (old, new) {
-                                assert_eq!(
-                                    serde_json::to_string(&old).unwrap(),
-                                    serde_json::to_string(&new).unwrap(),
-                                    "input: {input}"
-                                );
-                                assert_eq!(old.to_rfc3339(), new.to_rfc3339(), "input: {input}");
-                            }
+                            assert_legacy(&input, oracle.next().unwrap());
                         }
                     }
                 }
             }
         }
         assert_eq!(cases, 3150);
+        assert_eq!(oracle.next(), None);
     }
 
     #[test]

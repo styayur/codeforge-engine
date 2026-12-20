@@ -1465,7 +1465,10 @@ fn write_run_summary(
     std::fs::create_dir_all(root)?;
     let json_path = root.join("run.json");
     let markdown_path = root.join("summary.md");
-    std::fs::write(&json_path, serde_json::to_vec_pretty(summary)?)?;
+    std::fs::write(
+        &json_path,
+        serde_json::to_vec_pretty(&codeforge_protocol::redaction::display_value(summary)?)?,
+    )?;
     let mut markdown = format!(
         "# CodeForge Fleet Run\n\nFleet: {}\n\nRun: {}\n\nStatus: {:?}\n\n",
         summary.fleet_name, summary.run_id, summary.status
@@ -1487,7 +1490,10 @@ fn write_run_summary(
             repository.message,
         ));
     }
-    std::fs::write(markdown_path, markdown)?;
+    std::fs::write(
+        markdown_path,
+        codeforge_protocol::redaction::display_text(&markdown),
+    )?;
     Ok(())
 }
 

@@ -1652,3 +1652,77 @@ async fn a_new_server_does_not_restore_correlation_from_workspace_history() {
     verify_manifest_against_disk(&original[0], root);
     second.close_input().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_after_unlink_requires_lock_recovery_then_completes_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let clock = temp.path().join("clock");
+    let barrier = temp.path().join("deletion");
+    std::fs::write(&clock, "2026-12-19T00:00:00Z").unwrap();
+    let clock_var = (
+        "CODEFORGE_TEST_EVIDENCE_CLOCK_FILE",
+        clock.to_str().unwrap(),
+    );
+    let mut victim = Session::spawn_with_env(
+        &root,
+        &[
+            clock_var,
+            ("CODEFORGE_TEST_DISPOSAL_BARRIER", barrier.to_str().unwrap()),
+        ],
+    )
+    .await;
+    victim.initialize().await;
+    let export = victim
+        .call_ok(
+            "evidence_export",
+            json!({"root": root, "destination": {"kind": "path"},
+        "expires_at": "2026-12-19T00:01:00Z"}),
+            None,
+        )
+        .await;
+    std::fs::write(&clock, "2026-12-19T00:01:00Z").unwrap();
+    victim.send(json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{
+        "name":"evidence_retention","arguments":{"root":root,"action":"cleanup","authorize_cleanup":true}
+    }})).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !barrier.with_extension("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !evidence_dir(&root)
+            .join(export["artifacts"][0]["name"].as_str().unwrap())
+            .exists()
+    );
+    let lock = root.join(".codeforge/workspace.lock");
+    let token = std::fs::read_to_string(&lock).unwrap();
+    assert!(token.starts_with(&format!("{}-", victim.child.id().unwrap())));
+    victim.child.kill().await.unwrap();
+    assert!(!victim.child.wait().await.unwrap().success());
+    let mut retry = Session::spawn_with_env(&root, &[clock_var]).await;
+    retry.initialize().await;
+    assert_eq!(
+        payload(&retention_cleanup(&mut retry, &root).await)["error"]["code"],
+        "CF_WORKSPACE_BUSY"
+    );
+    // Operator intervention in an isolated store, after reaping the exact owner.
+    // A PID or the age of a lock alone is never authority to break it.
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), token);
+    std::fs::rename(lock, temp.path().join("dead-owner.lock")).unwrap();
+    let recovered = unwrap_ok(&retention_cleanup(&mut retry, &root).await);
+    assert_eq!(recovered["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(recovered["released_bytes"], 0);
+    let repeated = unwrap_ok(&retention_cleanup(&mut retry, &root).await);
+    assert_eq!(repeated["completed"], json!([]));
+    assert_eq!(repeated["deleted"], json!([]));
+    assert_eq!(
+        retention_status(&mut retry, &root).await["references"][0]["artifact_status"],
+        "cleaned"
+    );
+    assert_eq!(manifests(&root).len(), 1);
+    retry.close_input().await;
+}

@@ -52,6 +52,10 @@ pub struct EvidenceWriter {
     root: PathBuf,
 }
 
+fn report_bytes(value: &impl serde::Serialize) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(&codeforge_protocol::redaction::display_value(value)?)
+}
+
 impl EvidenceWriter {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -100,17 +104,17 @@ impl EvidenceWriter {
 
         atomic_write(
             &report_markdown,
-            render_markdown(
+            codeforge_protocol::redaction::display_text(&render_markdown(
                 &bundle,
                 &input.diagnostics,
                 &input.before_snapshot,
                 &input.after_snapshot,
-            )
+            ))
             .as_bytes(),
         )?;
         atomic_write(
             &report_json,
-            serde_json::to_vec_pretty(&serde_json::json!({
+            report_bytes(&serde_json::json!({
                 "bundle": bundle,
                 "diagnostics": input.diagnostics,
                 "before": input.before_snapshot,
@@ -120,26 +124,23 @@ impl EvidenceWriter {
         )?;
         atomic_write(
             &sarif,
-            serde_json::to_vec_pretty(&diagnostics_to_sarif(&input.diagnostics))?.as_slice(),
+            report_bytes(&diagnostics_to_sarif(&input.diagnostics))?.as_slice(),
         )?;
         let patch_text = input
             .patch
             .as_ref()
             .map(render_patch)
             .unwrap_or_else(|| "# no patch generated\n".to_owned());
-        atomic_write(&patch_diff, patch_text.as_bytes())?;
+        atomic_write(
+            &patch_diff,
+            codeforge_protocol::redaction::display_text(&patch_text).as_bytes(),
+        )?;
         atomic_write(
             &before_json,
-            serde_json::to_vec_pretty(&input.before_snapshot)?.as_slice(),
+            report_bytes(&input.before_snapshot)?.as_slice(),
         )?;
-        atomic_write(
-            &after_json,
-            serde_json::to_vec_pretty(&input.after_snapshot)?.as_slice(),
-        )?;
-        atomic_write(
-            &tools_json,
-            serde_json::to_vec_pretty(&input.toolchain)?.as_slice(),
-        )?;
+        atomic_write(&after_json, report_bytes(&input.after_snapshot)?.as_slice())?;
+        atomic_write(&tools_json, report_bytes(&input.toolchain)?.as_slice())?;
 
         tracing::info!(evidence_id = %input.id, "evidence bundle written");
         Ok(WrittenEvidence {

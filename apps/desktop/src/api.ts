@@ -39,6 +39,8 @@ export async function chooseFleetConfig(): Promise<string | null> {
 
 export const api = {
   openWorkspace: (path: string) => command<WorkspaceResponse>("open_workspace", { path }),
+  closeWorkspace: () => command<void>("close_workspace"),
+  cancelVerification: () => command<void>("cancel_verification"),
   getWorkspace: () => command<WorkspaceResponse>("get_workspace"),
   runReview: (changedOnly: boolean, includeExternal: boolean) =>
     command<ReviewReport>("run_review", { changedOnly, includeExternal }),

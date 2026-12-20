@@ -48,26 +48,26 @@ pub(crate) enum AdapterCommand {
         location: AdapterLocation,
         id: String,
     },
-    /// Start one trusted Windows executable for a handshake only (not sandboxed).
+    /// Start one trusted executable for a handshake only (not sandboxed).
     ///
     /// Run only an executable and installation directory you trust. The child starts
     /// in that directory with no inherited environment or workspace arguments.
-    /// Timeout cleanup targets the direct child only.
-    #[cfg(windows)]
+    /// Timeout cleanup uses an OS process group or job.
+    #[cfg(any(windows, target_os = "linux"))]
     Probe {
         #[command(flatten)]
         location: AdapterLocation,
         id: String,
-        /// Explicit host launch grant: absolute local .exe path. Never taken from a manifest.
+        /// Explicit host launch grant: absolute local executable path. Never taken from a manifest.
         #[arg(long)]
         grant_executable: PathBuf,
     },
-    /// Diagnose one UTF-8 file using a trusted Windows executable (not sandboxed).
+    /// Diagnose one UTF-8 file using a trusted executable (not sandboxed).
     ///
     /// Grants are explicit and local. Only the selected file's text is sent,
     /// after negotiation. Ctrl+C stops the session and reaps the direct child;
-    /// descendant cleanup and OS confinement are not provided.
-    #[cfg(windows)]
+    /// process cleanup does not provide OS confinement.
+    #[cfg(any(windows, target_os = "linux"))]
     Diagnose {
         #[command(flatten)]
         location: AdapterLocation,
@@ -97,13 +97,13 @@ pub(crate) async fn run(command: AdapterCommand) -> Result<()> {
             super::print_json(&location.discover()?.into_values().collect::<Vec<_>>())
         }
         AdapterCommand::Describe { location, id } => super::print_json(&location.describe(&id)?),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         AdapterCommand::Probe {
             location,
             id,
             grant_executable,
-        } => super::print_json(&windows::probe(&grant_executable, &location.describe(&id)?).await?),
-        #[cfg(windows)]
+        } => super::print_json(&runtime::probe(&grant_executable, &location.describe(&id)?).await?),
+        #[cfg(any(windows, target_os = "linux"))]
         AdapterCommand::Diagnose {
             mut location,
             id,
@@ -116,7 +116,7 @@ pub(crate) async fn run(command: AdapterCommand) -> Result<()> {
                 location.catalog = Some(catalog_outside_workspace(catalog, &workspace)?);
             }
             super::print_json(
-                &windows::diagnose(
+                &runtime::diagnose(
                     &grant_executable,
                     &workspace,
                     &grant_source_workspace,
@@ -618,15 +618,20 @@ fn windows_link_count(file: &File) -> Result<u32> {
 
 // Execution is exposed only on Windows, where the granted .exe is started directly by
 // CreateProcess, with no implicit shell fallback for unrecognized executables.
-#[cfg(windows)]
-mod windows {
+#[cfg(any(windows, target_os = "linux"))]
+mod runtime {
     use super::*;
     use std::future::Future;
     use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Write};
+    #[cfg(windows)]
     use std::os::windows::ffi::OsStringExt;
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
+    #[cfg(windows)]
     use std::os::windows::io::{AsRawHandle, RawHandle};
-    use std::path::{Component, Prefix};
+    use std::path::Component;
+    #[cfg(windows)]
+    use std::path::Prefix;
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -654,7 +659,7 @@ mod windows {
         }
 
         let deadline = Instant::now() + DEADLINE;
-        let (mut child, stdin, stdout) = spawn_adapter(&program, false)?;
+        let (mut child, stdin, stdout, _tree) = spawn_adapter(&program, false)?;
         let result = match timeout_at(
             deadline,
             exchange(&mut child, &request, stdin, stdout, input),
@@ -702,10 +707,14 @@ mod windows {
             },
             MAX_FRAME_BYTES,
         )?;
+        #[cfg(target_os = "linux")]
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        #[cfg(windows)]
         let mut interrupt =
             tokio::signal::windows::ctrl_c().context("cannot register adapter Ctrl+C handler")?;
         let deadline = Instant::now() + DEADLINE;
-        let (mut child, stdin, stdout) = spawn_adapter(&program, true)?;
+        let (mut child, stdin, stdout, _tree) = spawn_adapter(&program, true)?;
         let response = complete_diagnosis(
             &mut child,
             deadline,
@@ -868,6 +877,7 @@ mod windows {
         Ok(bytes)
     }
 
+    #[cfg(windows)]
     fn resolve_program(grant: &Path) -> Result<PathBuf> {
         if !is_local_absolute_exe(grant) {
             bail!("adapter launch grant must name an absolute local .exe");
@@ -937,7 +947,23 @@ mod windows {
         if !target.is_file() {
             bail!("adapter source must be a regular file");
         }
+        #[cfg(target_os = "linux")]
+        let file = {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&target)?;
+            let actual = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            if actual != target || file.metadata()?.nlink() != 1 {
+                bail!("adapter source changed while opening or has multiple links");
+            }
+            file
+        };
+        #[cfg(windows)]
         const FILE_SHARE_READ: u32 = 1;
+        #[cfg(windows)]
         let file = fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
@@ -945,7 +971,8 @@ mod windows {
             .context("cannot open adapter source file")?;
         // Validate the opened object, not merely a path checked before open.
         // In particular a swapped junction must not redirect the actual read.
-        if final_path(&file)? != target {
+        #[cfg(windows)]
+        if final_path(&file)? != target || windows_link_count(&file)? != 1 {
             bail!("adapter source changed while opening");
         }
         let metadata = file.metadata()?;
@@ -961,6 +988,7 @@ mod windows {
         String::from_utf8(bytes).map_err(|_| anyhow!("adapter source must be UTF-8"))
     }
 
+    #[cfg(windows)]
     fn final_path(file: &File) -> Result<PathBuf> {
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -986,13 +1014,94 @@ mod windows {
         Ok(std::ffi::OsString::from_wide(&path[..len as usize]).into())
     }
 
-    fn spawn_adapter(program: &Path, diagnostic: bool) -> Result<(Child, PipeWriter, PipeReader)> {
+    #[cfg(target_os = "linux")]
+    fn is_local_absolute(path: &Path) -> bool {
+        path.is_absolute()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_program(grant: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        if !grant.is_absolute() {
+            bail!("adapter launch grant must name an absolute executable");
+        }
+        let program = checked_path(grant, false)?;
+        if program.metadata()?.permissions().mode() & 0o111 == 0 {
+            bail!("adapter launch grant must name an executable file");
+        }
+        Ok(program)
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ProcessTree(libc::pid_t);
+
+    #[cfg(target_os = "linux")]
+    fn bind_tree(child: &Child) -> Result<ProcessTree> {
+        Ok(ProcessTree(
+            child.id().context("adapter already exited")?.try_into()?,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ProcessTree {
+        fn drop(&mut self) {
+            // SAFETY: the spawned adapter leads its own process group, even
+            // when it exits first and a descendant keeps the pipe open.
+            unsafe {
+                libc::killpg(self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    type ProcessTree = std::os::windows::io::OwnedHandle;
+
+    #[cfg(windows)]
+    fn bind_tree(child: &Child) -> Result<ProcessTree> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        let child = child.raw_handle().context("adapter already exited")?;
+        // SAFETY: a new unnamed job transfers ownership exactly once. Its
+        // lifetime covers the exchange, including all error and timeout paths.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            let job = ProcessTree::from_raw_handle(handle);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            ) == 0
+                || AssignProcessToJobObject(handle, child) == 0
+            {
+                return Err(io::Error::last_os_error()).context("cannot bind adapter job");
+            }
+            Ok(job)
+        }
+    }
+
+    fn spawn_adapter(
+        program: &Path,
+        diagnostic: bool,
+    ) -> Result<(Child, PipeWriter, PipeReader, ProcessTree)> {
         // Only the explicit host path reaches Command. No manifest arguments,
         // environment or workspace path are passed. This is not a sandbox.
+        #[cfg(windows)]
         prevent_cli_stdio_inheritance().context("cannot protect CLI stdio handles")?;
         let (child_stdin, stdin) = io::pipe()?;
         let (stdout, child_stdout) = io::pipe()?;
         let mut command = Command::new(program);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = diagnostic;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
         if diagnostic {
             // The CLI observes Ctrl+C and owns termination of the direct child.
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -1007,9 +1116,11 @@ mod windows {
             .kill_on_drop(true)
             .spawn()
             .context("cannot start granted adapter")?;
-        Ok((child, stdin, stdout))
+        let tree = bind_tree(&child)?;
+        Ok((child, stdin, stdout, tree))
     }
 
+    #[cfg(windows)]
     fn prevent_cli_stdio_inheritance() -> io::Result<()> {
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -1036,12 +1147,14 @@ mod windows {
         Ok(())
     }
 
+    #[cfg(windows)]
     fn is_local_absolute(path: &Path) -> bool {
         path.is_absolute()
             && matches!(path.components().next(), Some(Component::Prefix(prefix))
                 if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
     }
 
+    #[cfg(windows)]
     fn is_local_absolute_exe(path: &Path) -> bool {
         is_local_absolute(path)
             && path
@@ -1161,7 +1274,7 @@ mod windows {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "adapter::windows::tests::diagnostic_child_for_cancellation_test",
+                    "adapter::runtime::tests::diagnostic_child_for_cancellation_test",
                 ])
                 .env("CODEFORGE_TEST_CANCELLATION_CHILD", "yes")
                 .stdin(Stdio::null())

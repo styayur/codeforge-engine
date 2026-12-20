@@ -257,5 +257,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         inline_modern_row(&server, &workspace)?,
     ];
     println!("{}", serde_json::to_string_pretty(&json!({"rows": rows}))?);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--require-dual-era")) {
+        for (index, row) in rows.iter().take(6).enumerate() {
+            let expected = if index < 3 {
+                "2024-11-05"
+            } else {
+                "2026-07-28"
+            };
+            assert_eq!(row["outcome"], "works");
+            assert_eq!(row["negotiated"], expected);
+            assert_eq!(row["listed_tools"], 13);
+            assert_eq!(row["inspect_is_error"], false);
+            if index >= 3 {
+                let wire = row["wire"].as_array().unwrap();
+                assert!(wire.iter().any(|v| v["method"] == "server/discover"));
+                assert!(!wire.iter().any(|v| v["method"] == "initialize"));
+            }
+        }
+        assert_eq!(rows[6]["responses"][0]["listed_tools"], 13);
+        assert_eq!(rows[6]["responses"][1]["is_error"], false);
+    }
     Ok(())
 }

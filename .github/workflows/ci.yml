@@ -171,6 +171,9 @@ jobs:
           fi
           mkdir -p acceptance
           echo "verifying $archive -> $binary"
+          mkdir -p acceptance/empty-project
+          cargo run --locked --manifest-path scripts/probes/rmcp-v316-era-matrix/Cargo.toml -- \
+            "$binary" acceptance/empty-project --require-dual-era | tee acceptance/official-sdk.log
           ${{ matrix.python }} -X utf8 scripts/verify_mcp_agent_acceptance.py "$binary" 2>&1 | tee acceptance/agent_acceptance.log
           ${{ matrix.python }} -X utf8 scripts/verify_server_side_success_flow.py "$binary" 2>&1 | tee acceptance/server_side_success.log
           ${{ matrix.python }} -X utf8 scripts/verify_real_toolchain_success_flow.py "$binary" --bundle-output acceptance/evidence-bundle.zip 2>&1 | tee acceptance/real_toolchain_success.log

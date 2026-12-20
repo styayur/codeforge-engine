@@ -382,7 +382,13 @@ pub(crate) fn prepare_publication(
 
 pub(crate) fn publication_barrier() -> Result<(), ToolError> {
     #[cfg(debug_assertions)]
-    if let Ok(path) = std::env::var("CODEFORGE_TEST_EVIDENCE_PUBLICATION_BARRIER") {
+    test_barrier("CODEFORGE_TEST_EVIDENCE_PUBLICATION_BARRIER")?;
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn test_barrier(variable: &str) -> Result<(), ToolError> {
+    if let Ok(path) = std::env::var(variable) {
         let path = PathBuf::from(path);
         std::fs::write(path.with_extension("ready"), b"locked").map_err(io_error)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -776,6 +782,8 @@ pub(crate) fn cleanup(
                 .map_err(|e| cleanup_failure(&dir, &deleted, released, &e.to_string()))?;
             released += bytes.len() as u64;
             deleted.push(intent.artifact.name.clone());
+            #[cfg(debug_assertions)]
+            test_barrier("CODEFORGE_TEST_DISPOSAL_BARRIER")?;
             #[cfg(debug_assertions)]
             if std::env::var_os("CODEFORGE_TEST_FAIL_DISPOSAL_COMPLETION").is_some() {
                 return Err(cleanup_failure(
