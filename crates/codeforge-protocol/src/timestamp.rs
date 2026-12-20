@@ -265,6 +265,9 @@ mod tests {
 
     #[test]
     fn strict_rfc3339_timestamp_parser_keeps_legacy_import_boundaries() {
+        let mut oracle = include_str!("../tests/fixtures/chrono-strict-0.4.46.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
         for (input, expected) in [
             ("2000-01-01T00:00:00Z", "2000-01-01T00:00:00Z"),
             ("2000-01-01t00:00:00z", "2000-01-01T00:00:00Z"),
@@ -287,10 +290,7 @@ mod tests {
                 expected,
                 "{input}"
             );
-            let legacy = DateTime::parse_from_rfc3339(input)
-                .expect(input)
-                .with_timezone(&Utc);
-            assert_eq!(serde_json::to_value(legacy).unwrap(), expected, "{input}");
+            assert_eq!(oracle.next().unwrap(), serde_json::json!([input, expected]));
         }
         for input in [
             "2000-1-01T00:00:00Z",
@@ -317,8 +317,9 @@ mod tests {
             "2000-01-01T00:00:00+00:\u{a0}00",
         ] {
             assert!(Timestamp::parse_from_rfc3339(input).is_err(), "{input}");
-            assert!(DateTime::parse_from_rfc3339(input).is_err(), "{input}");
+            assert_eq!(oracle.next().unwrap(), serde_json::json!([input, null]));
         }
+        assert!(oracle.next().is_none());
     }
 
     #[test]
