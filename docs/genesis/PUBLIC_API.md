@@ -47,3 +47,16 @@ JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CL
 - 回拨到持久观测高水位之前拒绝清理。篡改/缺失不记为清理成功，非法/外根/链接记录保守拒绝，不删除清单、规则、处置日志或未知文件。已清理旧引用使导出续链 `content_integrity` 为 `unverified`，重哈希不升级来源或签名。
 
 参见 [EVIDENCE_MODEL §11](EVIDENCE_MODEL.md#11-g4-持久保留到期与可重试清理独立开发增量)。跨 sink、非协作写入竞态、所有发布崩溃恢复、默认凭据脱敏与签名不是此增量的完成声明。
+
+## 默认凭据输出脱敏（独立开发增量）
+
+- `codeforge_protocol::redaction::CredentialRedactor` 提供有界输出投影。识别明确凭据字段与常见命名后缀、分离或等号 argv、Authorization Bearer/Basic、Cookie/Set-Cookie、URL userinfo、常见提供者 token 前缀与私钥块；每次调用仅在内存中记住明确字段/argv/环境的值，以遮蔽原值回显。不做熵扫描，不保存凭据字典。
+- MCP 对工具结果、源片段、预览 diff 与错误详情应用投影；实际工具输入、执行 argv/env、预览缓存、apply/undo 和磁盘事务记录不改。路径、关联 ID 与既有摘要作为结构身份保留，不能把脱敏后的 diff 当作可直接应用的补丁，或把原文件摘要当作显示文本的摘要。
+- 详细验证结果的命令显示、stdout/stderr 与错误消息先脱敏，再截取 500 字符摘要；输出捕获已截断时省略内容，仅保留退出码、原因与截断说明。原始 `run_scoped_command`/`ProcessResult` 仍供解析与执行调用方使用，不承诺其原始数据脱敏。MCP 会话关联保存的是详细验证输出投影。
+- 开发候选的 `plan_hash` 改为不透明、随机的会话关联身份，不再公开含凭据 argv 的普通 SHA-256，避免已知计划结构下对低熵值作离线候选比较。内部仍按原始 checks 摘要与工作区匹配，不用脱敏结果判断执行；同一缓存项身份稳定，凭据变化不别名化。缓存最多 64 项，闲置 30 分钟到期，按最久未使用项淘汰；进程重启、到期或淘汰后须重新获取计划，旧身份拒绝执行。账本保存对外身份，既有预览缓存、事务与磁盘证据不迁移。
+- `verification_plan` 与 `verification_run` 的 `EvidenceItem.hash` 分别绑定最终脱敏后 `data` 的紧凑 JSON 字节（`serde_json::to_vec`），是显示字节摘要，不是 `plan_hash` 关联身份或原始执行摘要；随机 `plan_id` 变化也会改变计划显示摘要。这不是源代码或宿主动态环境的完整身份承诺。
+- 新 JSON/SARIF 工件在结构化诊断投影之后序列化，Markdown 同样经过扫描；内容寻址、工件 SHA-256、bundle hash 与清单摘要均绑定实际写出的脱敏后字节。清单仍为 schema 2，`redaction.applied:true` 表示执行了投影，`replacements` 另报替换次数，`scanned_bytes` 为累计访问的 UTF-8 文本字节（可含重复投影），不是原始文件覆盖率。
+- share 仍先裁减为允许字段，再真实扫描输出，并报告 `redaction`；字段裁减本身不是脱敏。没有命中不等于没有秘密，路径/ID、未知格式、编码/拆分/混淆或已截断的源片段、原始输入与日志等不受全部秘密识别承诺；错误输出也不构成传输层所有日志的覆盖声明。
+- 识别器还会遮蔽自定义 `*_secret` 字段与 `--*-secret` argv、嵌套数值凭据及其 JSON 转义回显，并覆盖含转义引号或未闭合引号的赋值值。fleet 格式化器失败消息在成功判定之后，以该次命令 argv 投影 stderr 再写入运行摘要。
+- 以下本地出口不在此投影内，属于明确限制：fleet `EvidenceWriter` 的 report/SARIF/patch.diff/工具快照（patch 须保持可应用）、CLI 顶层 `error:` 与 `--json` 输出、Desktop IPC 返回与错误文本、benchmark/doctor 版本探测首行。它们面向本机操作者，转发前须自行处理。
+- 不重新扫描或静默改写旧证据、事务、规则或完整性摘要，历史未脱敏内容仍需操作者按原授权边界处理。该单元独立于 #104，不改变正式 rc.5 的 12 项工具或发布资产，不代表签名、真实 Agent 使用新增清理工具或整个 G4/G5/Genesis/Stable 完成。

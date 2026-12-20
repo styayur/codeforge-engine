@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod adapter_v1;
+pub mod redaction;
 
 pub type Result<T, E = ProtocolError> = std::result::Result<T, E>;
 
