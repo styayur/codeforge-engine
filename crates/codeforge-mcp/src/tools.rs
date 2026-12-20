@@ -1606,6 +1606,7 @@ impl McpServer {
                 &writer,
                 history.prev_hash.as_deref(),
                 history.previous_timestamp,
+                max_retained_bytes.is_some(),
             )? {
                 history = recheck_previous_manifest(&evidence_dir)?;
                 warnings.push(Warning {

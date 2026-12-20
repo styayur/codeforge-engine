@@ -1773,6 +1773,15 @@ async fn killed_after_lease_recovers_verified_manifest_once_and_refuses_tamperin
     let mut retry = Session::spawn(&root).await;
     retry.initialize().await;
     let args = json!({"root":root,"destination":{"kind":"path"}});
+    let mut capped = args.clone();
+    capped["max_retained_bytes"] = json!(0);
+    let refused = retry.call("evidence_export", capped, None).await;
+    assert_eq!(
+        payload(&refused)["error"]["code"],
+        "CF_EVIDENCE_RECOVERY_REQUIRED"
+    );
+    assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+    assert!(manifests(&root).is_empty());
     std::fs::write(&stage, b"{}").unwrap();
     let rejected = retry.call("evidence_export", args.clone(), None).await;
     assert_eq!(

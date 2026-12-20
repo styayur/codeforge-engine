@@ -178,14 +178,29 @@ impl CredentialRedactor {
 
     pub fn text(&mut self, input: &str) -> String {
         self.scanned_bytes += input.len() as u64;
-        let mut output = input.to_owned();
+        // Mark ranges on the original bytes only. Never treat the mask as a
+        // second credential when the input includes short, overlapping secrets.
+        let mut masked = vec![false; input.len()];
         for value in &self.known {
-            self.replacements += output.matches(value).count() as u64;
-            output = output.replace(value, MASK);
+            for (offset, hit) in input.match_indices(value) {
+                masked[offset..offset + hit.len()].fill(true);
+            }
         }
         for rule in RULES.iter() {
-            self.replacements += rule.find_iter(&output).count() as u64;
-            output = rule.replace_all(&output, MASK).into_owned();
+            for hit in rule.find_iter(input) {
+                masked[hit.range()].fill(true);
+            }
+        }
+        let mut output = String::with_capacity(input.len());
+        let mut active = false;
+        for (offset, ch) in input.char_indices() {
+            if !masked[offset] {
+                output.push(ch);
+            } else if !active {
+                output.push_str(MASK);
+                self.replacements += 1;
+            }
+            active = masked[offset];
         }
         output
     }
@@ -274,6 +289,15 @@ impl CredentialRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masks_are_never_expanded_by_subsequent_known_values() {
+        let mut redactor = CredentialRedactor::default();
+        for value in ["D", "E", "A", "C", "T", "R", "🔒"] {
+            redactor.remember(value);
+        }
+        assert_eq!(redactor.text(&"D🔒".repeat(65536)), MASK);
+    }
 
     #[test]
     fn display_boundaries_leave_original_records_intact() {

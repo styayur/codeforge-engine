@@ -704,6 +704,83 @@ pub fn bind_tree(child: &tokio::process::Child) -> std::io::Result<ProcessTree> 
     }
 }
 
+/// Launch a trusted command with process-tree ownership established before
+/// the child can run. Callers configure their own pipes and enforce grants.
+pub fn spawn_owned(
+    command: &mut tokio::process::Command,
+    new_group: bool,
+) -> std::io::Result<(tokio::process::Child, ProcessTree)> {
+    #[cfg(unix)]
+    {
+        let _ = new_group;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED};
+        command.creation_flags(
+            CREATE_SUSPENDED
+                | if new_group {
+                    CREATE_NEW_PROCESS_GROUP
+                } else {
+                    0
+                },
+        );
+    }
+    let child = command.kill_on_drop(true).spawn()?;
+    let tree = bind_tree(&child)?;
+    #[cfg(windows)]
+    resume_bound_child(
+        child
+            .id()
+            .ok_or_else(|| std::io::Error::other("child exited"))?,
+    )?;
+    Ok((child, tree))
+}
+
+#[cfg(windows)]
+fn resume_bound_child(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::{Diagnostics::ToolHelp::*, Threading::*};
+    // SAFETY: the target was started suspended and assigned to a kill-on-close
+    // job. Only resume its sole primary thread, rechecking ownership on the
+    // opened handle. On any error the caller drops the job and child.
+    unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut found = Thread32First(snapshot.as_raw_handle(), &mut entry);
+        while found != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let raw = OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                    0,
+                    entry.th32ThreadID,
+                );
+                if raw.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let thread = OwnedHandle::from_raw_handle(raw);
+                if GetProcessIdOfThread(thread.as_raw_handle()) != pid
+                    || ResumeThread(thread.as_raw_handle()) != 1
+                {
+                    return Err(std::io::Error::other("cannot resume suspended job member"));
+                }
+                return Ok(());
+            }
+            found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+        }
+        Err(std::io::Error::other("suspended child thread not found"))
+    }
+}
+
 fn spawn_scoped(
     spec: &ScopedCommandSpec,
     interactive: bool,
@@ -792,19 +869,15 @@ fn spawn_scoped(
             Stdio::piped()
         })
         .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
     command.env_clear();
     for (key, value) in &spec.env {
         command.env(key, value);
     }
 
-    let child = command.spawn().map_err(|source| VerificationError::Start {
+    spawn_owned(&mut command, false).map_err(|source| VerificationError::Start {
         program: spec.program.clone(),
         source,
-    })?;
-    let tree = bind_tree(&child)?;
-    Ok((child, tree))
+    })
 }
 
 /// One request/response session. The same grants, environment, cwd checks and

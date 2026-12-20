@@ -66,9 +66,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         PathBuf::from(args.next().ok_or("fixture workspace required")?).canonicalize()?;
     let missing = workspace.join("absent-probe-subdirectory");
     assert!(!missing.exists());
-    std::fs::write(
-        workspace.join(".codeforge.toml"),
-        "[commands.syntax]\nprogram = \"ping\"\nargs = [\"-n\", \"21\", \"127.0.0.1\"]\ncwd = \".\"\ntimeout_secs = 60\n",
+    use std::io::Write;
+    std::fs::File::create_new(workspace.join(".codeforge.toml"))?.write_all(
+        b"[commands.syntax]\nprogram = \"ping\"\nargs = [\"-n\", \"21\", \"127.0.0.1\"]\ncwd = \".\"\ntimeout_secs = 60\n",
     )?;
     let transport = || {
         let mut command = tokio::process::Command::new(&server);

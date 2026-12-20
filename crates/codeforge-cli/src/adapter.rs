@@ -1032,7 +1032,7 @@ mod runtime {
         Ok(program)
     }
 
-    use codeforge_verification::{ProcessTree, bind_tree};
+    use codeforge_verification::{ProcessTree, spawn_owned};
 
     fn spawn_adapter(
         program: &Path,
@@ -1045,27 +1045,15 @@ mod runtime {
         let (child_stdin, stdin) = io::pipe()?;
         let (stdout, child_stdout) = io::pipe()?;
         let mut command = Command::new(program);
-        #[cfg(target_os = "linux")]
-        {
-            let _ = diagnostic;
-            command.process_group(0);
-        }
-        #[cfg(windows)]
-        if diagnostic {
-            // The CLI observes Ctrl+C and owns termination of the direct child.
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-        }
-        let child = command
+        command
             .current_dir(program.parent().context("launch grant has no parent")?)
             .env_clear()
             .stdin(child_stdin)
             .stdout(child_stdout)
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("cannot start granted adapter")?;
-        let tree = bind_tree(&child)?;
+            .kill_on_drop(true);
+        let (child, tree) =
+            spawn_owned(&mut command, diagnostic).context("cannot start granted adapter")?;
         Ok((child, stdin, stdout, tree))
     }
 

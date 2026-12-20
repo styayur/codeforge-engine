@@ -134,6 +134,7 @@ function Get-UninstallEntry {
 
 function Install-Silently([string] $Setup, [string] $Tag) {
     $process = Start-Process -FilePath $Setup -ArgumentList '/S' -PassThru -Wait
+    if ($process.ExitCode -ne 0) { throw "installer for $Tag exited with $($process.ExitCode)" }
     $entry = Wait-Until { Get-UninstallEntry | Where-Object { $_.DisplayVersion -eq $Tag.TrimStart('v') } } 120 "uninstall entry for $Tag"
     $installDir = Split-Path -Parent ($entry.UninstallString.Trim('"'))
     $exe = Get-ChildItem $installDir -Filter '*.exe' | Where-Object { $_.Name -notlike 'uninstall*' } | Select-Object -First 1
@@ -230,6 +231,7 @@ try {
     $toSetup = Get-Installer $ToTag
     $env:GH_TOKEN = $null
 
+    if ((Split-Path -Leaf $fromSetup) -like 'ergondesu_*') { $Product = 'Ergondesu' }
     $old = Install-Silently $fromSetup $FromTag
     $app = Start-App $old 'from'
     Stop-App $app
@@ -238,7 +240,8 @@ try {
     New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
     Set-Content -Path $sentinel -Value 'kept across upgrade'
 
-    if ($CandidateDir) { $Product = "Ergondesu" }
+    $modern = $CandidateDir -or ((Split-Path -Leaf $toSetup) -like 'ergondesu_*')
+    $Product = if ($modern) { 'Ergondesu' } else { 'CodeForge Engine' }
     $new = Install-Silently $toSetup $ToTag
     $entries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
         ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -in @('CodeForge Engine', 'Ergondesu') })
@@ -248,14 +251,14 @@ try {
 
     if (-not (Test-Path -LiteralPath $sentinel)) { throw 'upgrade lost user data' }
     $fixture = Join-Path $Work 'cf-desktop-fixture-示例'
-    if ($CandidateDir) { $fixture = Join-Path $fixture ('工程路径' * 40) }
+    if ($modern) { $fixture = Join-Path $fixture ('工程路径' * 40) }
     New-Item -ItemType Directory -Force -Path (Join-Path $fixture 'src') | Out-Null
     Set-Content -Path (Join-Path $fixture 'Cargo.toml') -Value "[package]`nname = `"cf-desktop-fixture`"`nversion = `"0.1.0`"`nedition = `"2021`"`n"
     Set-Content -Path (Join-Path $fixture 'src\lib.rs') -Value "pub fn add(a: i32, b: i32) -> i32 {`n    a + b`n}`n"
     $before = Get-TreeDigest $fixture
     $app = Start-App $new 'to'
     Open-Repository $app $fixture
-    if ($CandidateDir) {
+    if ($modern) {
         $null = Wait-Until { Find-Named $app.Root $fixture } 30 'display path without verbatim prefix'
         Step 'path_display' @{ conventional_path = $true }
     }
@@ -264,6 +267,7 @@ try {
     Step 'workspace' @{ fixture_tree_unchanged_by_open = ((Get-TreeDigest $fixture) -eq $before) }
 
     $process = Start-Process -FilePath $new.Uninstaller -ArgumentList '/S' -PassThru -Wait
+    if ($process.ExitCode -ne 0) { throw "uninstaller exited with $($process.ExitCode)" }
     $null = Wait-Until { -not (Get-UninstallEntry) -and -not (Test-Path $new.Exe) } 120 'uninstall to finish'
     Step 'uninstall' @{ uninstaller_exit = $process.ExitCode; uninstall_entry_removed = $true; executable_removed = $true; install_dir_remaining = (Test-Path $new.Dir); webview_data_dir_remaining = (Test-Path $dataDir) }
     $Record.outcome = 'pass'

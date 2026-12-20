@@ -36,14 +36,16 @@ def parse_checksums(path: Path) -> dict[str, str]:
 
 def validate_prerelease(directory: Path, tag: str, platform: str) -> None:
     version = tag.removeprefix("v")
+    legacy = re.fullmatch(r"v2\.0\.0-rc\.[1-5]", tag) is not None
+    prefix, product = ("codeforge", "CodeForge.Engine") if legacy else ("ergondesu", "ergondesu")
     windows = {
-        f"ergondesu-{kind}-{tag}-x86_64-pc-windows-msvc.zip" for kind in ("cli", "mcp")
-    } | {f"ergondesu_{version}_x64-setup.exe"}
+        f"{prefix}-{kind}-{tag}-x86_64-pc-windows-msvc.zip" for kind in ("cli", "mcp")
+    } | {f"{product}_{version}_x64-setup.exe"}
     if "-" not in tag:
-        windows.add(f"ergondesu_{version}_x64_en-US.msi")
+        windows.add(f"{product}_{version}_x64_en-US.msi")
     linux = {
-        f"ergondesu-{kind}-{tag}-x86_64-unknown-linux-gnu.tar.gz" for kind in ("cli", "mcp")
-    } | {f"ergondesu_{version}_amd64.{suffix}" for suffix in ("AppImage", "deb")}
+        f"{prefix}-{kind}-{tag}-x86_64-unknown-linux-gnu.tar.gz" for kind in ("cli", "mcp")
+    } | {f"{product}_{version}_amd64.{suffix}" for suffix in ("AppImage", "deb")}
     expected = {"windows": windows, "linux": linux, "all": windows | linux}[platform]
     actual = {path.name for path in directory.iterdir() if path.is_file()}
     if actual != expected:

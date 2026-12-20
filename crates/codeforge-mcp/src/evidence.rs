@@ -422,6 +422,7 @@ pub(crate) fn recover_publication(
     writer: &ArtifactWriter<'_>,
     previous: Option<&str>,
     previous_timestamp: Option<u64>,
+    capped: bool,
 ) -> Result<bool, ToolError> {
     let dir = directory(workspace)?;
     let mut ready = None;
@@ -439,6 +440,13 @@ pub(crate) fn recover_publication(
             // Interrupted before the commit point. Preserve unowned files.
             continue;
         };
+        if capped {
+            return Err(ToolError::new(
+                "CF_EVIDENCE_RECOVERY_REQUIRED",
+                ErrorKind::Conflict,
+                "pending retained publication; inspect and retry an authorized uncapped export before capped publication",
+            ));
+        }
         let bytes = read(&dir, &name)?.ok_or_else(|| transient("pending manifest disappeared"))?;
         let manifest = format!("manifest-{}.json", &id[..12]);
         let value: Value = serde_json::from_slice(&bytes).map_err(|e| conflict(e.to_string()))?;

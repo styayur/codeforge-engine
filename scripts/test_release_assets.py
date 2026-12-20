@@ -42,6 +42,15 @@ class Inventory(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 assets.parse_checksums(self.manifest)
 
+    def test_historical_payloads_keep_their_original_brand(self):
+        for name in ("codeforge-cli-v2.0.0-rc.5-x86_64-pc-windows-msvc.zip",
+                     "codeforge-mcp-v2.0.0-rc.5-x86_64-pc-windows-msvc.zip",
+                     "CodeForge.Engine_2.0.0-rc.5_x64-setup.exe"):
+            (self.root / name).touch()
+        assets.validate_prerelease(self.root, "v2.0.0-rc.5", "windows")
+        with self.assertRaises(SystemExit):
+            assets.validate_prerelease(self.root, "v2.0.0", "windows")
+
     def test_stable_requires_both_windows_installers(self):
         for name in ("ergondesu-cli-v2.0.0-x86_64-pc-windows-msvc.zip",
                      "ergondesu-mcp-v2.0.0-x86_64-pc-windows-msvc.zip",

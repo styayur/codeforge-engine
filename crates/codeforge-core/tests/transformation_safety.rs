@@ -39,9 +39,20 @@ async fn reviewed_standard_string_fix_is_idempotent_and_parseable() {
         [PermissionLevel::Write],
         Vec::<String>::new(),
     )]));
-    engine
+    let transaction = engine
         .apply_preview(&preview, "idempotency fixture", false)
         .expect("apply");
+    let history = temp
+        .path()
+        .join(".codeforge/history")
+        .join(format!("{}.json", transaction.id));
+    let saved = fs::read(&history).unwrap();
+    assert!(
+        matches!(denied.undo(&transaction.id), Err(codeforge_core::CoreError::Io(e))
+        if e.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(fs::read(&history).unwrap(), saved);
+    assert!(!temp.path().join(".codeforge/workspace.lock").exists());
     assert_eq!(
         fs::read_to_string(&path).expect("read"),
         "fn check(value: &str) -> bool {\n    value.is_empty()\n}\n"

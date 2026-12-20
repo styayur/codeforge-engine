@@ -125,6 +125,7 @@ package=$(dpkg-deb -f "$new_deb" Package)
 sudo apt-get install -y "$old_deb"
 step --arg pkg "$package" --arg version "$(dpkg-query -W -f='${Version}' "$package")" --arg bin "$(package_binary "$package")" \
   '{step:"deb_install", package:$pkg, installed_version:$version, binary:$bin}'
+if [[ "$(basename "$old_deb")" == ergondesu_* ]]; then title=Ergondesu; fi
 launch deb-from "$(package_binary "$package")"
 data_dir="$HOME/.local/share/$identifier"
 mkdir -p "$data_dir"
@@ -135,7 +136,7 @@ test "$(dpkg-query -W -f='${Version}' "$package")" = "$(dpkg-deb -f "$new_deb" V
 grep -Fxq 'kept across upgrade' "$data_dir/upgrade-sentinel.txt"
 step --arg version "$(dpkg-query -W -f='${Version}' "$package")" --argjson kept "$( [ -f "$data_dir/upgrade-sentinel.txt" ] && echo true || echo false )" \
   '{step:"deb_upgrade", installed_version:$version, sentinel_kept:$kept}'
-if [ -n "${4:-}" ]; then title=Ergondesu; fi
+if [[ -n "${4:-}" || "$(basename "$new_deb")" == ergondesu_* ]]; then title=Ergondesu; fi
 launch deb-to "$(package_binary "$package")"
 bin=$(package_binary "$package")
 

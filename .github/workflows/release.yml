@@ -339,6 +339,10 @@ jobs:
           if [[ "$RELEASE_TAG" == v2.0.0 ]]; then title="Ergondesu v2.0.0 — Genesis"; fi
           flags=(--draft --latest=false)
           if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+          # Resolve the live ref (including annotated tags) immediately before draft creation.
+          live_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq '.sha')
+          test "$live_commit" = "$GITHUB_SHA"
+          test "$live_commit" = "$(jq -r .commit artifacts/source.json)"
           gh release create "$RELEASE_TAG" artifacts/* --verify-tag \
             --title "$title" --notes-file "docs/releases/$RELEASE_TAG.md" "${flags[@]}"
       - name: Download the draft independently and verify every subject

@@ -60,6 +60,7 @@ impl Transport<RoleClient> for Traced {
 fn command(server: &Path, workspace: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(server);
     command
+        .kill_on_drop(true)
         .env("CODEFORGE_ALLOW_EXECUTE", "0")
         .env("CODEFORGE_ALLOW_WRITE", "0")
         .env("CODEFORGE_GRANT_WORKSPACES", workspace);
@@ -120,15 +121,19 @@ async fn sdk_row(
             let info = running.peer_info().ok_or("missing peer info")?;
             row["outcome"] = json!("works");
             row["negotiated"] = serde_json::to_value(&info.protocol_version)?;
-            row["listed_tools"] = json!(running.list_all_tools().await?.len());
-            let inspect = running
-                .call_tool(
+            let deadline = Duration::from_secs(20);
+            let tools = tokio::time::timeout(deadline, running.list_all_tools()).await??;
+            row["listed_tools"] = json!(tools.len());
+            let inspect = tokio::time::timeout(
+                deadline,
+                running.call_tool(
                     CallToolRequestParams::new("project_inspect")
                         .with_arguments(object!({"root": workspace, "max_files": 8})),
-                )
-                .await?;
+                ),
+            )
+            .await??;
             row["inspect_is_error"] = json!(inspect.is_error);
-            running.cancel().await?;
+            tokio::time::timeout(deadline, running.cancel()).await??;
         }
     }
     row["wire"] = json!(wire(&trace));

@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import io
+import json
+import subprocess
 from pathlib import Path, PurePosixPath
 import tarfile
 import tomllib
@@ -67,6 +69,12 @@ def main():
         resolved = [(p["version"], p.get("source")) for p in packages if p["name"] == "serde_with"]
         if resolved != [("3.25.0", None)]:
             raise SystemExit("unexpected serde_with source")
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--format-version", "1", "--all-features", "--locked"], cwd=ROOT))
+        sources = [Path(p["manifest_path"]).resolve(strict=True) for p in metadata["packages"]
+                   if p["name"] == "serde_with"]
+        if sources != [(VENDOR / "Cargo.toml").resolve(strict=True)]:
+            raise SystemExit("resolved serde_with is not the verified vendor tree")
     print(f"Verified {len(files)} files against {SHA256}, three weak forwards removed")
 
 
