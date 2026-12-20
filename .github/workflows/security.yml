@@ -24,6 +24,14 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # originally v2, v2.9.3
+      - name: Verify the serde_with source and the full workspace dependency graph
+        run: |
+          python3 scripts/verify_serde_with.py
+          cargo tree --workspace --all-features --target all -e all --locked > "$RUNNER_TEMP/features.txt"
+          cargo metadata --format-version 1 --all-features --locked > "$RUNNER_TEMP/metadata.json"
+          jq -e 'all(.packages[]; .name != "chrono") and
+            all(.resolve.nodes[] | select(.id | contains("serde_with#"));
+              all(.features[]; startswith("chrono") | not))' "$RUNNER_TEMP/metadata.json"
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: Audit Rust dependencies

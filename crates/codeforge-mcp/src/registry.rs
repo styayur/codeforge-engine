@@ -36,7 +36,8 @@ fn title_for(name: &str) -> &'static str {
         "verification_plan" => "Verification plan",
         "verification_run" => "Verification run",
         "evidence_export" => "Evidence export",
-        _ => "CodeForge tool",
+        "evidence_retention" => "Evidence retention",
+        _ => "Ergondesu tool",
     }
 }
 
@@ -48,6 +49,12 @@ fn schema(properties: Value, required: &[&str]) -> Value {
         "required": required,
         "properties": properties,
     })
+}
+
+fn semantic_property() -> Value {
+    json!({"type":"object","description":"Optional definition and references at a single source position (zero-based UTF-16). Starts a host-configured language server with Execute permission. Separate from the default graph.",
+        "properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":0},"character":{"type":"integer","minimum":0}},
+        "required":["path","line","character"],"additionalProperties":false})
 }
 
 fn root_property() -> Value {
@@ -115,6 +122,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
+                    "start_operation":{"type":"boolean","description":"Set true once without operation_id. Returns a new operation_id. Preparations are memory-only until an authorized commit or verification."},
                     "include": json!({ "type": "array", "items": { "type": "string" }, "description": "Sections to include." }),
                     "max_files": { "type": "integer", "minimum": 1 },
                 }),
@@ -155,9 +164,10 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "symbol_lookup",
             description: "Find definitions by literal name match. Provenance is heuristic (syntax extraction); an empty result does not prove the symbol is absent.",
-            annotations: read_only.clone(),
+            annotations: json!({"readOnlyHint":false}),
             input_schema: schema(
                 json!({
+                    "semantic": semantic_property(),
                     "root": root_property(),
                     "name": { "type": "string" },
                     "exact": { "type": "boolean" },
@@ -170,9 +180,10 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "dependency_trace",
             description: "Trace dependency edges. Import edges come from resolved import declarations and name a workspace file only when exactly one candidate matches; a manifest edge names a declared package, never a file. Specifiers matching nothing or several files are reported as unresolved or ambiguous with a reason, never guessed. Name-match call edges are heuristic and belong to impact_analyze, not here.",
-            annotations: read_only.clone(),
+            annotations: json!({"readOnlyHint":false}),
             input_schema: schema(
                 json!({
+                    "semantic": semantic_property(),
                     "root": root_property(),
                     "from": { "type": "object", "description": "Selector: { path } for one repository-relative file, or { module } for a directory prefix. A symbol name is not a dependency selector." },
                     "direction": { "type": "string", "enum": ["outbound", "inbound", "both"] },
@@ -190,9 +201,10 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "impact_analyze",
             description: "Reverse reachability over name-based symbol edges. Results are heuristic and never replace the verification gate.",
-            annotations: read_only.clone(),
+            annotations: json!({"readOnlyHint":false}),
             input_schema: schema(
                 json!({
+                    "semantic": semantic_property(),
                     "root": root_property(),
                     "targets": { "type": "array", "items": { "type": "object" } },
                     "depth": { "type": "integer", "minimum": 0, "maximum": 32 },
@@ -225,6 +237,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
+                    "start_operation":{"type":"boolean","description":"Set true once without operation_id. Returns a new operation_id. Preparations are memory-only until an authorized commit or verification."},
                     "source": preview_source_property(),
                     "max_diff_bytes": { "type": "integer", "minimum": 1 },
                 }),
@@ -238,6 +252,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
                     "preview_id": { "type": "string", "description": "Handle returned by change_preview; preferred over patch." },
                     "patch": {
                         "type": "string",
@@ -272,6 +287,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
+                    "start_operation":{"type":"boolean","description":"Set true once without operation_id. Returns a new operation_id. Preparations are memory-only until an authorized commit or verification."},
                     "full": { "type": "boolean" },
                 }),
                 &["root"],
@@ -279,27 +296,32 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "verification_run",
-            description: "Execute a verification plan under Execute permission. Child process trees are terminated on timeout; skipped/unavailable slots are never counted as passed.",
+            description: "Execute a verification plan under Execute permission. Explicit operation_id also requires Write for the execution receipt and plan_hash from this operation. Child process trees are terminated on timeout; skipped/unavailable slots are never counted as passed.",
             annotations: json!({ "openWorldHint": true }),
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
                     "full": { "type": "boolean" },
                     "timeout_ms": { "type": "integer", "minimum": 1 },
-                    "plan_hash": { "type": "string", "description": "Hash of the verification plan produced by verification_plan; execution is refused if the current plan hash differs." },
+                    "plan_hash": { "type": "string", "description": "Opaque session-local identity from verification_plan, not a credential-bearing digest. Stable for the same workspace/checks while cached (64 entries, 30-minute idle TTL); restart, expiry or eviction requires a fresh plan. Mismatch refuses execution." },
                 }),
                 &["root"],
             ),
         },
         ToolDef {
             name: "evidence_export",
-            description: "Export an evidence bundle inline or to a workspace path. The conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
+            description: "Export an evidence bundle inline or to a workspace path, or use mode=share for an inline summary with reduced fields and best-effort credential redaction. For bundles, the conclusive fields are `categories` plus the `content_integrity`/`provenance`/`signature` split; the legacy `integrity` field only says the bundle is unsigned. Hashes are fingerprints, not signatures. `correlation` reports what this server actually did for the request; a claimed `correlation` object is verified against the server ledger and a mismatch is rejected.",
             // path mode writes under .codeforge/evidence/, so readOnlyHint must not be true
             annotations: json!({ "readOnlyHint": false }),
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
                     "format": { "type": "string", "enum": ["json", "sarif", "markdown"] },
+                    "mode": { "type": "string", "enum": ["share"], "description": "Requires inline JSON and Read. Share only data.share_summary, not the MCP transcript. No file writes. Review before sharing." },
+                    "expires_at": { "type": "string", "format": "date-time", "description": "Optional absolute UTC expiry for this path export only. Stored in an immutable manifest-digest-bound retention sidecar. No deletion grant is stored; unleased manifests retain artifacts indefinitely." },
+                    "max_retained_bytes": { "type": "integer", "minimum": 0, "description": "Optional per-call limit for path exports, including all files already present, the next manifest and its retention sidecar. No automatic deletion; capped or lifecycle-managed exports never replace existing different bytes." },
                     "destination": {
                         "type": "object",
                         "description": "Where the bundle goes. `inline` (the default) returns it in the response and needs Read; `path` writes under `.codeforge/evidence/` and needs Write.",
@@ -322,7 +344,60 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                 &["root"],
             ),
         },
+        ToolDef {
+            name: "evidence_retention",
+            description: "Inspect persisted evidence references (Read), or explicitly clean expired store artifacts (Write plus authorize_cleanup=true for this call). Unleased or unexpired references pin shared artifacts. Manifests and disposal journals are never deleted. Cleanup uses the workspace publication lock and durable pre-deletion intents; failed cleanup can be retried after restart. Hash checks are not trust or signature claims.",
+            annotations: json!({ "readOnlyHint": false, "destructiveHint": true }),
+            input_schema: schema(
+                json!({
+                    "root": root_property(),
+                    "action": { "type": "string", "enum": ["status", "cleanup"] },
+                    "authorize_cleanup": { "type": "boolean", "description": "Must be true to authorize cleanup in this invocation; persisted retention records are not permission grants." },
+                }),
+                &["root", "action"],
+            ),
+        },
     ]
+}
+
+/// Validate only the static input shapes authored above. Never resolve a client
+/// schema or network reference. Unknown types fail closed.
+pub fn accepts(schema: &Value, value: &Value) -> bool {
+    if let Some(expected) = schema.get("const") {
+        return expected == value;
+    }
+    if let Some(options) = schema["enum"].as_array()
+        && !options.contains(value)
+    {
+        return false;
+    }
+    if let Some(variants) = schema["oneOf"].as_array() {
+        return variants.iter().filter(|s| accepts(s, value)).count() == 1;
+    }
+    match schema["type"].as_str() {
+        Some("object") => value.as_object().is_some_and(|object| {
+            schema["required"].as_array().is_none_or(|keys| {
+                keys.iter()
+                    .all(|key| key.as_str().is_some_and(|key| object.contains_key(key)))
+            }) && object
+                .iter()
+                .all(|(key, item)| match schema["properties"].get(key) {
+                    Some(prop) => accepts(prop, item),
+                    None => schema["additionalProperties"] != false,
+                })
+        }),
+        Some("array") => value.as_array().is_some_and(|items| {
+            items.len() as u64 >= schema["minItems"].as_u64().unwrap_or(0)
+                && items.iter().all(|item| accepts(&schema["items"], item))
+        }),
+        Some("integer") => value.as_u64().is_some_and(|n| {
+            n >= schema["minimum"].as_u64().unwrap_or(0)
+                && n <= schema["maximum"].as_u64().unwrap_or(u64::MAX)
+        }),
+        Some("string") => value.is_string(),
+        Some("boolean") => value.is_boolean(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -330,9 +405,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_all_twelve_tools_in_deterministic_order() {
+    fn exposes_all_thirteen_tools_in_deterministic_order() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let names = tools.iter().map(|tool| tool.name).collect::<Vec<_>>();
         let mut sorted = names.clone();
         sorted.sort_unstable();

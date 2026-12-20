@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible MCP stdio acceptance harness for CodeForge Genesis (G1).
 
-This script drives the built `codeforge-mcp` server over newline-delimited
+This script drives the built `ergondesu-mcp` server over newline-delimited
 JSON-RPC 2.0 on stdio and mechanically exercises the SERVER side of the G1
 end-to-end acceptance conditions in docs/genesis/ROADMAP.md section "G1 端到端
 验收":
@@ -65,12 +65,12 @@ Offline: standard library only, no network, no third-party deps.
 
 Usage
 -----
-  python scripts/verify_mcp_agent_acceptance.py [path/to/codeforge-mcp[.exe]]
+  python scripts/verify_mcp_agent_acceptance.py [path/to/ergondesu-mcp[.exe]]
 
 Resolution order for the binary when no argument is given:
-  1. $CODEFORGE_MCP_BIN
+  1. $ERGONDESU_MCP_BIN or legacy $CODEFORGE_MCP_BIN (setting both is an error)
   2. target/debug and target/release (with .exe on Windows)
-  3. `cargo build -p codeforge-mcp --offline` then retry steps above
+  3. `cargo build -p ergondesu-mcp --offline` then retry steps above
 """
 
 import hashlib
@@ -186,8 +186,15 @@ def resolve_binary(argv):
         if os.path.isfile(candidate):
             return candidate
         raise SystemExit("explicit binary not found: %s" % candidate)
-    env = os.environ.get("CODEFORGE_MCP_BIN")
-    names = ["codeforge-mcp.exe"] if IS_WINDOWS else ["codeforge-mcp"]
+    namespaced = [os.environ[k] for k in ("CODEFORGE_MCP_BIN", "ERGONDESU_MCP_BIN") if k in os.environ]
+    if len(namespaced) > 1:
+        raise SystemExit("conflicting legacy and current MCP executable settings")
+    if namespaced:
+        candidate = os.path.abspath(namespaced[0])
+        if not os.path.isfile(candidate):
+            raise SystemExit("configured binary not found: %s" % candidate)
+        return candidate
+    names = ["ergondesu-mcp.exe"] if IS_WINDOWS else ["ergondesu-mcp"]
 
     def probe():
         for profile in ("debug", "release"):
@@ -197,22 +204,22 @@ def resolve_binary(argv):
                     return path
         return None
 
-    found = probe() or (os.path.isfile(env) and env)
+    found = probe()
     if found:
         return found
-    log("binary not built; running `cargo build -p codeforge-mcp --offline` ...")
+    log("binary not built; running `cargo build -p ergondesu-mcp --offline` ...")
     subprocess.run(
-        ["cargo", "build", "-p", "codeforge-mcp", "--offline"], cwd=REPO_ROOT, check=True
+        ["cargo", "build", "-p", "ergondesu-mcp", "--offline"], cwd=REPO_ROOT, check=True
     )
-    found = probe() or (env or "")
+    found = probe() or ""
     if not os.path.isfile(found):
-        raise SystemExit("could not locate the built codeforge-mcp binary")
+        raise SystemExit("could not locate the built ergondesu-mcp binary")
     return found
 
 
 def make_workspace():
     """A tiny read-only sample repo: two Rust files with a shared symbol."""
-    root = tempfile.mkdtemp(prefix="codeforge-mcp-accept-")
+    root = tempfile.mkdtemp(prefix="ergondesu-mcp-accept-")
     src = os.path.join(root, "src")
     os.makedirs(src)
     write(os.path.join(src, "lib.rs"), "pub fn helper() -> i32 {\n    1\n}\n")
@@ -283,7 +290,7 @@ def make_evidence_workspace():
     scoped to this directory alone and the directory carries no policy file, so
     nothing here can be authorized by repository content (ADR-0006 decision 1).
     """
-    root = tempfile.mkdtemp(prefix="codeforge-mcp-evidence-")
+    root = tempfile.mkdtemp(prefix="ergondesu-mcp-evidence-")
     write(os.path.join(root, "a.py"), "x = 1\n")
     if IS_WINDOWS:
         program = "ping"
@@ -533,8 +540,9 @@ def run_evidence_phase(binary, record):
             and exported.get("signature") == "absent"
             and exported.get("provenance", {}).get("category") == "repository"
             and exported.get("provenance", {}).get("trusted_content_source") is False
-            and exported.get("redaction", {}).get("applied") is False,
-            "three separate claims, and `absent`/`false` stated rather than omitted",
+            and exported.get("redaction", {}).get("applied") is True
+            and exported.get("redaction", {}).get("scanned_bytes", 0) > 0,
+            "three separate claims plus an explicit bounded-redaction scan, not a signature",
         )
 
         on_disk = manifest_paths(root)
@@ -674,8 +682,8 @@ def main():
             "crates/codeforge-mcp/tests/stdio_cancellation.rs over a real subprocess)",
             "ADR-0010 a full verification suite: the evidence phase resolves the "
             "plan and run records under `full: false`, not real `full: true` results",
-            "ADR-0010 the redaction pipeline: `redaction.applied` is asserted false "
-            "because no pipeline exists yet, not because redaction was verified",
+            "ADR-0010 all-secret detection: the default credential projection is bounded, "
+            "and this harness does not prove every credential carrier is detected",
             "ADR-0010 provenance categories `trusted` and `synthesized`: unreachable "
             "in this build, so only `repository` is exercised",
         ],
@@ -719,10 +727,10 @@ def main():
         listing = client.request("tools/list", {})
         names = [t.get("name") for t in listing.get("tools", [])]
         record["tools_listed"] = names
-        record["checks"]["tools_list_has_12"] = len(names) == 12
-        if len(names) != 12:
+        record["checks"]["tools_list_has_13"] = len(names) == 13
+        if len(names) != 13:
             passed = False
-            log("FAIL tools/list expected 12 tools, got %d" % len(names))
+            log("FAIL tools/list expected 13 tools, got %d" % len(names))
 
         # --- Condition 3: read-only chain ---------------------------------
         read_calls = {

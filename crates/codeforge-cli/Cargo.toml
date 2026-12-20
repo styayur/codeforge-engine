@@ -1,5 +1,6 @@
 [package]
-name = "codeforge-cli"
+name = "ergondesu-cli"
+default-run = "ergondesu"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,12 +9,21 @@ publish.workspace = true
 description.workspace = true
 repository.workspace = true
 
+[lib]
+name = "codeforge_cli"
+
 [[bin]]
 name = "codeforge"
 path = "src/main.rs"
 
+[[bin]]
+name = "ergondesu"
+path = "src/ergondesu.rs"
+test = false
+
 [dependencies]
 codeforge-core.workspace = true
+codeforge-verification.workspace = true
 codeforge-baseline.workspace = true
 codeforge-fleet.workspace = true
 codeforge-protocol.workspace = true
@@ -28,3 +38,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

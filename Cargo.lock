@@ -42,15 +42,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "android_system_properties"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "204ddd8b860c1ff4b89d3cef1d23180caa4d0c34d34c9c2b009bc441ffb94d0f"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "anes"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -427,20 +418,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "chrono"
-version = "0.4.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
-dependencies = [
- "iana-time-zone",
- "js-sys",
- "num-traits",
- "serde",
- "wasm-bindgen",
- "windows-link",
-]
-
-[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -509,7 +486,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codeforge-baseline"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "codeforge-protocol",
  "serde",
@@ -522,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-benchmark"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "codeforge-engines",
  "codeforge-git",
@@ -535,27 +512,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeforge-cli"
-version = "2.0.0-rc.5"
-dependencies = [
- "anyhow",
- "clap",
- "codeforge-baseline",
- "codeforge-core",
- "codeforge-fleet",
- "codeforge-protocol",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "codeforge-core"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "codeforge-benchmark",
@@ -577,11 +535,13 @@ dependencies = [
  "tokio",
  "toml 1.1.6+spec-1.1.0",
  "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
 name = "codeforge-desktop"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "codeforge-baseline",
  "codeforge-core",
@@ -593,14 +553,13 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
  "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "codeforge-diagnostics"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "codeforge-protocol",
  "serde",
@@ -609,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-engines"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "codeforge-protocol",
@@ -634,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-fleet"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "codeforge-core",
@@ -659,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-git"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "codeforge-protocol",
  "serde",
@@ -669,29 +628,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeforge-mcp"
-version = "2.0.0-rc.5"
-dependencies = [
- "codeforge-core",
- "codeforge-engines",
- "codeforge-git",
- "codeforge-protocol",
- "codeforge-transform",
- "codeforge-verification",
- "codeforge-workspace",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "tokio",
- "toml 1.1.6+spec-1.1.0",
- "uuid",
-]
-
-[[package]]
 name = "codeforge-plugin"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "codeforge-protocol",
  "semver",
@@ -702,9 +640,9 @@ dependencies = [
 
 [[package]]
 name = "codeforge-protocol"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
- "chrono",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -716,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-scheduler"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
@@ -726,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "codeforge-transform"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "codeforge-protocol",
  "codeforge-workspace",
@@ -742,18 +680,21 @@ dependencies = [
 
 [[package]]
 name = "codeforge-verification"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "codeforge-protocol",
  "libc",
+ "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "codeforge-workspace"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 dependencies = [
  "codeforge-protocol",
  "ignore",
@@ -1272,6 +1213,59 @@ dependencies = [
  "serde",
  "serde_core",
  "typeid",
+]
+
+[[package]]
+name = "ergondesu-cli"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "codeforge-baseline",
+ "codeforge-core",
+ "codeforge-fleet",
+ "codeforge-protocol",
+ "codeforge-verification",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "ergondesu-mcp"
+version = "2.0.0"
+dependencies = [
+ "codeforge-core",
+ "codeforge-engines",
+ "codeforge-git",
+ "codeforge-protocol",
+ "codeforge-transform",
+ "codeforge-verification",
+ "codeforge-workspace",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "toml 1.1.6+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
+name = "ergondesu-sdk"
+version = "2.0.0"
+dependencies = [
+ "codeforge-core",
+ "codeforge-plugin",
+ "codeforge-protocol",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1887,30 +1881,6 @@ dependencies = [
  "tokio",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "iana-time-zone"
-version = "0.1.65"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
-dependencies = [
- "android_system_properties",
- "core-foundation-sys",
- "iana-time-zone-haiku",
- "js-sys",
- "log",
- "wasm-bindgen",
- "windows-core",
-]
-
-[[package]]
-name = "iana-time-zone-haiku"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -3590,12 +3560,9 @@ dependencies = [
 [[package]]
 name = "serde_with"
 version = "3.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56cb1ca7c93ae63d6439b5250f6b6b040f7e121f32e5dd2f5d523dd4149b3204"
 dependencies = [
  "base64 0.23.1",
  "bs58",
- "chrono",
  "hex",
  "indexmap 1.9.3",
  "indexmap 2.14.2",

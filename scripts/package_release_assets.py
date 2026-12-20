@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Create normalized CLI and MCP archives plus installer assets for a release.
 
-The CLI archive keeps its published name and contents. When `--mcp` is given, a
-separate `codeforge-mcp-<tag>-<target>.*` archive is produced beside it so an MCP
+The CLI and MCP archives use the Ergondesu brand. When `--mcp` is given, a
+separate `ergondesu-mcp-<tag>-<target>.*` archive is produced beside it so an MCP
 client can be pointed at a real executable without downloading the desktop
-installers (ADR-0011 decision 1). Omitting `--mcp` reproduces the previous
-behaviour exactly.
+installers (ADR-0011 decision 1). Earlier release assets remain unchanged.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ import sys
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import zipfile
@@ -23,6 +23,28 @@ from pathlib import Path
 
 def fail(message: str) -> None:
     raise SystemExit(f"release packaging error: {message}")
+
+
+def package_genesis_deb(source: Path, destination: Path, expected: str) -> None:
+    # dpkg treats the historical "-rc.5" as a Debian revision higher than
+    # implicit revision zero. Keep the Project and binary SemVer unchanged.
+    version = "2.0.0+genesis.1"
+    subprocess.run(["dpkg", "--compare-versions", version, "gt", "2.0.0-rc.5"], check=True)
+    subprocess.run(["dpkg", "--compare-versions", version, "lt", "2.0.1"], check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        unpacked = Path(tmp) / "package"
+        subprocess.run(["dpkg-deb", "--raw-extract", source, unpacked], check=True)
+        control = unpacked / "DEBIAN" / "control"
+        text = control.read_text(encoding="utf-8")
+        updated, count = re.subn(r"^Version:[ \t]*" + re.escape(expected) + r"$",
+                                 "Version: " + version, text, flags=re.MULTILINE)
+        if count != 1 or control.is_symlink():
+            fail("unexpected DEB version control field")
+        control.write_text(updated, encoding="utf-8")
+        subprocess.run(["dpkg-deb", "--root-owner-group", "--build", unpacked, destination], check=True)
+        actual = subprocess.check_output(["dpkg-deb", "-f", destination, "Version"], text=True).strip()
+        if actual != version:
+            fail("packaged DEB version mismatch")
 
 
 def normalized(name: str) -> str:
@@ -45,7 +67,7 @@ def main() -> None:
         "--mcp",
         type=Path,
         default=None,
-        help="Optional codeforge-mcp binary; when given, a separate MCP archive "
+        help="Optional ergondesu-mcp binary; when given, a separate MCP archive "
         "is produced beside the CLI archive (ADR-0011 decision 1)",
     )
     parser.add_argument(
@@ -115,13 +137,12 @@ def main() -> None:
     if mcp is not None and mcp.suffix.lower() != suffix:
         fail(f"MCP binary suffix {mcp.suffix!r} does not match platform {args.platform!r}")
 
-    # One archive per binary. The CLI archive keeps its published identity byte for
-    # byte; the MCP server ships beside it under its own name (ADR-0011 decision 1).
+    # One archive per binary. The MCP server ships separately (ADR-0011 decision 1).
     archives = []
     if cli is not None:
-        archives.append(("cli", cli, f"codeforge-cli-{tag}-{target}"))
+        archives.append(("cli", cli, f"ergondesu-cli-{tag}-{target}"))
     if mcp is not None:
-        archives.append(("mcp", mcp, f"codeforge-mcp-{tag}-{target}"))
+        archives.append(("mcp", mcp, f"ergondesu-mcp-{tag}-{target}"))
 
     with tempfile.TemporaryDirectory(prefix="codeforge-release-") as temporary:
         for _, binary, archive_root in archives:
@@ -160,10 +181,16 @@ def main() -> None:
     seen: set[str] = set()
     for installer in installers:
         destination_name = normalized(installer.name)
+        # Tauri productName remains the historical installer upgrade key.
+        if destination_name.startswith("CodeForge.Engine_"):
+            destination_name = "ergondesu_" + destination_name.removeprefix("CodeForge.Engine_")
         if not destination_name or destination_name in seen:
             fail(f"installer names are empty or collide after normalization: {installer.name!r}")
         seen.add(destination_name)
-        shutil.copy2(installer, output / destination_name)
+        if tag == "v2.0.0" and installer.suffix == ".deb":
+            package_genesis_deb(installer, output / destination_name, "2.0.0")
+        else:
+            shutil.copy2(installer, output / destination_name)
 
     for path in sorted(output.iterdir()):
         sys.stdout.write(f"{path.name}\t{path.stat().st_size} bytes\n")

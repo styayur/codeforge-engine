@@ -19,17 +19,6 @@
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "workspace"
-ignore = [
-    # RUSTSEC-2026-0543: chrono is declared unmaintained upstream, `patched = []`, so
-    # no version bump clears it. Removing chrono means migrating the date/time handling
-    # in codeforge-baseline/-benchmark/-fleet/-protocol/-transform and their timestamped
-    # reports, tracked as R-22 in docs/genesis/RISKS.md with decision item D-16. The
-    # expiry makes this exemption
-    # self-closing: after it the gate fails again until the migration lands or the
-    # owner renews the window deliberately.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained upstream with no patched release; migration tracked in docs/genesis/RISKS.md R-22", expiry = "2027-06-30" },
-]
-
 [licenses]
 confidence-threshold = 0.8
 # SPDX expression, not a separate license: the LLVM exception only grants the extra

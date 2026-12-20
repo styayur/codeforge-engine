@@ -1,0 +1,16 @@
+[package]
+name = "todo-markers-adapter"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+publish = false
+description = "Example third-party CodeForge diagnostics adapter speaking adapter protocol v1"
+
+[[bin]]
+name = "todo-markers"
+path = "src/main.rs"
+
+# Deliberately standalone: not a CodeForge workspace member, no CodeForge crates,
+# and no registry dependencies outside the audited root lockfile.
+[workspace]

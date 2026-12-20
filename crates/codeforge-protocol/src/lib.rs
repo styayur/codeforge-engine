@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod adapter_v1;
+pub mod redaction;
+
 pub type Result<T, E = ProtocolError> = std::result::Result<T, E>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1871,8 +1874,27 @@ pub struct TransactionRecord {
     pub benchmarks: Vec<BenchmarkResult>,
     pub files: Vec<TransactionFile>,
 }
+/// Covered by the enclosing transaction's canonical integrity digest.
+/// Never interpreted as a grant. Old records have no synthetic operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionEvidence {
+    pub sequence: u64,
+    pub prev_hash: String,
+    pub sensitivity: String,
+    pub schema_version: u32,
+    pub evidence_id: uuid::Uuid,
+    pub operation_id: uuid::Uuid,
+    pub request_id: uuid::Uuid,
+    pub workspace_hash: String,
+    pub preview_id: String,
+    pub codeforge_version: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredTransactionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<TransactionEvidence>,
     pub id: String,
     pub created_at: Timestamp,
     pub title: String,
@@ -2230,7 +2252,7 @@ pub fn diagnostics_to_sarif(diagnostics: &[Diagnostic]) -> SarifLog {
         runs: vec![SarifRun {
             tool: SarifTool {
                 driver: SarifDriver {
-                    name: "CodeForge Engine".to_owned(),
+                    name: "Ergondesu".to_owned(),
                     semantic_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                     rules: rules.into_values().collect(),
                 },

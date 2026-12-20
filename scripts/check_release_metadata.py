@@ -21,7 +21,7 @@ def local_workspace_packages(root: Path) -> dict[str, str]:
     packages: dict[str, str] = {}
     for package in lock.get("package", []):
         name = package.get("name", "")
-        if name.startswith("codeforge-") and "source" not in package:
+        if name.startswith(("codeforge-", "ergondesu-")) and "source" not in package:
             packages[name] = package.get("version", "")
     return packages
 

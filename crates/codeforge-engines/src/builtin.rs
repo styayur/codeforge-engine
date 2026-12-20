@@ -69,13 +69,70 @@ pub fn analyze_source(
         .collect()
 }
 
+/// Convert matcher candidates to public fixes. A Go selector is safe only
+/// with an actual standard-library import and no possible local binding of
+/// that name. The expression matcher alone cannot establish those facts.
+pub fn checked_diagnostics(
+    engine: &str,
+    language_id: Language,
+    path: &Path,
+    source: &str,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = analyze_source(engine, language_id, path, source);
+    if language_id == Language::Go
+        && diagnostics
+            .iter()
+            .any(|d| d.rule_id == "GO-PERFORMANCE-001")
+    {
+        let proven = language::parse(language_id, path, source).is_ok_and(|tree| {
+            let root = tree.root_node();
+            if root.has_error() {
+                return false;
+            }
+            let mut imported = false;
+            let mut todo = vec![root];
+            while let Some(node) = todo.pop() {
+                let text = node_text(source, node);
+                if node.kind() == "import_spec" && matches!(text, "\"strings\"" | "`strings`") {
+                    imported = true;
+                }
+                if text == "strings"
+                    && node.kind().ends_with("identifier")
+                    && !node.parent().is_some_and(|p| {
+                        p.kind() == "selector_expression"
+                            && p.child_by_field_name("operand")
+                                .is_some_and(|n| n.id() == node.id())
+                    })
+                {
+                    return false;
+                }
+                let mut cursor = node.walk();
+                todo.extend(node.named_children(&mut cursor));
+            }
+            imported
+        });
+        if !proven {
+            for d in diagnostics
+                .iter_mut()
+                .filter(|d| d.rule_id == "GO-PERFORMANCE-001")
+            {
+                d.safe_fix_available = false;
+                for f in &mut d.fixes {
+                    f.safe = false;
+                }
+            }
+        }
+    }
+    diagnostics
+}
+
 pub fn transformations_from_source(
     engine: &str,
     language_id: Language,
     path: &Path,
     source: &str,
 ) -> Vec<Transformation> {
-    analyze_source(engine, language_id, path, source)
+    checked_diagnostics(engine, language_id, path, source)
         .into_iter()
         .flat_map(|diagnostic| {
             let file = diagnostic.file.clone();
@@ -191,7 +248,11 @@ fn adjust_finding_for_context(
 fn has_local_safety_argument(source: &str, start_byte: usize) -> bool {
     let prefix = &source[..start_byte.min(source.len())];
     let start = prefix.rfind('\n').map_or(0, |index| index + 1);
-    let before = &source[start.saturating_sub(600)..start];
+    let mut begin = start.saturating_sub(600);
+    while !source.is_char_boundary(begin) {
+        begin += 1;
+    }
+    let before = &source[begin..start];
     before.lines().rev().take(10).any(|line| {
         let line = line.trim().to_ascii_lowercase();
         line.starts_with("// safety:")
@@ -549,7 +610,8 @@ fn python_rule(source: &str, node: Node<'_>) -> Option<Finding> {
             end_byte: node.end_byte(),
             fix: Some(FixSpec {
                 replacement: "except Exception:".to_owned(),
-                safe: true,
+                // Catching a narrower class can change exception propagation.
+                safe: false,
                 title: "Replace bare except".to_owned(),
             }),
         }),
@@ -586,7 +648,9 @@ fn python_rule(source: &str, node: Node<'_>) -> Option<Finding> {
                 end_byte: node.end_byte(),
                 fix: Some(FixSpec {
                     replacement,
-                    safe: true,
+                    // A variable or call can implement custom equality. Only
+                    // singleton comparisons have a syntactically known meaning.
+                    safe: operands.iter().all(|o|matches!(o.kind(),"none"|"true"|"false")),
                     title: "Use identity comparison".to_owned(),
                 }),
             })
@@ -887,7 +951,8 @@ fn go_rule(source: &str, node: Node<'_>) -> Option<Finding> {
                 return None;
             }
             let left = parent.child_by_field_name("left")?;
-            if left.kind() != "call_expression" || !node_text(source, left).starts_with("strings.Index(") {
+            if node.id()!=left.id() || parent.has_error()
+                || node_text(source,parent).contains("/*") || node_text(source,parent).contains("//") {
                 return None;
             }
             // Only the exact presence check rewrites safely. A threshold like

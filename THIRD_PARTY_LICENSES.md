@@ -43,3 +43,9 @@ Design references do not become linked dependencies. No Renovate, Repowise,
 zvec-grep, jevgrep or Jeview implementation/framework was copied or bundled by
 the lightweight upgrade. Their licenses do not replace the licenses of the
 actual Cargo/frontend dependency inventory.
+
+## serde_with 3.25.0
+
+The [local manifest patch](security/serde-with.md) retains the upstream
+[MIT](vendor/serde_with/LICENSE-MIT) and [Apache-2.0](vendor/serde_with/LICENSE-APACHE)
+licenses and author notices. Rust sources and tests are unchanged.

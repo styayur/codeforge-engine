@@ -1,15 +1,17 @@
-# CodeForge Engine
+# Ergondesu — Agent Engineering Infrastructure
 
-Inspect a repository locally, preview changes and record which checks passed.
-The CLI and desktop app share the same Rust core. Built-in analysis works offline.
+[Genesis 2.0 changes and compatibility notes (中文)](docs/genesis/INTEGRATION.md)
 
-[Download v1.1.1](https://github.com/styayur/codeforge-engine/releases/tag/v1.1.1) · [Guides](docs/README.md) · [简体中文](README.zh-CN.md)
+Ergondesu continues CodeForge Engine. It gives agents local project analysis, authorized changes, verification and auditable transactions. Built-in analysis works offline.
 
-[![CI](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml)
-[![Security](https://github.com/styayur/codeforge-engine/actions/workflows/security.yml/badge.svg)](https://github.com/styayur/codeforge-engine/actions/workflows/security.yml)
+Build the Genesis source with `cargo build --locked -p ergondesu-cli -p ergondesu-mcp`. Run `ergondesu scan .` or configure your MCP client with the absolute path to `ergondesu-mcp`. The Rust SDK lives in `crates/ergondesu-sdk`. Language servers require separate configuration and execution grants. Windows packages are unsigned. Check SHA-256 and GitHub build provenance before installation.
 
-**Alpha.** Independent installation, upgrades and sustained use still need validation.
-Examples use v1.1.1. Features on the default branch may differ.
+[Download latest](https://github.com/styayur/Ergondesu/releases/latest) · [Genesis 2.0 release notes](docs/releases/v2.0.0.md) · [Guides](docs/README.md) · [简体中文](README.zh-CN.md)
+
+[![CI](https://github.com/styayur/Ergondesu/actions/workflows/ci.yml/badge.svg)](https://github.com/styayur/Ergondesu/actions/workflows/ci.yml)
+[![Security](https://github.com/styayur/Ergondesu/actions/workflows/security.yml/badge.svg)](https://github.com/styayur/Ergondesu/actions/workflows/security.yml)
+
+Keep `.codeforge.toml`, `.codeforge/` and the original desktop installation identity. Source builds include legacy command aliases. MCP clients can set `start_operation: true` on inspection and pass the same `operation_id` through preview, apply, verification and export. Running verification with a receipt needs Execute and Write. Transaction history contains original source. Inspect exports before sharing.
 
 ## First scan
 
@@ -18,32 +20,23 @@ Download the Windows or Linux x86-64 CLI archive, check it against
 Desktop packages require WebView2 on Windows or WebKitGTK on Linux.
 Install optional [language tools](docs/ENGINES.md) separately.
 
-From a trusted repository, run:
+Run these commands in a trusted repository.
 
 ```sh
-codeforge --version
-codeforge scan .
-codeforge review . --json
-```
-
-Excerpt from `codeforge scan .` with v1.1.1 in a folder containing one Python file:
-
-```text
-Languages:
-  Python           1 files          16 bytes
-Engines:
-  Python Tree-sitter Adapter available
+ergondesu --version
+ergondesu scan .
+ergondesu review . --json
 ```
 
 Use the JSON report to inspect findings alongside the source. To share results
-with a SARIF consumer, run `codeforge review . --sarif > codeforge.sarif`.
+with a SARIF consumer, run `ergondesu review . --sarif > ergondesu.sarif`.
 Review paths, source excerpts and tool output before sharing reports.
 
 ## From finding to patch
 
-- Preview candidates with `codeforge refactor .` and inspect the diff before
+- Preview candidates with `ergondesu refactor .` and inspect the diff before
   [applying a transaction](docs/transformation-safety.md).
-- Review project commands before running `codeforge verify .`. A successful
+- Review project commands before running `ergondesu verify .`. A successful
   check establishes only what it tested. [Evidence](docs/EVIDENCE_MODEL.md)
   distinguishes skipped checks, heuristic suggestions and test results.
 - Review a [baseline](docs/baseline.md) before using it in CI.
@@ -57,17 +50,17 @@ adapter still needs real integration testing.
 ## Trust boundaries
 
 Tool discovery may run version probes. External commands inherit host permissions
-and environment, can write files and access the network, and run without an OS sandbox.
+and can write files and access the network, and run without an OS sandbox.
 No account, telemetry or hosted model is required.
 
-On the default branch, writes, verification commands and publication require
+Writes, verification commands and publication require
 [host authorization](docs/genesis/SECURITY_MODEL.md). Workspace policy can only
 restrict it. Check the [security guide](docs/SECURITY.md) for details and
 [report vulnerabilities privately](SECURITY.md).
 
 ## Development
 
-Build the tagged CLI with Cargo from a checkout of v1.1.1:
+Build the tagged CLI with Cargo from a checkout of v2.0.0.
 
 ```sh
 cargo install --locked --path crates/codeforge-cli

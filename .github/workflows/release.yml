@@ -8,7 +8,7 @@ on:
       tag:
         description: Release tag to validate without publishing
         required: true
-        default: v1.0.0
+        default: v2.0.0
         type: string
 
 permissions:
@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Linux system dependencies
         run: |
@@ -39,8 +40,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # originally v2, v2.9.3
 
+      - name: Bind release to the original repository and reviewed main
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY_ID" = 1400085574
+          test "$GITHUB_REPOSITORY" = styayur/Ergondesu
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          git merge-base --is-ancestor HEAD origin/main
+
       - name: Validate tag and package metadata
-        run: python3 scripts/check_release_metadata.py --tag "$RELEASE_TAG"
+        run: |
+          set -euo pipefail
+          python3 scripts/check_release_metadata.py --tag "$RELEASE_TAG"
+          python3 scripts/test_release_assets.py
 
       - name: Rust format
         run: cargo fmt --all -- --check
@@ -63,19 +76,19 @@ jobs:
             os: windows-latest
             platform: windows
             python: python
-            cli_path: target/release/codeforge.exe
-            mcp_path: target/release/codeforge-mcp.exe
-            tauri_args: ""
+            cli_path: target/release/ergondesu.exe
+            mcp_path: target/release/ergondesu-mcp.exe
           - name: linux-x64
             os: ubuntu-22.04
             platform: linux
             python: python3
-            cli_path: target/release/codeforge
-            mcp_path: target/release/codeforge-mcp
-            tauri_args: "--bundles appimage,deb"
+            cli_path: target/release/ergondesu
+            mcp_path: target/release/ergondesu-mcp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
 
+        with:
+          persist-credentials: false
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
@@ -96,20 +109,20 @@ jobs:
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
 
       - name: Build CLI
-        run: cargo build --release --locked -p codeforge-cli
+        run: cargo build --release --locked -p ergondesu-cli
 
       # ADR-0011: the MCP server is a deliverable in its own right, so the release
       # chain has to build it. Before this step nothing produced a shippable MCP
       # executable, which is why "the release flow works" only ever covered the CLI
       # and the desktop installers.
       - name: Build MCP server
-        run: cargo build --release --locked -p codeforge-mcp
+        run: cargo build --release --locked -p ergondesu-mcp
 
       - name: CLI smoke checks
         shell: bash
         run: |
           version="$("${{ matrix.cli_path }}" --version)"
-          test "$version" = "codeforge ${RELEASE_TAG#v}"
+          test "$version" = "ergondesu ${RELEASE_TAG#v}"
           echo "$version"
           "${{ matrix.cli_path }}" scan fixtures --json > smoke-scan.json
           "${{ matrix.cli_path }}" review fixtures --include-fixtures --json > smoke-review.json
@@ -126,14 +139,37 @@ jobs:
         working-directory: apps/desktop
         run: pnpm typecheck
 
-      - name: Build release bundles
+      - name: Build Linux release bundles
+        if: runner.os == 'Linux'
         working-directory: apps/desktop
-        # Windows prerelease tags use NSIS: the WiX msi bundler
-        # (tauri-bundler windows/msi) rejects an alphanumeric pre-release
-        # identifier like vX.Y.Z-rc.N. Stable tags keep msi + nsis; Linux is
-        # unchanged. Interpolated via a GitHub expression so it is shell-agnostic
-        # (Windows defaults to PowerShell, where a bash env var would not expand).
-        run: pnpm tauri build ${{ matrix.platform == 'windows' && (contains(env.RELEASE_TAG, '-') && '--bundles nsis' || '--bundles msi,nsis') || matrix.tauri_args }}
+        run: pnpm tauri build --bundles appimage,deb
+
+      - name: Build Windows release bundles
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        shell: pwsh
+        env:
+          SIGNER: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+          TSA_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          # WiX rejects alphanumeric prerelease identifiers. Stable ships both installers.
+          $bundles = if ($env:RELEASE_TAG.Contains('-')) { 'nsis' } else { 'msi,nsis' }
+          $options = @('tauri', 'build', '--bundles', $bundles)
+          if ($env:SIGNER -or $env:TSA_URL) {
+            if ($env:SIGNER -notmatch '^[a-fA-F0-9]{40}$' -or $env:TSA_URL -notmatch '^https://\S+$') {
+              throw 'Signing requires a provisioned certificate thumbprint and HTTPS timestamp URL'
+            }
+            $config = @{ bundle = @{ windows = @{
+              certificateThumbprint = $env:SIGNER
+              digestAlgorithm = 'sha256'
+              timestampUrl = $env:TSA_URL
+              tsp = $true
+            } } }
+            $config | ConvertTo-Json -Depth 5 | Set-Content signing.json -Encoding utf8NoBOM
+            $options += @('--config', 'signing.json')
+          }
+          pnpm @options
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Normalize and package release assets
         shell: bash
@@ -146,6 +182,20 @@ jobs:
             --bundle-dir target/release/bundle \
             --output artifacts
 
+      - name: Record Authenticode and enforce the configured identity
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGNER: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+        run: |
+          foreach ($installer in (Get-ChildItem artifacts -File | Where-Object { $_.Extension -in '.exe', '.msi' })) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+            Write-Output "$($installer.Name) Authenticode $($sig.Status)"
+            if ($env:SIGNER -and ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $env:SIGNER -or -not $sig.TimeStamperCertificate)) {
+              throw 'Configured signing or timestamp validation failed'
+            }
+          }
+
       # ADR-0011 decision 4: verify the bytes that ship, not the build directory.
       # The archive is unpacked and the acceptance harness is pointed at the
       # extracted binary, so a green run covers handshake, tools/list, the
@@ -155,7 +205,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(artifacts/codeforge-mcp-*.zip artifacts/codeforge-mcp-*.tar.gz)
+          archives=(artifacts/ergondesu-mcp-*.zip artifacts/ergondesu-mcp-*.tar.gz)
           if [ "${#archives[@]}" -ne 1 ]; then echo "expected exactly one MCP archive under artifacts/"; exit 1; fi
           archive=${archives[0]}
           rm -rf unpacked-mcp
@@ -165,44 +215,132 @@ jobs:
           archive_root=${archive##*/}
           archive_root=${archive_root%.zip}
           archive_root=${archive_root%.tar.gz}
-          binary="unpacked-mcp/$archive_root/${{ matrix.platform == 'windows' && 'codeforge-mcp.exe' || 'codeforge-mcp' }}"
+          binary="unpacked-mcp/$archive_root/${{ matrix.platform == 'windows' && 'ergondesu-mcp.exe' || 'ergondesu-mcp' }}"
           test -f "$binary"
           echo "verifying $archive -> $binary"
           ${{ matrix.python }} scripts/verify_mcp_agent_acceptance.py "$binary"
 
-      - name: Validate exact prerelease payloads
-        if: contains(env.RELEASE_TAG, '-')
+      - name: Validate exact release payloads
         shell: bash
-        run: ${{ matrix.python }} scripts/checksum_release_assets.py validate-prerelease artifacts "$RELEASE_TAG" --platform ${{ matrix.platform }}
+        run: ${{ matrix.python }} scripts/checksum_release_assets.py validate-payloads artifacts "$RELEASE_TAG" --platform ${{ matrix.platform }}
 
       - name: Upload release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # originally v7, v7.0.2
         with:
-          name: codeforge-${{ matrix.name }}
+          name: ergondesu-${{ matrix.name }}
           path: artifacts/*
           if-no-files-found: error
+
+  assemble:
+    name: Assemble release inventory
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      checksum: ${{ steps.inventory.outputs.checksum }}
+      attempt: ${{ steps.inventory.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ergondesu-*
+          path: artifacts
+          merge-multiple: true
+      - name: Match the payload set and stage the dependency manifests
+        run: |
+          set -euo pipefail
+          python3 scripts/checksum_release_assets.py validate-payloads artifacts "$RELEASE_TAG"
+          git archive --format=tar.gz --prefix="ergondesu-sdk-$RELEASE_TAG/" \
+            -o "artifacts/ergondesu-sdk-$RELEASE_TAG.tar.gz" HEAD \
+            Cargo.toml Cargo.lock crates vendor apps/desktop/src-tauri \
+            LICENSE NOTICE THIRD_PARTY_LICENSES.md README.md docs/genesis security
+          mkdir inventory
+          cp Cargo.lock apps/desktop/pnpm-lock.yaml inventory/
+          cp -r artifacts inventory/
+      - name: Inventory release payloads and locked dependencies
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: inventory
+          format: spdx-json
+          output-file: artifacts/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+      - name: Record source and hash the final bytes
+        id: inventory
+        run: |
+          set -euo pipefail
+          jq -e '(.spdxVersion | startswith("SPDX-")) and
+                 (any(.packages[]; .name == "serde")) and
+                 (any(.packages[]; .name == "react"))' artifacts/sbom.spdx.json
+          jq -n --arg tag "$RELEASE_TAG" --arg commit "$(git rev-parse HEAD)" \
+            --arg repo "$GITHUB_REPOSITORY" --arg id "$GITHUB_REPOSITORY_ID" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{repository:$repo,repository_id:$id,tag:$tag,commit:$commit,run:$run,attempt:$attempt}' > artifacts/source.json
+          python3 scripts/checksum_release_assets.py generate artifacts
+          python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt artifacts
+          python3 scripts/checksum_release_assets.py validate-payloads artifacts "$RELEASE_TAG" --complete
+          echo "checksum=$(sha256sum artifacts/checksums.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          mkdir sdk-readback
+          tar -xzf "artifacts/ergondesu-sdk-$RELEASE_TAG.tar.gz" -C sdk-readback
+          cargo test --locked -p ergondesu-sdk --manifest-path "sdk-readback/ergondesu-sdk-$RELEASE_TAG/Cargo.toml"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-set
+          path: artifacts/*
+          if-no-files-found: error
+
+  provenance:
+    needs: assemble
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-set
+          path: artifacts
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: artifacts/*
+          create-storage-record: false
 
   publish:
     permissions:
       contents: write
-    name: Publish and verify release
+      attestations: read
+      actions: read
+    name: Stage and verify release
     if: github.event_name == 'push'
-    needs: build
+    needs: [assemble, provenance]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # originally v8, v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-set
           path: artifacts
-          merge-multiple: true
-
-      - name: Generate checksums from exact asset filenames
+      - name: Require the exact tag target before staging
+        env:
+          CHECKSUM_SHA256: ${{ needs.assemble.outputs.checksum }}
         run: |
-          if [[ "$RELEASE_TAG" == *-* ]]; then
-            python3 scripts/checksum_release_assets.py validate-prerelease artifacts "$RELEASE_TAG"
-          fi
-          python3 scripts/checksum_release_assets.py generate artifacts
-
+          set -euo pipefail
+          test "$CHECKSUM_SHA256" = "$(sha256sum artifacts/checksums.txt | cut -d' ' -f1)"
+          test "$(git rev-parse HEAD)" = "$(jq -r .commit artifacts/source.json)"
+          test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+          test "$RELEASE_TAG" = "$(jq -r .tag artifacts/source.json)"
+          test "$GITHUB_RUN_ID" = "$(jq -r .run artifacts/source.json)"
+          test "$GITHUB_RUN_ATTEMPT" = "$(jq -r .attempt artifacts/source.json)"
+          test "$GITHUB_REPOSITORY" = "$(jq -r .repository artifacts/source.json)"
+          test "$GITHUB_REPOSITORY_ID" = "$(jq -r .repository_id artifacts/source.json)"
+          python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt artifacts
       - name: Create GitHub release without updating an existing release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -215,36 +353,118 @@ jobs:
             echo "Cannot establish that the release is absent"
             exit 1
           fi
-          flags=(--latest=true)
-          if [[ "$RELEASE_TAG" == *-* ]]; then flags=(--prerelease --latest=false); fi
+          # Drafts may be absent from the by-tag response. Never create a
+          # competing draft for the same tag when recovering a failed run.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -e --arg tag "$RELEASE_TAG" 'all(.[][]; .tag_name != $tag)'
+          title="Ergondesu $RELEASE_TAG"
+          if [[ "$RELEASE_TAG" == v2.0.0 ]]; then title="Ergondesu v2.0.0 — Genesis"; fi
+          flags=(--draft --latest=false)
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+          # Resolve the live ref (including annotated tags) immediately before draft creation.
+          live_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq '.sha')
+          test "$live_commit" = "$GITHUB_SHA"
+          test "$live_commit" = "$(jq -r .commit artifacts/source.json)"
           gh release create "$RELEASE_TAG" artifacts/* --verify-tag \
-            --title "CodeForge Engine $RELEASE_TAG" \
-            --notes-file "docs/releases/$RELEASE_TAG.md" "${flags[@]}"
-
-      - name: Verify published asset names and checksums
+            --title "$title" --notes-file "docs/releases/$RELEASE_TAG.md" "${flags[@]}"
+      - name: Download the draft independently and verify every subject
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p published
-          gh release download "$RELEASE_TAG" --dir published --clobber
-          cmp artifacts/checksums.txt published/checksums.txt
-          python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt published
+          set -euo pipefail
+          mkdir published
+          gh release download "$RELEASE_TAG" --dir published
+          bash scripts/verify_release_set.sh artifacts published
 
-      # ADR-0011 decision 5: this is the only place the MCP server is verified from
-      # bytes actually downloaded from the release page. This job runs on
-      # ubuntu-latest, so it covers the Linux archive only; the Windows archive is
-      # verified in the build job from the bytes that job produced and uploaded,
-      # which is the same origin but not a release-page read-back. Do not report the
-      # two as equivalent.
-      - name: Verify the published MCP archive from the downloaded copy
+      - name: Pass actual verified Genesis draft bytes to read-only native jobs
+        if: env.RELEASE_TAG == 'v2.0.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-draft
+          path: published/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Verify the staged MCP archive from the downloaded copy
+        if: env.RELEASE_TAG != 'v2.0.0'
         run: |
           set -euo pipefail
-          archive_root="codeforge-mcp-$RELEASE_TAG-x86_64-unknown-linux-gnu"
+          archive_root="ergondesu-mcp-$RELEASE_TAG-x86_64-unknown-linux-gnu"
           archive="published/$archive_root.tar.gz"
           python3 scripts/extract_release_archive.py \
             --archive "$archive" \
             --destination published-mcp
-          binary="published-mcp/$archive_root/codeforge-mcp"
+          binary="published-mcp/$archive_root/ergondesu-mcp"
           test -x "$binary"
           echo "verifying downloaded $archive -> $binary"
           python3 scripts/verify_mcp_agent_acceptance.py "$binary"
+
+      # Stable remains a draft until both native read-backs, required reviews,
+      # installer tests and real-client acceptance cover the same source.
+      - name: Publish verified prerelease and recheck public bytes
+        if: contains(env.RELEASE_TAG, '-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+          gh release download "$RELEASE_TAG" --dir public-assets
+          bash scripts/verify_release_set.sh artifacts public-assets public
+          root="ergondesu-mcp-$RELEASE_TAG-x86_64-unknown-linux-gnu"
+          python3 scripts/extract_release_archive.py --archive "public-assets/$root.tar.gz" --destination public-mcp
+          python3 scripts/verify_mcp_agent_acceptance.py "public-mcp/$root/ergondesu-mcp"
+
+  genesis-readback:
+    name: Genesis ${{ github.event_name == 'push' && 'draft' || 'rehearsal' }} on ${{ matrix.os }}
+    needs: [assemble, publish]
+    # workflow_dispatch never creates a release or an attestation. Run the
+    # same package and installer tests against its pre-publication build.
+    if: >-
+      !cancelled() && needs.assemble.result == 'success' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.tag == 'v2.0.0') ||
+       (github.event_name == 'push' && github.ref == 'refs/tags/v2.0.0' && needs.publish.result == 'success'))
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    env:
+      CHECKSUM_SHA256: ${{ needs.assemble.outputs.checksum }}
+      BUILD_ATTEMPT: ${{ needs.assemble.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ github.event_name == 'push' && 'verified-draft' || 'release-set' }}
+          path: readback
+      - name: Confirm inventory and source before executing the packaged CLI and MCP
+        run: python -X utf8 scripts/verify_release_native.py readback --report acceptance/binaries.json
+      - name: Prepare Linux display tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils xdotool imagemagick tesseract-ocr libfuse2t64 jq
+      - name: Upgrade rc.5 with DEB and launch AppImage
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/desktop_install/linux.sh v2.0.0-rc.5 "$RELEASE_TAG" acceptance --readback readback
+      - name: Upgrade rc.5 with NSIS and test the standalone MSI after uninstall
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/desktop_install/windows.ps1 -FromTag v2.0.0-rc.5 -ToTag $env:RELEASE_TAG -OutDir acceptance -ReadbackDir readback
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: genesis-readback-${{ matrix.os }}
+          path: acceptance
+          if-no-files-found: error

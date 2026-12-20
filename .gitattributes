@@ -2,4 +2,8 @@ apps/desktop/public/third-party/** -text
 
 # Preserve verified upstream/backport payload bytes on every platform.
 vendor/glib/** text eol=lf
+vendor/serde_with/** -text
 security/** text eol=lf
+
+scripts/verify_release_set.sh text eol=lf
+scripts/desktop_install/linux.sh text eol=lf

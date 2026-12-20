@@ -32,13 +32,15 @@ export async function chooseFleetConfig(): Promise<string | null> {
   const selected = await open({
     multiple: false,
     title: "Open fleet.toml",
-    filters: [{ name: "CodeForge fleet configuration", extensions: ["toml"] }]
+    filters: [{ name: "Ergondesu fleet configuration", extensions: ["toml"] }]
   });
   return typeof selected === "string" ? selected : null;
 }
 
 export const api = {
   openWorkspace: (path: string) => command<WorkspaceResponse>("open_workspace", { path }),
+  closeWorkspace: () => command<void>("close_workspace"),
+  cancelVerification: () => command<void>("cancel_verification"),
   getWorkspace: () => command<WorkspaceResponse>("get_workspace"),
   runReview: (changedOnly: boolean, includeExternal: boolean) =>
     command<ReviewReport>("run_review", { changedOnly, includeExternal }),

@@ -341,7 +341,7 @@ pub struct ProcessResult {
 
 impl ProcessResult {
     pub fn success(&self) -> bool {
-        self.exit_code == Some(0) && !self.timed_out
+        self.exit_code == Some(0) && !self.timed_out && !self.output_truncated
     }
 }
 
@@ -463,37 +463,63 @@ impl ScopedVerificationPlan {
 
 impl VerificationPipeline {
     pub async fn run_detailed(&self, plan: ScopedVerificationPlan) -> DetailedVerificationResult {
-        let syntax = self.run_optional_detailed(plan.syntax).await;
-        let typecheck = self.run_optional_detailed(plan.typecheck).await;
-        let build = self.run_optional_detailed(plan.build).await;
-        let tests = self.run_optional_detailed(plan.tests).await;
-        let fuzz = self.run_optional_detailed(plan.fuzz).await;
-        let differential = self.run_optional_detailed(plan.differential).await;
-        let equivalence = self.run_optional_detailed(plan.equivalence).await;
-        let benchmark = self.run_optional_detailed(plan.benchmark).await;
-        DetailedVerificationResult {
-            syntax,
-            typecheck,
-            build,
-            tests,
-            fuzz,
-            differential,
-            equivalence,
-            benchmark,
+        self.run_with_evidence(plan).await.0
+    }
+
+    /// Capture execution metadata alongside the exact results. Older APIs
+    /// project the same checks and do not need a new public struct field.
+    pub async fn run_with_evidence(
+        &self,
+        plan: ScopedVerificationPlan,
+    ) -> (DetailedVerificationResult, Vec<serde_json::Value>) {
+        let mut results = DetailedVerificationResult::default();
+        let mut receipts = Vec::new();
+        for (command, check) in [
+            (plan.syntax, &mut results.syntax),
+            (plan.typecheck, &mut results.typecheck),
+            (plan.build, &mut results.build),
+            (plan.tests, &mut results.tests),
+            (plan.fuzz, &mut results.fuzz),
+            (plan.differential, &mut results.differential),
+            (plan.equivalence, &mut results.equivalence),
+            (plan.benchmark, &mut results.benchmark),
+        ] {
+            let mut fields = serde_json::json!({"stdout_hash":null,"stderr_hash":null,"env_digest":null,"cwd":null,"redaction":null});
+            *check = self.run_recorded(command, &mut fields).await;
+            receipts.push(fields);
         }
+        (results, receipts)
     }
 
     pub async fn run_optional_detailed(
         &self,
         command: Option<ScopedCommandSpec>,
     ) -> DetailedVerificationCheck {
+        let mut receipt = serde_json::json!({});
+        self.run_recorded(command, &mut receipt).await
+    }
+
+    async fn run_recorded(
+        &self,
+        command: Option<ScopedCommandSpec>,
+        receipt: &mut serde_json::Value,
+    ) -> DetailedVerificationCheck {
         match command {
             None => DetailedVerificationCheck::skipped("no verifier configured"),
             Some(command) => {
-                let command_line = command.command_line();
-                match self.run_scoped_command(command).await {
+                let raw_command = command.command_line();
+                let mut redactor = codeforge_protocol::redaction::CredentialRedactor::from_command(
+                    &raw_command,
+                    &command.env,
+                );
+                let command_line = redactor.command(&raw_command);
+                receipt["env_digest"] = serde_json::json!(digest(
+                    &serde_json::to_vec(&command.env).expect("string environment")
+                ));
+                receipt["cwd"] = serde_json::json!(command.cwd);
+                let check = match self.run_captured(command, receipt).await {
                     Ok(result) if result.success() => {
-                        let summary = summarize_process(&result);
+                        let summary = summarize_process(&result, &mut redactor);
                         DetailedVerificationCheck {
                             status: VerificationStatus::Passed,
                             message: Some(summary),
@@ -504,14 +530,18 @@ impl VerificationPipeline {
                         }
                     }
                     Ok(result) => {
-                        let summary = summarize_process(&result);
+                        let summary = summarize_process(&result, &mut redactor);
                         DetailedVerificationCheck {
                             status: VerificationStatus::Failed,
                             message: Some(summary),
                             duration_ms: Some(result.elapsed.as_millis()),
                             command: Some(command_line),
                             exit_code: result.exit_code,
-                            reason: result.timed_out.then(|| "timeout".to_owned()),
+                            reason: if result.timed_out {
+                                Some("timeout".into())
+                            } else {
+                                result.output_truncated.then(|| "output_truncated".into())
+                            },
                         }
                     }
                     Err(error) => {
@@ -530,14 +560,16 @@ impl VerificationPipeline {
                             } else {
                                 VerificationStatus::Unavailable
                             },
-                            message: Some(error.to_string()),
+                            message: Some(redactor.text(&error.to_string())),
                             duration_ms: None,
                             command: Some(command_line),
                             exit_code: None,
                             reason: Some(reason.to_owned()),
                         }
                     }
-                }
+                };
+                receipt["redaction"] = redactor.metadata();
+                check
             }
         }
     }
@@ -546,93 +578,17 @@ impl VerificationPipeline {
         &self,
         spec: ScopedCommandSpec,
     ) -> Result<ProcessResult, VerificationError> {
-        if spec.cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
-            return Err(VerificationError::from(
-                crate::VerificationFailure::Cancelled { label: spec.label },
-            ));
-        }
-        // ADR-0014 decisions 1 and 2: an unbound spec is refused instead of run
-        // unchecked, and the working directory has to be inside the root that the
-        // grant is about. Both sides are resolved first because on Windows
-        // `canonicalize` yields a verbatim spelling while callers usually hold the
-        // plain one; comparing the two would report an inside directory as escaping.
-        let root = spec
-            .policy_root
-            .as_ref()
-            .ok_or_else(|| VerificationError::from(crate::VerificationFailure::Denied {
-                code: "CF_POLICY_ROOT_MISSING".to_owned(),
-                message: format!(
-                    "no workspace root was declared for {}; refusing to spawn against no policy root",
-                    spec.label
-                ),
-            }))?;
-        let root = root.canonicalize().map_err(|source| {
-            VerificationError::from(crate::VerificationFailure::Denied {
-                code: "CF_POLICY_ROOT_MISSING".to_owned(),
-                message: format!(
-                    "policy root {} cannot be resolved: {source}",
-                    root.display()
-                ),
-            })
-        })?;
-        let cwd = spec.cwd.canonicalize().map_err(|source| {
-            VerificationError::from(crate::VerificationFailure::Denied {
-                code: "CF_PATH_ESCAPE".to_owned(),
-                message: format!(
-                    "working directory {} cannot be resolved: {source}",
-                    spec.cwd.display()
-                ),
-            })
-        })?;
-        if !codeforge_protocol::path::path_within(&root, &cwd) {
-            return Err(VerificationError::from(
-                crate::VerificationFailure::Denied {
-                    code: "CF_PATH_ESCAPE".to_owned(),
-                    message: format!(
-                        "working directory {} is outside the policy root {}",
-                        spec.cwd.display(),
-                        root.display()
-                    ),
-                },
-            ));
-        }
-        let engine = match &spec.authorization {
-            Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
-            None => PolicyEngine::new(),
-        };
-        if let Err(denied) = engine.require_with_repository(
-            &root,
-            spec.policy_level,
-            Some(&spec.program),
-            spec.repository_policy.as_ref(),
-        ) {
-            return Err(VerificationError::from(
-                crate::VerificationFailure::Denied {
-                    code: denied.code.to_owned(),
-                    message: denied.message,
-                },
-            ));
-        }
-        let started = Instant::now();
-        let mut command = Command::new(&spec.program);
-        command
-            .args(&spec.args)
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        command.env_clear();
-        for (key, value) in &spec.env {
-            command.env(key, value);
-        }
+        let mut receipt = serde_json::json!({});
+        self.run_captured(spec, &mut receipt).await
+    }
 
-        let mut child = command.spawn().map_err(|source| VerificationError::Start {
-            program: spec.program.clone(),
-            source,
-        })?;
+    async fn run_captured(
+        &self,
+        spec: ScopedCommandSpec,
+        receipt: &mut serde_json::Value,
+    ) -> Result<ProcessResult, VerificationError> {
+        let started = Instant::now();
+        let (mut child, tree) = spawn_scoped(&spec, false)?;
         let stdout = child.stdout.take().ok_or_else(|| {
             VerificationError::Io(std::io::Error::other("child stdout was not captured"))
         })?;
@@ -655,11 +611,8 @@ impl VerificationPipeline {
             biased;
             r = tokio::time::timeout(spec.timeout, execution) => r,
             () = poll_cancellation(cancellation.as_ref()) => {
-                // Same termination path as a timeout: kill the whole tree, then
-                // reap within a grace window so the child cannot linger.
-                if let Some(pid) = child.id() {
-                    let _ = kill_tree(pid);
-                }
+                // Also close descendants holding inherited pipes after parent exit.
+                drop(tree);
                 let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
                 return Err(VerificationError::from(VerificationFailure::Cancelled { label }));
             }
@@ -667,16 +620,24 @@ impl VerificationPipeline {
         let (status, stdout, stderr, timed_out, output_truncated) = match outcome {
             Ok(result) => {
                 let (status, (stdout, out_cut), (stderr, err_cut)) = result?;
-                (Some(status), stdout, stderr, false, out_cut || err_cut)
+                receipt["stdout_hash"] = serde_json::json!(digest(&stdout));
+                receipt["stderr_hash"] = serde_json::json!(digest(&stderr));
+                receipt["capture_scope"] = serde_json::json!(if out_cut || err_cut {
+                    "bounded_prefix"
+                } else {
+                    "complete"
+                });
+                (
+                    Some(status),
+                    String::from_utf8_lossy(&stdout).into_owned(),
+                    String::from_utf8_lossy(&stderr).into_owned(),
+                    false,
+                    out_cut || err_cut,
+                )
             }
             Err(_) => {
-                // Terminate the whole tree, not just the direct child. The
-                // direct child is the root of a process group on unix; on
-                // Windows taskkill /T walks the child tree. Never accept
-                // incomplete output as verification.
-                if let Some(pid) = child.id() {
-                    let _ = kill_tree(pid);
-                }
+                // Also close descendants holding inherited pipes after parent exit.
+                drop(tree);
                 let status = tokio::time::timeout(Duration::from_secs(1), child.wait())
                     .await
                     .ok()
@@ -696,7 +657,15 @@ impl VerificationPipeline {
     }
 }
 
-async fn read_limited<R>(mut reader: R, limit: usize) -> std::io::Result<(String, bool)>
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+async fn read_limited<R>(mut reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)>
 where
     R: AsyncRead + Unpin,
 {
@@ -716,7 +685,7 @@ where
             truncated = true;
         }
     }
-    Ok((String::from_utf8_lossy(&output).into_owned(), truncated))
+    Ok((output, truncated))
 }
 
 /// Poll the shared flag every ~20 ms. Not an `async` notification primitive,
@@ -733,50 +702,309 @@ async fn poll_cancellation(token: Option<&CancellationToken>) {
     }
 }
 
-// Cleanup for a child this pipeline already spawned, on the cancel/timeout path.
-// It stays a raw spawn rather than going through `run_scoped_command` on purpose:
-// ADR-0014 decision 5 keeps process-group termination and `PATH` resolution out
-// of the policy engine, and routing the cleanup through policy would let a
-// refusal leave the child running — defeating the cancellation guarantee. The
-// program is fixed (`taskkill`, a Windows system tool) and the pid comes from
-// our own child, so neither is attacker-chosen.
-#[cfg(windows)]
-fn kill_tree(pid: u32) -> std::io::Result<()> {
-    let output = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(
-            "taskkill failed to terminate the process tree",
-        ))
-    }
+#[cfg(unix)]
+pub struct ProcessTree(libc::pid_t);
+
+#[cfg(unix)]
+pub fn bind_tree(child: &tokio::process::Child) -> std::io::Result<ProcessTree> {
+    Ok(ProcessTree(
+        child
+            .id()
+            .ok_or_else(|| std::io::Error::other("child already exited"))?
+            .try_into()
+            .map_err(std::io::Error::other)?,
+    ))
 }
 
 #[cfg(unix)]
-fn kill_tree(pid: u32) -> std::io::Result<()> {
-    let result = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // SAFETY: the spawned child leads its own process group, even
+        // when it exits first and a descendant keeps the pipe open.
+        unsafe {
+            libc::killpg(self.0, libc::SIGKILL);
+        }
     }
 }
 
-fn summarize_process(result: &ProcessResult) -> String {
+#[cfg(windows)]
+pub type ProcessTree = std::os::windows::io::OwnedHandle;
+
+#[cfg(windows)]
+pub fn bind_tree(child: &tokio::process::Child) -> std::io::Result<ProcessTree> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::System::JobObjects::*;
+    let child = child
+        .raw_handle()
+        .ok_or_else(|| std::io::Error::other("child already exited"))?;
+    // SAFETY: a new unnamed job transfers ownership exactly once. Its
+    // lifetime covers the exchange, including all error and timeout paths.
+    unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = ProcessTree::from_raw_handle(handle);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+            || AssignProcessToJobObject(handle, child) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
+/// Launch a trusted command with process-tree ownership established before
+/// the child can run. Callers configure their own pipes and enforce grants.
+pub fn spawn_owned(
+    command: &mut tokio::process::Command,
+    new_group: bool,
+) -> std::io::Result<(tokio::process::Child, ProcessTree)> {
+    #[cfg(unix)]
+    {
+        let _ = new_group;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED};
+        command.creation_flags(
+            CREATE_SUSPENDED
+                | if new_group {
+                    CREATE_NEW_PROCESS_GROUP
+                } else {
+                    0
+                },
+        );
+    }
+    let child = command.kill_on_drop(true).spawn()?;
+    let tree = bind_tree(&child)?;
+    #[cfg(windows)]
+    resume_bound_child(
+        child
+            .id()
+            .ok_or_else(|| std::io::Error::other("child exited"))?,
+    )?;
+    Ok((child, tree))
+}
+
+#[cfg(windows)]
+fn resume_bound_child(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::{Diagnostics::ToolHelp::*, Threading::*};
+    // SAFETY: the target was started suspended and assigned to a kill-on-close
+    // job. Only resume its sole primary thread, rechecking ownership on the
+    // opened handle. On any error the caller drops the job and child.
+    unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut found = Thread32First(snapshot.as_raw_handle(), &mut entry);
+        while found != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let raw = OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                    0,
+                    entry.th32ThreadID,
+                );
+                if raw.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let thread = OwnedHandle::from_raw_handle(raw);
+                if GetProcessIdOfThread(thread.as_raw_handle()) != pid
+                    || ResumeThread(thread.as_raw_handle()) != 1
+                {
+                    return Err(std::io::Error::other("cannot resume suspended job member"));
+                }
+                return Ok(());
+            }
+            found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+        }
+        Err(std::io::Error::other("suspended child thread not found"))
+    }
+}
+
+fn spawn_scoped(
+    spec: &ScopedCommandSpec,
+    interactive: bool,
+) -> Result<(tokio::process::Child, ProcessTree), VerificationError> {
+    if spec.cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return Err(VerificationError::from(
+            crate::VerificationFailure::Cancelled {
+                label: spec.label.clone(),
+            },
+        ));
+    }
+    // ADR-0014 decisions 1 and 2: an unbound spec is refused instead of run
+    // unchecked, and the working directory has to be inside the root that the
+    // grant is about. Both sides are resolved first because on Windows
+    // `canonicalize` yields a verbatim spelling while callers usually hold the
+    // plain one; comparing the two would report an inside directory as escaping.
+    let root = spec.policy_root.as_ref().ok_or_else(|| {
+        VerificationError::from(crate::VerificationFailure::Denied {
+            code: "CF_POLICY_ROOT_MISSING".to_owned(),
+            message: format!(
+                "no workspace root was declared for {}; refusing to spawn against no policy root",
+                spec.label
+            ),
+        })
+    })?;
+    let root = root.canonicalize().map_err(|source| {
+        VerificationError::from(crate::VerificationFailure::Denied {
+            code: "CF_POLICY_ROOT_MISSING".to_owned(),
+            message: format!(
+                "policy root {} cannot be resolved: {source}",
+                root.display()
+            ),
+        })
+    })?;
+    let cwd = spec.cwd.canonicalize().map_err(|source| {
+        VerificationError::from(crate::VerificationFailure::Denied {
+            code: "CF_PATH_ESCAPE".to_owned(),
+            message: format!(
+                "working directory {} cannot be resolved: {source}",
+                spec.cwd.display()
+            ),
+        })
+    })?;
+    if !codeforge_protocol::path::path_within(&root, &cwd) {
+        return Err(VerificationError::from(
+            crate::VerificationFailure::Denied {
+                code: "CF_PATH_ESCAPE".to_owned(),
+                message: format!(
+                    "working directory {} is outside the policy root {}",
+                    spec.cwd.display(),
+                    root.display()
+                ),
+            },
+        ));
+    }
+    let engine = match &spec.authorization {
+        Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
+        None => PolicyEngine::new(),
+    };
+    if let Err(denied) = engine.require_with_repository(
+        &root,
+        spec.policy_level,
+        Some(&spec.program),
+        spec.repository_policy.as_ref(),
+    ) {
+        return Err(VerificationError::from(
+            crate::VerificationFailure::Denied {
+                code: denied.code.to_owned(),
+                message: denied.message,
+            },
+        ));
+    }
+    // Some Windows toolchains cannot create relative files in a verbatim
+    // working directory. Use the short disk spelling only after proving it
+    // round-trips to the already-authorized canonical directory.
+    #[cfg(windows)]
+    let cwd = {
+        use std::path::{Component, Prefix};
+        if matches!(cwd.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+        {
+            cwd.to_str()
+                .and_then(|s| s.get(4..))
+                .filter(|s| s.encode_utf16().count() < 248)
+                .map(PathBuf::from)
+                .filter(|p| p.canonicalize().is_ok_and(|resolved| resolved == cwd))
+                .unwrap_or(cwd)
+        } else {
+            cwd
+        }
+    };
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .current_dir(&cwd)
+        .stdin(if interactive {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(if interactive {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .kill_on_drop(true);
+    command.env_clear();
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+
+    spawn_owned(&mut command, false).map_err(|source| VerificationError::Start {
+        program: spec.program.clone(),
+        source,
+    })
+}
+
+/// One request/response session. The same grants, environment, cwd checks and
+/// process ownership apply to interactive language tools and verification.
+pub async fn run_stdio_session<T, F, Fut>(
+    mut spec: ScopedCommandSpec,
+    exchange: F,
+) -> Result<T, VerificationError>
+where
+    F: FnOnce(tokio::process::ChildStdin, tokio::process::ChildStdout) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    spec.policy_level = PermissionLevel::Execute;
+    let (mut child, tree) = spawn_scoped(&spec, true)?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing stdout"))?;
+    let result = tokio::select! {
+        biased;
+        ()=poll_cancellation(spec.cancellation.as_ref())=>Err(VerificationFailure::Cancelled{label:spec.label}.into()),
+        result=tokio::time::timeout(spec.timeout,exchange(stdin,stdout))=> match result{
+            Ok(result)=>result.map_err(VerificationError::Io),
+            Err(_)=>Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+        }
+    };
+    drop(tree);
+    let _ = child.kill().await;
+    result
+}
+
+fn summarize_process(
+    result: &ProcessResult,
+    redactor: &mut codeforge_protocol::redaction::CredentialRedactor,
+) -> String {
     let mut summary = if result.timed_out {
         "timed out".to_owned()
     } else {
         format!("exit code {}", result.exit_code.unwrap_or(-1))
     };
-    let details = if result.stderr.trim().is_empty() {
-        result.stdout.trim()
+    let stdout = redactor.text(&result.stdout);
+    let stderr = redactor.text(&result.stderr);
+    let details = if result.output_truncated {
+        "captured output omitted because it was truncated"
+    } else if stderr.trim().is_empty() {
+        stdout.trim()
     } else {
-        result.stderr.trim()
+        stderr.trim()
     };
     if !details.is_empty() {
         summary.push_str(": ");
@@ -806,6 +1034,123 @@ mod tests {
             [PermissionLevel::Execute],
             [program],
         )
+    }
+
+    #[test]
+    #[ignore = "redaction subprocess fixture"]
+    fn redaction_process_helper() {
+        let value = std::env::var("API_KEY").expect("synthetic key");
+        println!("fixture stdout {value}");
+        eprintln!("fixture stderr {value}; exit explanation retained");
+    }
+
+    #[tokio::test]
+    async fn successful_exit_with_incomplete_capture_cannot_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let spec = ScopedCommandSpec::new(
+            &exe,
+            [
+                "--exact",
+                "tests::redaction_process_helper",
+                "--ignored",
+                "--nocapture",
+            ],
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(dir.path(), &exe))
+        .env("API_KEY", "synthetic-truncation-marker")
+        .max_output_bytes(8);
+        let check = VerificationPipeline.run_optional_detailed(Some(spec)).await;
+        assert_eq!(check.exit_code, Some(0));
+        assert_eq!(check.status, VerificationStatus::Failed);
+        assert_eq!(check.reason.as_deref(), Some("output_truncated"));
+        assert!(
+            !check
+                .message
+                .unwrap()
+                .contains("synthetic-truncation-marker")
+        );
+    }
+
+    #[tokio::test]
+    async fn redaction_projects_real_streams_without_changing_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let spec = ScopedCommandSpec::new(
+            &executable,
+            [
+                "--exact",
+                "tests::redaction_process_helper",
+                "--ignored",
+                "--nocapture",
+            ],
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(dir.path(), &executable))
+        .env("API_KEY", "synthetic-verification-env-value");
+        let raw = VerificationPipeline
+            .run_scoped_command(spec.clone())
+            .await
+            .unwrap();
+        assert!(raw.success());
+        assert!(raw.stdout.contains("synthetic-verification-env-value"));
+        assert!(raw.stderr.contains("synthetic-verification-env-value"));
+        let detailed = VerificationPipeline.run_optional_detailed(Some(spec)).await;
+        assert_eq!(detailed.status, VerificationStatus::Passed);
+        assert_eq!(detailed.exit_code, Some(0));
+        let message = detailed.message.unwrap();
+        assert!(!message.contains("synthetic-verification-env-value"));
+        assert!(message.contains("[REDACTED]"));
+        assert!(message.contains("exit explanation retained"));
+        let denied = VerificationPipeline
+            .run_optional_detailed(Some(
+                ScopedCommandSpec::new("rustc", ["--version"], dir.path())
+                    .label("synthetic-denied-env-value")
+                    .env("GITHUB_TOKEN", "synthetic-denied-env-value"),
+            ))
+            .await;
+        assert_eq!(denied.reason.as_deref(), Some("denied"));
+        assert!(
+            !denied
+                .message
+                .unwrap()
+                .contains("synthetic-denied-env-value")
+        );
+    }
+
+    #[test]
+    fn redaction_precedes_summary_truncation_and_omits_partial_capture() {
+        let raw = format!(
+            "{} Bearer synthetic-secret-beyond-display-boundary",
+            "x".repeat(489)
+        );
+        let result = ProcessResult {
+            exit_code: Some(7),
+            stdout: raw,
+            stderr: String::new(),
+            elapsed: Duration::ZERO,
+            timed_out: false,
+            output_truncated: false,
+        };
+        let mut redactor = codeforge_protocol::redaction::CredentialRedactor::default();
+        let summary = summarize_process(&result, &mut redactor);
+        assert!(!summary.contains("synthetic-secret"));
+        assert!(summary.contains("exit code 7"));
+        let mut clipped = result;
+        clipped.stdout = "ghp_partial_secret".to_owned();
+        clipped.output_truncated = true;
+        let summary = summarize_process(&clipped, &mut redactor);
+        assert!(!summary.contains("ghp_partial"));
+        assert!(summary.contains("output truncated"));
     }
 
     #[test]

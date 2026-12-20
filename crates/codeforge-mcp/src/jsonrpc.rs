@@ -51,6 +51,16 @@ impl Request {
         // A null id cannot address a response, so it is read as a notification
         // instead of a request that would be answered with `"id": null`.
         let id = object.get("id").filter(|id| !id.is_null()).cloned();
+        if id
+            .as_ref()
+            .is_some_and(|id| !id.is_string() && !id.is_i64() && !id.is_u64())
+        {
+            return Err(ParseFailure {
+                id: None,
+                code: -32600,
+                details: "request id must be an integer or string".into(),
+            });
+        }
         if let Some(version) = object.get("jsonrpc")
             && version != "2.0"
         {
@@ -122,7 +132,7 @@ where
     Fut: Future<Output = Option<Value>> + Send + 'static,
 {
     let handle = Arc::new(handle);
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<String>(MAX_QUEUED_REQUESTS);
     // The writer owns the only sender: when it returns, intake stops, so a dead
     // output pipe cannot leave the server reading requests it will never answer.
     let (shutdown_tx, mut shutdown_rx) = watch::channel(());
@@ -133,6 +143,8 @@ where
     let mut read_failure: Option<std::io::Error> = None;
 
     loop {
+        // Reap completed tasks throughout a long-lived connection.
+        while tasks.try_join_next().is_some() {}
         let frame = tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
@@ -149,7 +161,7 @@ where
         };
         match frame {
             Frame::End => break,
-            Frame::Oversize => enqueue(
+            Frame::Oversize => control_reply(
                 &out_tx,
                 error(
                     Value::Null,
@@ -157,7 +169,11 @@ where
                     "Frame exceeds the transport size limit",
                     Some(serde_json::json!({ "max_bytes": MAX_FRAME_BYTES })),
                 ),
-            ),
+            )
+            .inspect_err(|_| {
+                tasks.abort_all();
+                writer_task.abort();
+            })?,
             Frame::Text(text) => match Request::parse(&text) {
                 Ok(None) => {}
                 Ok(Some(request)) if request.is_notification() => {
@@ -167,9 +183,13 @@ where
                     debug_assert!(response.is_none(), "notifications must not answer");
                 }
                 Ok(Some(request)) => {
-                    spawn_request(request, &handle, &out_tx, &permits, &queued, &mut tasks);
+                    spawn_request(request, &handle, &out_tx, &permits, &queued, &mut tasks)
+                        .inspect_err(|_| {
+                            tasks.abort_all();
+                            writer_task.abort();
+                        })?;
                 }
-                Err(failure) => enqueue(
+                Err(failure) => control_reply(
                     &out_tx,
                     error(
                         failure.id.unwrap_or(Value::Null),
@@ -177,7 +197,11 @@ where
                         &failure.details,
                         None,
                     ),
-                ),
+                )
+                .inspect_err(|_| {
+                    tasks.abort_all();
+                    writer_task.abort();
+                })?,
             },
         }
     }
@@ -275,11 +299,12 @@ impl Drop for Queued {
 fn spawn_request<F, Fut>(
     request: Request,
     handle: &Arc<F>,
-    out_tx: &mpsc::UnboundedSender<String>,
+    out_tx: &mpsc::Sender<String>,
     permits: &Arc<Semaphore>,
     queued: &Arc<AtomicUsize>,
     tasks: &mut JoinSet<()>,
-) where
+) -> std::io::Result<()>
+where
     F: Fn(Request) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Option<Value>> + Send + 'static,
 {
@@ -287,7 +312,7 @@ fn spawn_request<F, Fut>(
     if queued.load(Ordering::Acquire) >= MAX_QUEUED_REQUESTS {
         // Bounded intake: an overflowing client is told to back off instead of
         // growing the queue until the process runs out of memory.
-        enqueue(
+        return control_reply(
             out_tx,
             error(
                 id,
@@ -296,7 +321,6 @@ fn spawn_request<F, Fut>(
                 Some(serde_json::json!({ "max_queued": MAX_QUEUED_REQUESTS })),
             ),
         );
-        return;
     }
     queued.fetch_add(1, Ordering::Release);
     let handle = Arc::clone(handle);
@@ -310,22 +334,35 @@ fn spawn_request<F, Fut>(
             return;
         };
         if let Some(response) = future.await {
-            enqueue(&out, response);
+            enqueue(&out, response).await;
         }
     });
+    Ok(())
 }
 
-fn enqueue(out: &mpsc::UnboundedSender<String>, response: Value) {
+// The reader must never await a blocked writer while processing a busy or
+// parse error. Bound control traffic too. If the peer cannot take another
+// reply, close the connection and cancel all in-flight tasks.
+fn control_reply(out: &mpsc::Sender<String>, response: Value) -> std::io::Result<()> {
+    out.try_send(response.to_string()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "MCP response queue saturated or closed",
+        )
+    })
+}
+
+async fn enqueue(out: &mpsc::Sender<String>, response: Value) {
     let line = serde_json::to_string(&response).unwrap_or_else(|_| {
         r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Unserializable response","data":null}}"#
             .to_owned()
     });
-    let _ = out.send(line);
+    let _ = out.send(line).await;
 }
 
 async fn write_responses<W: AsyncWrite + Unpin>(
     mut writer: BufWriter<W>,
-    mut out: mpsc::UnboundedReceiver<String>,
+    mut out: mpsc::Receiver<String>,
     _shutdown: watch::Sender<()>,
 ) -> Option<std::io::Error> {
     let mut failure: Option<std::io::Error> = None;
@@ -574,6 +611,22 @@ mod tests {
         assert_eq!(served["id"], json!(12));
 
         harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_output_does_not_block_the_notification_reader() {
+        let (client, server) = tokio::io::duplex(32 * 1024);
+        let (mut rx, tx) = tokio::io::split(server);
+        let (_from_server, mut to_server) = tokio::io::split(client);
+        let task =
+            tokio::spawn(async move { run_stream(BufReader::new(&mut rx), tx, scripted).await });
+        // Deliberately withhold reading and fill the control queue.
+        to_server.write_all(&b"bad\n".repeat(1800)).await.unwrap();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     #[tokio::test]

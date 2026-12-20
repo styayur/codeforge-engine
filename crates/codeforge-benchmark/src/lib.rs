@@ -252,7 +252,12 @@ async fn probe_version(authorization: &Authorization, program: &str) -> Option<S
     if !result.success() {
         return None;
     }
-    Some(result.stdout.trim().to_owned())
+    if result.output_truncated {
+        return None;
+    }
+    Some(codeforge_protocol::redaction::display_text(
+        result.stdout.trim(),
+    ))
 }
 
 #[cfg(test)]

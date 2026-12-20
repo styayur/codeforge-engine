@@ -1,5 +1,7 @@
 # ADR-0010：证据导出的关联、类别与受控写出
 
+2.0 增量决策见 [显式工作项](../INTEGRATION.md#跨调用工作项)。未提供 operation_id 的旧调用继续采用以下会话语义。新接口采用服务端签发的句柄，单请求身份只用于响应、取消和记录。宿主提示与显式句柄互斥。
+
 - 状态：**已接受（G1 施工中）**，设计已定，实施分批
 - 日期：2026-12-14
 - 审计基线：分支 `genesis/g1-implementation` @ `40702a4`
@@ -105,14 +107,28 @@
 | 脱敏未接入时带告警 | `mcp::tests::evidence_export_warns_when_unredacted` | **已落地**：`applied == false`、`scanned_bytes == 0`、`rules` 为空，并带 `CF_EVIDENCE_UNREDACTED` |
 | 无关 `request_id` 不串链，且自述真实 id 仍被回验 | `codeforge-mcp/tests/stdio_evidence_export.rs::an_export_under_an_unrelated_request_id_is_not_treated_as_correlated` | **已落地**：真实 stdio 子进程下，用无关 id 导出得四环节全 `missing`（理由 `no_record`）而非误配到同 root 的真实链；再以该无关 id 携带真实 `preview_id`/`transaction_id` 导出得 `CF_EVIDENCE_CORRELATION` 且 `.codeforge/evidence` 不存在 |
 
+## 可选分享摘要
+
+开发分支支持 `evidence_export` 的 `mode: "share"`：需要 Read，仅允许 inline JSON，仍拒绝账本无法证实的关联声明。只复制 `data.share_summary`，不要分享 MCP 原始交互记录（传输仍可能回显请求 ID）。摘要 `schema_version: 1` 只列出诊断严重度计数、验证类别/槽位/状态及已关联或缺失的阶段；路径、自由文本、请求与工件标识、哈希和环境元数据不在摘要中。计数和状态仍可能敏感。
+
+早期实现未接入凭据扫描。当前实现会扫描摘要并报告脱敏元数据，覆盖范围见[公共接口](../PUBLIC_API.md)。摘要模式不写文件、不检验磁盘工件，也无法证明证据完整性或可信度。历史工件保留原始字节。
+
+## 磁盘发布锁范围
+
+路径导出在回读上一代前取得与 apply/undo 共用的工作区锁，持有至当次清单发布完成或报错退出。占锁时报告 `CF_WORKSPACE_BUSY` 且不发布工件，可待锁释放后重试。锁只串行化遵守该锁的持久写入；源码分析在取锁前执行，不是文件系统快照。工件仍逐个发布、清单最后追加，中途失败可留下已发布的工件，不是多文件原子事务。找不到任何清单的空目录可初始化新链；存在无法读取的清单或非 JSON 对象时，导出在写工件前分别以 `CF_EVIDENCE_HISTORY_UNREADABLE` 和 `CF_EVIDENCE_HISTORY_INVALID` 拒绝，不猜测前驱，不以较早的可读清单替代。新清单的 `generated_at` 至少比前驱大一微秒：主机时钟停滞或回拨时，它用于稳定续链顺序，不是独立可信的实时时间戳。
+
+路径导出可选 `max_retained_bytes`（非负整数）：在同一把锁下，根据磁盘现有普通文件和当次待写字节计算总量，包含待写清单，完全相同的已有工件不重复计费。超限在发布前返回 `CF_EVIDENCE_QUOTA_EXCEEDED`；同名但字节不同则拒绝覆盖。该上限按次提供，不是服务端强制全局上限，不自动删除文件，也不覆盖外部进程绕过工作区锁的变更。
+
+历史工件的 `integrity_mismatches[].status` 区分 `incomplete`（引用字段不全）、`missing`（目标不存在）、`unusable`（路径或实体不适合作为工件）、`unreadable`（读操作失败）、`hash_mismatch`（读到字节但与已记录指纹不符）。这些状态与来源信任、签名、会话关联的 TTL 分开；并不把哈希相符当作可信。
+
 ## 未验证
 
 - 决策 1—7 现在**都有代码**，但覆盖深度不齐：决策 2 的 verification 环节在**进程内**导出测试里没有跑过真实验证（只断言它落在 `missing`），真实 stdio 验收（`tests/stdio_evidence_export.rs`）已让该环节由真实 `verification_run` 解析，但进程内那条测试仍是弱证据；决策 4 的 `provenance.category` 只会是 `repository`，`trusted` 与 `synthesized` **本构建中不可能出现**，因为没有可信外部内容来源；决策 6 的脱敏管道本身尚不存在。任何「已完成」表述都不得把这三点说成已验证。
 - 关联账本的作用域是**单个服务端实例/进程**（`correlation.scope == "single_session"`），不把同实例重新 `initialize` 当作新账本。新增真实 stdio 集成测 `a_new_server_does_not_restore_correlation_from_workspace_history`：A 完成链并导出后退出，B 使用相同 root/request_id，分别自述 A 的 preview/transaction/plan 均应在新增写入前拒绝；无自述导出四阶段 `no_record`、槽 `not_run`，但磁盘 `prev_hash` 继续链接且旧清单字节不变，本机 Windows GNU 三条 stdio 测 passed/exit 0，run `49819450264` @ `1420c8c` 已在 Windows/Linux 原生测试中逐名通过（job `153497525510` / `153497525547`）。新增跨工作区拒绝与混合根标记：记录最初 root，跨根写入账本后不可再作为任一 root 的有效导出链；未记录请求仍允许导出明确缺失，不按 root 拼链。根检查、correlation 和 verification 在同一账本锁内形成固定快照，自述 ID 回验同一快照，避免 review 等待期间另一次记录串入；最终版本本机 Windows GNU 复验 exit 0：fmt check、scoped clippy `-D warnings`、MCP 76 passed / workspace 19 passed / stdio 3 passed，包含固定快照与新磁盘清单续链断言；后续 run `49819450264` @ `1420c8c` 的 Windows/Linux 原生测试已逐名通过：MCP 两侧均 76、stdio 均 3、workspace Windows 19 / Linux 18，完整范围见 ACCEPTANCE_MATRIX §3.8，不以 MSRV check 冒充测试。
-- `missing` 中的 `expired` 与 `ledger_overflow` 只是**候选原因**：账本只能观测到「记录已不在且此前发生过淘汰」，无法确证某一条记录为何消失。新增 `ttl_eviction_on_write_reports_expiry_without_waiting` 通过直接将 `touched` 设为 TTL 之前，无睡眠地测试既有写触发清理，本机 Windows GNU passed/exit 0，run `49819450264` @ `1420c8c` 已在 Windows/Linux 原生测试中逐名通过（job `153497525510` / `153497525547`）。**读取不会触发 TTL 清理**：仅时间流逝仍可读到旧记录，测试明确钉住此边界，不能声称读侧即时过期已实现。
+- `missing` 中的 `expired` 与 `ledger_overflow` 只是**候选原因**：账本只能观测到「记录已不在且此前发生过淘汰」，无法确证某一条记录为何消失。新增 `ttl_eviction_on_write_reports_expiry_without_waiting` 通过直接将 `touched` 设为 TTL 之前，无睡眠地测试既有写触发清理，本机 Windows GNU passed/exit 0，run `49819450264` @ `1420c8c` 已在 Windows/Linux 原生测试中逐名通过（job `153497525510` / `153497525547`）。这是 rc.5 时的历史行为：仅时间流逝仍可读到旧记录。收尾开发分支改为读写均清理，达到 30 分钟无更新的记录不再供新读取使用。已取得的导出快照由读取方持有，不受后续内存清理影响。仅为已观测到淘汰的请求回报 `expired`/`ledger_overflow`；删除标记最多保留 64 条、30 分钟，标记不在时只报告 `no_record`。此 TTL 不删除磁盘工件或历史清单，也不承诺多文件导出的原子性。
 - 原子写新增三条确定性失败测试与统一临时文件清理，本机 Windows GNU 三测已通过（见验证表），run `49819450264` @ `1420c8c` 已在 Windows/Linux 原生测试中逐名通过（job `153497525510` / `153497525547`）。未覆盖实际磁盘写满/写入中断/`sync_all` 故障，也未改变 unix 目录 `sync_all` 失败被忽略的现行语义，不将三条测试等同于全部 I/O 故障已验。
 - 受控写出存在一处**未闭合的 TOCTOU**：`enforce_ancestor_boundaries` 用 `symlink_metadata` 检查既有祖先后，`create_dir_all` 与 temp 文件的 `create_new` 之间，目录组件仍可被替换为链接。Rust std 不暴露 `openat` 类 dirfd 接口，可移植闭合需要平台 API；当前只做到「既有链接拒绝 + 末段 `create_new` 防抢占」，**该窗口未测也未闭合**。
-- 内容寻址命名使证据目录**只增不减**：每次导出追加一个 manifest，内容变化追加一个工件。长会话下目录增长无上限，**未设配额也未测**。
+- 未指定 `max_retained_bytes` 时，证据目录仍无强制增长上限。按次配额是拒绝新写入的控制，不是磁盘过期、归档或清理策略；历史文件不会因启用配额而消失。
 - 篡改检测的语义是「**报告并修复**」：`recheck_previous_manifest` 在写出前回算，随后 `write_artifact` 用正确字节替换被篡改的同名文件。被篡改的原始字节**不落盘保留**，只有其 SHA-256 记入 `integrity_mismatches.found`。若要求保留篡改副本，需要改为拒绝写出，那是不同的语义决策，本文档未做。
 - ~~`evidence_export` 的工具注解仍是 `readOnlyHint: true`（`registry.rs`），而 `destination.kind == "path"` 会写盘……**未在本轮修改**，因为改动注解是线协议可见变化，需单独授权与说明。~~ → **已处置（注解改为 `readOnlyHint: false`）**：`registry.rs` 的 `evidence_export` 注解从 `read_only.clone()`（`readOnlyHint: true`）改为 `json!({ "readOnlyHint": false })`，与其 `destination.kind == "path"` 写 `.codeforge/evidence/` 的行为一致（inline 只读模式亦不谎称 readOnly，因静态注解不能随调用变化）。新增回归测 `registry::tests::evidence_export_is_not_annotated_read_only`（断言 `readOnlyHint` 不为 `Some(true)`，对 false-or-absent 均通过、能捕获回退为 true）。**线协议可见变化但非已发布契约破坏**：MCP 二进制从未进入 rc.1–rc.4 发行资产（[ADR-0008](ADR-0008-mcp-protocol-version-support.md) 决策 7），已在 [MIGRATION_NOTES](../MIGRATION_NOTES.md) §5 的 rc.5 客户端可见变化中登记。**残留（本 ADR 不处置，仅登记观察）**：`diagnostics_run` 注解仍为 `readOnlyHint: true`（`AGENT_INTERFACE.md:272` 附「外部引擎时为 false」的措辞），但 diagnostics_run 无 workspace 写入（外部分析器只读源码、输出 findings），注解值本身可辩护，ADR-0010 未将其 Flag 为行为不一致，故不改其注解值；其「外部引擎时为 false」的措辞与静态注解不符属另一文档准确性观察，登记于 EXECUTION_STATE 而不在此扩 scope。
 - 锁上移后 `codeforge-transform` 新增对 `codeforge-workspace` 的依赖边；`cargo tree` 的 DAG/无环复核结果见 `EXECUTION_STATE.md` 对应账本行。

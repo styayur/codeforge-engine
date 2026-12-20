@@ -1,11 +1,25 @@
 use std::fs;
 use std::process::{Command, Output};
 
+fn cli() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_codeforge"));
+    for name in [
+        "ALLOW_EXECUTE",
+        "ALLOW_WRITE",
+        "ALLOW_PUBLISH",
+        "ALLOW_PROGRAMS",
+        "GRANT_WORKSPACES",
+        "POLICY_FILE",
+    ] {
+        for prefix in ["ERGONDESU", "CODEFORGE"] {
+            c.env_remove(format!("{prefix}_{name}"));
+        }
+    }
+    c
+}
+
 fn run(arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_codeforge"))
-        .args(arguments)
-        .output()
-        .expect("run codeforge")
+    cli().args(arguments).output().expect("run codeforge")
 }
 
 fn stdout(output: &Output) -> String {
@@ -44,7 +58,29 @@ fn apply_history_and_undo_round_trip() {
             .contains("values.len() == 0")
     );
 
-    let apply = run(&[
+    let authorized = |arguments: &[&str]| {
+        cli()
+            .args(arguments)
+            .env("ERGONDESU_ALLOW_WRITE", "1")
+            .env("ERGONDESU_GRANT_WORKSPACES", &root)
+            .output()
+            .expect("run authorized CLI")
+    };
+    let denied = run(&[
+        "apply",
+        &root,
+        "--rule",
+        "RS-PERFORMANCE-001",
+        "--file",
+        "fixable.rs",
+        "--apply",
+        "--allow-unsafe",
+        "--json",
+    ]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("CF_POLICY"));
+    assert!(!workspace.path().join(".codeforge").exists());
+    let apply = authorized(&[
         "apply",
         &root,
         "--rule",
@@ -81,7 +117,33 @@ fn apply_history_and_undo_round_trip() {
     let records: serde_json::Value = serde_json::from_str(&stdout(&history)).expect("history json");
     assert_eq!(records[0]["id"], transaction_id);
 
-    let undo = run(&["undo", &root, "--transaction", &transaction_id, "--json"]);
+    let record = workspace
+        .path()
+        .join(".codeforge/history")
+        .join(format!("{transaction_id}.json"));
+    let bytes = fs::read(&record).unwrap();
+    let journal: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let evidence = &journal["evidence"];
+    for field in [
+        "request_id",
+        "operation_id",
+        "workspace_hash",
+        "evidence_id",
+        "preview_id",
+    ] {
+        assert!(
+            evidence[field].as_str().is_some_and(|s| !s.is_empty()),
+            "{field}"
+        );
+    }
+    assert_eq!(evidence["preview_id"], journal["patch"]["id"]);
+    assert!(
+        !run(&["undo", &root, "--transaction", &transaction_id])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&record).unwrap(), bytes);
+    let undo = authorized(&["undo", &root, "--transaction", &transaction_id, "--json"]);
     assert!(
         undo.status.success(),
         "{}",
@@ -93,6 +155,12 @@ fn apply_history_and_undo_round_trip() {
             .contains("values.len() == 0")
     );
 
+    assert_eq!(fs::read(record.with_extension("revoked")).unwrap(), bytes);
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(record.with_extension("revocation")).unwrap()).unwrap();
+    assert_eq!(receipt["status"], "revoked");
+    assert_eq!(receipt["operation_id"], evidence["operation_id"]);
+    assert_eq!(receipt["prev_hash"], journal["integrity"]);
     let history = run(&["history", &root, "--json"]);
     assert!(history.status.success());
     assert_eq!(stdout(&history), "[]\n");

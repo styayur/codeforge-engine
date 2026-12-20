@@ -1,0 +1,60 @@
+{
+  "kind": "sanitized_historical_sdk_probe_summary",
+  "sdk": {
+    "crate": "rmcp",
+    "version": "3.16.0",
+    "checksum": "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50",
+    "default_features": false,
+    "features": ["client", "transport-child-process"]
+  },
+  "platform": "local Windows GNU",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "invocation": "cargo +stable-x86_64-pc-windows-gnu run --locked --offline --manifest-path <isolated-probe-directory>/Cargo.toml -- <mcp-exe> <empty-fixture-directory>",
+  "source_files_sha256": {
+    "Cargo.toml": "a26162e9680ae9686d3d1910e1580bcda998b7b3ca2f241efc8a3a1e06902a0d",
+    "Cargo.lock": "951692d3ee575b9f127ed27d25a505fc5bb02c4acdd759558462666ca325bb57",
+    "probe.rs": "e3b2f7fab7ab169938f29bafa2dff3e76d69802e2a3de6ae15fb8f4e5d69bf35"
+  },
+  "binary_observations": [
+    {
+      "identity": "public v2.0.0-rc.5 Windows MCP",
+      "source_commit": "213124f92cd260d89081e22bdfcff68acb5c6334",
+      "binary_sha256": "201a8ae0b299a39bd5ca0c3e761863ed0b3ffb17a5c0e0eeab3101995c32f978",
+      "modern_only_jsonrpc_error": -32601,
+      "auto_negotiated_version": "2024-11-05",
+      "listed_tools": 12,
+      "same_connection_success_and_tool_error": true,
+      "concurrent_list_while_request_active": true,
+      "cancelled_request_id": 5,
+      "sent_notification": "notifications/cancelled",
+      "notification_request_id": 5,
+      "received_syntax_reason": "cancelled",
+      "received_summary_passed": 0,
+      "same_connection_inspect_after_cancel": true
+    },
+    {
+      "identity": "local b2eedec candidate, not a release asset",
+      "source_commit": "b2eedecada29c3343c51b55c31a8139ba2255ce0",
+      "binary_sha256": "6d5ccb6023630c88b67e1f241c7b6419a486a2795747d77c05a6611071bbfac3",
+      "modern_only_jsonrpc_error": -32601,
+      "auto_negotiated_version": "2024-11-05",
+      "listed_tools": 12,
+      "same_connection_success_and_tool_error": true,
+      "concurrent_list_while_request_active": true,
+      "cancelled_request_id": 5,
+      "sent_notification": "notifications/cancelled",
+      "notification_request_id": 5,
+      "received_syntax_reason": "cancelled",
+      "received_summary_passed": 0,
+      "same_connection_inspect_after_cancel": true
+    }
+  ],
+  "limits": [
+    "Aggregate extracted from observed assertions, not raw wire or an autonomous Agent session",
+    "Modern-only rejection is not fallback success",
+    "No attribution to later branch heads or their binaries",
+    "Descendant process reaping not measured",
+    "Windows fixture requires installed ping; grants are per child process",
+    "Copy probe files to an isolated directory outside the Rust workspace and create an empty fixture directory before invocation"
+  ]
+}

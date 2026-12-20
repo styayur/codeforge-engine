@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::cache::sha256;
 use codeforge_protocol::{
     BenchmarkResult, Diagnostic, EvidenceBundle, Patch, RiskLevel, ToolchainSnapshot,
     TransformationClass, VerificationEvidence, VerificationResult, diagnostics_to_sarif,
@@ -52,6 +53,10 @@ pub struct EvidenceWriter {
     root: PathBuf,
 }
 
+fn report_bytes(value: &impl serde::Serialize) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(&codeforge_protocol::redaction::display_value(value)?)
+}
+
 impl EvidenceWriter {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -72,7 +77,15 @@ impl EvidenceWriter {
                 .map_err(|error| path_rejected(&input.id, error))?
                 .absolute()
                 .to_path_buf();
-        std::fs::create_dir_all(&report_dir)?;
+        // The id is immutable. Reserve it before publication and leave any
+        // interrupted directory for audit. Only report.json marks completion.
+        if relative.components().len() != 1 || has_symlink_ancestor(&report_dir) {
+            return Err(FleetError::Io(std::io::Error::other(
+                "unsafe report directory",
+            )));
+        }
+        std::fs::create_dir_all(&self.root)?;
+        std::fs::create_dir(&report_dir)?;
         let evidence = VerificationEvidence::from_result(&input.after);
         let bundle = EvidenceBundle {
             id: input.id.clone(),
@@ -100,47 +113,61 @@ impl EvidenceWriter {
 
         atomic_write(
             &report_markdown,
-            render_markdown(
+            codeforge_protocol::redaction::display_text(&render_markdown(
                 &bundle,
                 &input.diagnostics,
                 &input.before_snapshot,
                 &input.after_snapshot,
-            )
+            ))
             .as_bytes(),
         )?;
         atomic_write(
-            &report_json,
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "bundle": bundle,
-                "diagnostics": input.diagnostics,
-                "before": input.before_snapshot,
-                "after": input.after_snapshot,
-            }))?
-            .as_slice(),
-        )?;
-        atomic_write(
             &sarif,
-            serde_json::to_vec_pretty(&diagnostics_to_sarif(&input.diagnostics))?.as_slice(),
+            report_bytes(&diagnostics_to_sarif(&input.diagnostics))?.as_slice(),
         )?;
         let patch_text = input
             .patch
             .as_ref()
             .map(render_patch)
             .unwrap_or_else(|| "# no patch generated\n".to_owned());
-        atomic_write(&patch_diff, patch_text.as_bytes())?;
+        atomic_write(
+            &patch_diff,
+            codeforge_protocol::redaction::display_text(&patch_text).as_bytes(),
+        )?;
         atomic_write(
             &before_json,
-            serde_json::to_vec_pretty(&input.before_snapshot)?.as_slice(),
+            report_bytes(&input.before_snapshot)?.as_slice(),
         )?;
-        atomic_write(
-            &after_json,
-            serde_json::to_vec_pretty(&input.after_snapshot)?.as_slice(),
-        )?;
-        atomic_write(
-            &tools_json,
-            serde_json::to_vec_pretty(&input.toolchain)?.as_slice(),
-        )?;
+        atomic_write(&after_json, report_bytes(&input.after_snapshot)?.as_slice())?;
+        atomic_write(&tools_json, report_bytes(&input.toolchain)?.as_slice())?;
 
+        let mut hashes = std::collections::BTreeMap::new();
+        for path in [
+            &report_markdown,
+            &sarif,
+            &patch_diff,
+            &before_json,
+            &after_json,
+            &tools_json,
+        ] {
+            let name = path
+                .file_name()
+                .expect("named report file")
+                .to_string_lossy();
+            hashes.insert(name, sha256(std::fs::read(path)?));
+        }
+        atomic_write(
+            &report_json,
+            report_bytes(&serde_json::json!({
+                "bundle": bundle,
+                "diagnostics": input.diagnostics,
+                "before": input.before_snapshot,
+                "after": input.after_snapshot,
+                "categories":input.after.categories(),
+                "sha256":hashes,
+            }))?
+            .as_slice(),
+        )?;
         tracing::info!(evidence_id = %input.id, "evidence bundle written");
         Ok(WrittenEvidence {
             bundle,
@@ -169,7 +196,10 @@ impl EvidenceWriter {
                 Ok(file_type) if file_type.is_symlink() => None,
                 _ => Some(entry.path()),
             })
-            .filter(|path| path.join("report.json").is_file())
+            .filter(|path| {
+                let marker = path.join("report.json");
+                !has_symlink_ancestor(&marker) && marker.is_file()
+            })
             .filter_map(|path| {
                 std::fs::metadata(&path)
                     .and_then(|metadata| metadata.modified())
@@ -239,11 +269,7 @@ fn render_markdown(
         "## Risk\n\n{}\n\n## Transformation classes\n\n{}\n\n## Evidence\n\n{}\n\n## Rollback\n\nTransaction rollback is recorded in `.codeforge/history` when a source transaction is applied. This report directory is {}. \n\n## Snapshot notes\n\nBefore: {}\n\nAfter: {}\n",
         format!("{:?}", bundle.risk).to_ascii_uppercase(),
         classes,
-        bundle
-            .evidence
-            .levels()
-            .into_iter()
-            .map(|level| format!("{level:?}").to_ascii_lowercase())
+        bundle.after.categories().into_iter().map(|entry| format!("{:?} ({}) {:?}",entry.category,entry.slot.as_deref().unwrap_or("no producer"),entry.status))
             .collect::<Vec<_>>()
             .join(", "),
         bundle.report_dir.display(),
@@ -259,6 +285,8 @@ fn render_verification(result: &VerificationResult) -> String {
         ("Typecheck", &result.typecheck),
         ("Build", &result.build),
         ("Tests", &result.tests),
+        ("Fuzz", &result.fuzz),
+        ("Differential", &result.differential),
         ("Benchmark", &result.benchmark),
         ("Equivalence", &result.equivalence),
     ]
@@ -287,14 +315,13 @@ fn path_rejected(id: &str, error: codeforge_protocol::path::PathBoundary) -> Fle
     })
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
     let parent = path.parent().ok_or_else(|| {
         FleetError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("path has no parent: {}", path.display()),
         ))
     })?;
-    std::fs::create_dir_all(parent)?;
     // The write site must not follow a symlinked ancestor: a link planted in the
     // target directory (or above it) would redirect the evidence write outside
     // the report root. `bind_pending` only proves lexical containment, so the
@@ -306,6 +333,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
             path.display()
         ))));
     }
+    std::fs::create_dir_all(parent)?;
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -336,6 +364,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
         ))));
     }
     std::fs::rename(&temporary, path)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -343,11 +373,23 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FleetError> {
 /// symlink. `symlink_metadata` does not follow the link, so this catches a link
 /// planted in the target directory or above it before a write redirects outside
 /// the report root.
-fn has_symlink_ancestor(path: &Path) -> bool {
+pub(crate) fn has_symlink_ancestor(path: &Path) -> bool {
     let mut current = path;
     loop {
         match std::fs::symlink_metadata(current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return true;
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        return true;
+                    }
+                }
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return true,
             _ => {}
         }
         match current.parent() {
@@ -398,6 +440,24 @@ mod tests {
     }
 
     #[test]
+    fn credential_projection_applies_before_persisting_fleet_reports() {
+        let temp = tempfile::tempdir().unwrap();
+        let writer = EvidenceWriter::new(temp.path().join("reports"));
+        let mut source = input("run-1", temp.path());
+        source.before_snapshot.note = "token=synthetic-fleet-value".into();
+        let report = writer.write(source).unwrap();
+        for path in [
+            report.report_json,
+            report.report_markdown,
+            report.before_json,
+        ] {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.contains("[REDACTED]"));
+            assert!(!text.contains("synthetic-fleet-value"));
+        }
+    }
+
+    #[test]
     fn writes_complete_evidence_bundle() {
         let temp = tempfile::tempdir().expect("tempdir");
         let writer = EvidenceWriter::new(temp.path().join("reports"));
@@ -407,6 +467,17 @@ mod tests {
         assert!(written.sarif.is_file());
         assert!(written.patch_diff.is_file());
         assert!(written.tools_json.is_file());
+        let bytes = std::fs::read(&written.report_json).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let hashes = report["sha256"].as_object().unwrap();
+        assert_eq!(hashes.len(), 6);
+        for (name, expected) in hashes {
+            let content = std::fs::read(written.bundle.report_dir.join(name)).unwrap();
+            assert_eq!(*expected, sha256(content));
+        }
+        assert!(report["categories"].as_array().unwrap().len() >= 8);
+        assert!(writer.write(input("run-1", temp.path())).is_err());
+        assert_eq!(std::fs::read(&written.report_json).unwrap(), bytes);
     }
 
     /// PB-07b: an evidence id is text that later becomes a directory fragment. Joined

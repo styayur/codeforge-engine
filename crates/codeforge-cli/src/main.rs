@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
@@ -8,16 +8,41 @@ use codeforge_core::{CodeForgeEngine, ReviewOptions, ReviewSelection};
 use codeforge_fleet::{
     Doctor, FleetCommand as FleetOperation, FleetConfig, FleetRunOptions, FleetRunner,
 };
+use codeforge_protocol::redaction::{display_text, display_value};
 use codeforge_protocol::{
     CancellationToken, Capability, FindingDisposition, Language, Severity, diagnostics_to_sarif,
 };
 use serde::Serialize;
 
+mod adapter;
+
+// tracing-subscriber formats an entire event into one buffer before writing.
+// Keep ordinary command output separate so JSON is always projected structurally.
+struct DiagnosticWriter;
+
+impl std::io::Write for DiagnosticWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let projected = display_text(&String::from_utf8_lossy(buf));
+        std::io::stderr().write_all(projected.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
+macro_rules! display_line {
+    ($($arg:tt)*) => {
+        println!("{}", display_text(&format!($($arg)*)))
+    };
+}
+
 #[derive(Debug, Parser)]
 #[command(
-    name = "codeforge",
+    name = env!("CARGO_BIN_NAME"),
     version,
-    about = "Local-first, verification-driven code transformation runtime"
+    about = "Ergondesu — Agent Engineering Infrastructure"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -40,6 +65,8 @@ enum Command {
     Apply(ApplyArgs),
     /// Undo a recorded transaction when the workspace still matches its after-state.
     Undo(UndoArgs),
+    /// Resume an interrupted undo or restore an interrupted apply by transaction ID.
+    Recover(UndoArgs),
     /// List persisted transactions that can be reviewed or undone.
     History(HistoryArgs),
     /// Generate a performance candidate, verify it in a sandbox, and benchmark it.
@@ -66,6 +93,9 @@ enum Command {
     ImportSarif(ImportSarifArgs),
     /// Explicitly run an installed CodeQL CLI on an existing local database.
     Codeql(CodeqlArgs),
+    /// Inspect local SDK adapter declarations or explicitly probe a trusted adapter.
+    #[command(subcommand)]
+    Adapter(adapter::AdapterCommand),
 }
 
 #[derive(Debug, Args)]
@@ -400,6 +430,14 @@ struct FleetRunArgs {
     samples: usize,
 }
 
+// A Tokio main future otherwise contains the largest subcommand's complete
+// state even for commands that never use it. Construct just the chosen future
+// off the main frame, including in unoptimized Windows builds.
+#[inline(never)]
+fn command_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -407,27 +445,38 @@ async fn main() -> ExitCode {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
-        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_writer(|| DiagnosticWriter)
         .init();
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() => {
+            eprint!("{}", display_text(&error.to_string()));
+            return ExitCode::from(2);
+        }
+        Err(help) => help.exit(),
+    };
     let cancellation = spawn_ctrl_c_cancellation();
     let result = match cli.command {
-        Command::Scan(args) => scan(args).await,
-        Command::Lint(args) | Command::Review(args) => review(args, cancellation.clone()).await,
-        Command::Beautify(args) => beautify(args).await,
-        Command::Refactor(args) => refactor(args, cancellation.clone()).await,
-        Command::Apply(args) => apply(args, cancellation.clone()).await,
-        Command::Undo(args) => undo(args).await,
-        Command::History(args) => history(args).await,
-        Command::Optimize(args) => optimize(args, cancellation.clone()).await,
-        Command::Verify(args) => verify(args, cancellation.clone()).await,
-        Command::Benchmark(args) => benchmark(args, cancellation.clone()).await,
-        Command::Doctor(args) => doctor(args).await,
-        Command::Baseline(args) => baseline(args).await,
-        Command::Stats(args) => stats(args).await,
-        Command::Ci(args) => ci(args).await,
-        Command::Fleet(args) => fleet(args).await,
+        Command::Scan(args) => command_future(|| scan(args)).await,
+        Command::Lint(args) | Command::Review(args) => {
+            command_future(|| review(args, cancellation.clone())).await
+        }
+        Command::Beautify(args) => command_future(|| beautify(args)).await,
+        Command::Refactor(args) => command_future(|| refactor(args, cancellation.clone())).await,
+        Command::Apply(args) => command_future(|| apply(args, cancellation.clone())).await,
+        Command::Undo(args) => command_future(|| undo(args)).await,
+        Command::Recover(args) => recover(args),
+        Command::History(args) => command_future(|| history(args)).await,
+        Command::Optimize(args) => command_future(|| optimize(args, cancellation.clone())).await,
+        Command::Verify(args) => command_future(|| verify(args, cancellation.clone())).await,
+        Command::Benchmark(args) => command_future(|| benchmark(args, cancellation.clone())).await,
+        Command::Doctor(args) => command_future(|| doctor(args)).await,
+        Command::Baseline(args) => command_future(|| baseline(args)).await,
+        Command::Stats(args) => command_future(|| stats(args)).await,
+        Command::Ci(args) => command_future(|| ci(args)).await,
+        Command::Fleet(args) => command_future(|| fleet(args, cancellation.clone())).await,
         Command::Context(args) => {
             let graph = codeforge_core::context::SourceGraph::build(&args.path, args.max_files);
             graph
@@ -437,14 +486,15 @@ async fn main() -> ExitCode {
                 .map_err(anyhow::Error::from)
                 .and_then(|report| print_json(&report))
         }
-        Command::Impact(args) => impact(args).await,
+        Command::Impact(args) => command_future(|| impact(args)).await,
         Command::ImportSarif(args) => import_sarif(args),
-        Command::Codeql(args) => codeql(args).await,
+        Command::Codeql(args) => command_future(|| codeql(args)).await,
+        Command::Adapter(args) => command_future(|| adapter::run(args)).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            eprintln!("{}", display_text(&format!("error: {error:#}")));
             ExitCode::from(exit_code_for(&error))
         }
     }
@@ -536,16 +586,16 @@ async fn scan(args: CommonArgs) -> Result<()> {
         return Ok(());
     }
     let summary = engine.summary();
-    println!("Workspace: {}", summary.root.display());
-    println!("Project:   {}", summary.name);
-    println!(
+    display_line!("Workspace: {}", summary.root.display());
+    display_line!("Project:   {}", summary.name);
+    display_line!(
         "Branch:    {}",
         summary
             .git_branch
             .as_deref()
             .unwrap_or("not a Git worktree")
     );
-    println!(
+    display_line!(
         "Markers:   {}",
         if summary.project_markers.is_empty() {
             "none".to_owned()
@@ -553,18 +603,18 @@ async fn scan(args: CommonArgs) -> Result<()> {
             summary.project_markers.join(", ")
         }
     );
-    println!("Languages:");
+    display_line!("Languages:");
     for (language, stats) in &summary.languages {
-        println!(
+        display_line!(
             "  {:<12} {:>5} files  {:>10} bytes",
             language.display_name(),
             stats.files,
             stats.bytes
         );
     }
-    println!("Engines:");
+    display_line!("Engines:");
     for status in engine.engine_statuses() {
-        println!(
+        display_line!(
             "  {:<20} {}",
             status.metadata.name,
             if status.available {
@@ -574,7 +624,7 @@ async fn scan(args: CommonArgs) -> Result<()> {
             }
         );
         if let Some(reason) = status.reason {
-            println!("    {reason}");
+            display_line!("    {reason}");
         }
     }
     Ok(())
@@ -611,12 +661,21 @@ async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
             "diagnostics": diagnostics,
         }))?;
     } else {
-        println!(
+        display_line!(
             "Analyzed {} files in {} ms: {} diagnostics",
             report.files_analyzed,
             report.duration_ms,
             diagnostics.len()
         );
+        for run in &report.coverage.external_runs {
+            display_line!(
+                "External {} {:?} (exit {:?}, reason {:?})",
+                run.tool,
+                run.status,
+                run.exit_code,
+                run.reason
+            );
+        }
         let missing_engines = report
             .coverage
             .engines
@@ -624,7 +683,7 @@ async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
             .filter(|engine| !engine.available)
             .map(|engine| engine.metadata.id.as_str())
             .collect::<Vec<_>>();
-        println!(
+        display_line!(
             "Coverage: {}/{} indexed files selected; external analysis {}; missing engines: {}",
             report.coverage.selected_files,
             report.coverage.discovered_files,
@@ -640,7 +699,7 @@ async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
             }
         );
         for diagnostic in diagnostics {
-            println!(
+            display_line!(
                 "{}:{}:{} [{}] {} ({}, {})",
                 diagnostic.file.display(),
                 diagnostic.range.start_line,
@@ -651,7 +710,7 @@ async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
                 diagnostic.engine
             );
             if !diagnostic.fixes.is_empty() {
-                println!(
+                display_line!(
                     "  fixes: {}",
                     diagnostic
                         .fixes
@@ -705,13 +764,13 @@ fn review_queue(
     if args.json {
         print_json(&rows)?;
     } else if rows.is_empty() {
-        println!("Human-review queue is empty.");
+        display_line!("Human-review queue is empty.");
     } else {
-        println!("Human-review queue: {}", rows.len());
+        display_line!("Human-review queue: {}", rows.len());
         for row in rows {
             let source_context = row["source_context"].as_str().unwrap_or("unknown");
             let confidence = row["confidence"].as_str().unwrap_or("unknown");
-            println!(
+            display_line!(
                 "{} [{}] {}:{} {} ({}, {})",
                 row["fingerprint"].as_str().unwrap_or_default(),
                 row["rule_id"].as_str().unwrap_or_default(),
@@ -738,12 +797,12 @@ async fn refactor(args: CommonArgs, cancellation: CancellationToken) -> Result<(
     if args.json {
         print_json(&diagnostics)?;
     } else {
-        println!(
+        display_line!(
             "{} transformations with previewable edits",
             diagnostics.len()
         );
         for diagnostic in diagnostics {
-            println!(
+            display_line!(
                 "{}:{} [{}] {}",
                 diagnostic.file.display(),
                 diagnostic.range.start_line,
@@ -751,7 +810,7 @@ async fn refactor(args: CommonArgs, cancellation: CancellationToken) -> Result<(
                 diagnostic.message
             );
             for fix in diagnostic.fixes {
-                println!(
+                display_line!(
                     "  {} ({})",
                     fix.title,
                     if fix.safe { "safe" } else { "review required" }
@@ -836,7 +895,7 @@ async fn apply(args: ApplyArgs, cancellation: CancellationToken) -> Result<()> {
                 "applied": false,
             }))?;
         } else {
-            println!(
+            display_line!(
                 "Preview {}:{} [{}] {}",
                 diagnostic.file.display(),
                 diagnostic.range.start_line,
@@ -844,7 +903,7 @@ async fn apply(args: ApplyArgs, cancellation: CancellationToken) -> Result<()> {
                 diagnostic.message
             );
             print_patch(&patch);
-            println!("No files changed. Re-run with --apply after reviewing this patch.");
+            display_line!("No files changed. Re-run with --apply after reviewing this patch.");
         }
         return Ok(());
     }
@@ -868,19 +927,29 @@ async fn apply(args: ApplyArgs, cancellation: CancellationToken) -> Result<()> {
             "applied": true,
         }))?;
     } else {
-        println!(
+        display_line!(
             "Applied {}:{} [{}]",
             diagnostic.file.display(),
             diagnostic.range.start_line,
             diagnostic.rule_id
         );
         print_patch(&patch);
-        println!(
+        display_line!(
             "Transaction: {} (undo with: codeforge undo {} --transaction {})",
             transaction.id,
             engine.root().display(),
             transaction.id
         );
+    }
+    Ok(())
+}
+
+fn recover(args: UndoArgs) -> Result<()> {
+    open(&args.path)?.recover_transaction(&args.transaction)?;
+    if args.json {
+        print_json(&serde_json::json!({"transaction_id":args.transaction,"recovered":true}))?;
+    } else {
+        display_line!("Recovered transaction {}.", args.transaction);
     }
     Ok(())
 }
@@ -894,7 +963,7 @@ async fn undo(args: UndoArgs) -> Result<()> {
             "undone": true,
         }))?;
     } else {
-        println!("Undid transaction {}.", args.transaction);
+        display_line!("Undid transaction {}.", args.transaction);
     }
     Ok(())
 }
@@ -905,10 +974,10 @@ async fn history(args: HistoryArgs) -> Result<()> {
     if args.json {
         print_json(&records)?;
     } else if records.is_empty() {
-        println!("No transactions.");
+        display_line!("No transactions.");
     } else {
         for record in records {
-            println!(
+            display_line!(
                 "{}  {}  {}  +{} -{}  {} file(s)",
                 record.id,
                 record.created_at.to_rfc3339(),
@@ -936,7 +1005,7 @@ fn diagnostic_path_matches(
 
 fn print_patch(patch: &codeforge_protocol::Patch) {
     for file in &patch.files {
-        print!("{}", file.unified_diff);
+        print!("{}", display_text(&file.unified_diff));
         if !file.unified_diff.ends_with('\n') {
             println!();
         }
@@ -949,9 +1018,9 @@ async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<(
     if args.json {
         print_json(&report)?;
     } else {
-        println!("{}", report.message);
+        display_line!("{}", report.message);
         for candidate in &report.candidates {
-            println!(
+            display_line!(
                 "  {}:{} {} [{}]",
                 candidate.file.display(),
                 candidate.line,
@@ -959,10 +1028,10 @@ async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<(
                 candidate.rule_id
             );
         }
-        println!("Evidence: {:?}", report.verification.evidence_level());
+        print_evidence(&report.verification.categories());
         if let Some(benchmark) = report.benchmark {
             if benchmark.has_real_measurements() {
-                println!(
+                display_line!(
                     "Benchmark {}: {:.3} ms -> {:.3} ms ({:+.2}%)",
                     benchmark.metric,
                     benchmark.before.median,
@@ -971,23 +1040,39 @@ async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<(
                 );
             }
         } else {
-            println!("Benchmark: no measured comparison available");
+            display_line!("Benchmark: no measured comparison available");
         }
     }
     Ok(())
 }
 
+fn print_evidence(entries: &[codeforge_protocol::CategoryEvidence]) {
+    for entry in entries {
+        display_line!(
+            "Evidence {:?} ({}): {:?}",
+            entry.category,
+            entry.slot.as_deref().unwrap_or("no producer"),
+            entry.status
+        );
+    }
+}
+
 async fn verify(args: CommonArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
-    let result = engine.verify_with_cancellation(true, cancellation).await?;
+    let result = engine
+        .verify_with_cancellation(true, cancellation.clone())
+        .await?;
     if args.json {
         print_json(&result)?;
     } else {
-        println!("Syntax:      {:?}", result.syntax.status);
-        println!("Typecheck:   {:?}", result.typecheck.status);
-        println!("Build:       {:?}", result.build.status);
-        println!("Tests:       {:?}", result.tests.status);
-        println!("Evidence:    {:?}", result.evidence_level());
+        display_line!("Syntax:      {:?}", result.syntax.status);
+        display_line!("Typecheck:   {:?}", result.typecheck.status);
+        display_line!("Build:       {:?}", result.build.status);
+        display_line!("Tests:       {:?}", result.tests.status);
+        print_evidence(&result.categories());
+    }
+    if cancellation.is_cancelled() {
+        anyhow::bail!("verification cancelled");
     }
     Ok(())
 }
@@ -1000,8 +1085,13 @@ async fn benchmark(args: BenchmarkArgs, cancellation: CancellationToken) -> Resu
     if args.json {
         print_json(&snapshot)?;
     } else {
-        println!("Command: {}", snapshot.command.join(" "));
-        println!(
+        display_line!(
+            "Command: {}",
+            codeforge_protocol::redaction::CredentialRedactor::default()
+                .command(&snapshot.command)
+                .join(" ")
+        );
+        display_line!(
             "Samples: {}  median: {:.3} {}  p95: {:.3} {}  variance: {:.6}",
             snapshot.summary.samples.len(),
             snapshot.summary.median,
@@ -1023,9 +1113,9 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
             "gaps": report.gaps,
         }))?;
     } else {
-        println!("Toolchain doctor: {}", report.root.display());
+        display_line!("Toolchain doctor: {}", report.root.display());
         for entry in &report.entries {
-            println!(
+            display_line!(
                 "{:<24} {:<8} {:<20} {}",
                 entry.tool,
                 entry.status,
@@ -1036,12 +1126,12 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| "not found".to_owned())
             );
-            println!("  required for: {}", entry.required_for);
+            display_line!("  required for: {}", entry.required_for);
             if let Some(hint) = &entry.install_hint {
-                println!("  hint: {hint}");
+                display_line!("  hint: {hint}");
             }
         }
-        println!("{} tool gap(s)", report.gaps.len());
+        display_line!("{} tool gap(s)", report.gaps.len());
     }
     Ok(())
 }
@@ -1082,6 +1172,10 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
         }
         BaselineCommand::Prune(args) => {
             let engine = open(&args.path)?;
+            let output = args
+                .apply
+                .then(|| engine.report_target(&args.file))
+                .transpose()?;
             let options = ReviewOptions {
                 languages: Vec::new(),
                 changed_only: false,
@@ -1112,6 +1206,11 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                     coverage.submitted_files, coverage.selected_files
                 ));
             }
+            for run in &coverage.external_runs {
+                if run.status != codeforge_protocol::VerificationStatus::Passed {
+                    scan_reasons.push(format!("{} review incomplete ({:?})", run.tool, run.status));
+                }
+            }
             let missing_lint_engines = coverage
                 .engines
                 .iter()
@@ -1133,11 +1232,16 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                 complete: scan_reasons.is_empty(),
                 reasons: scan_reasons,
             };
-            let mut store = BaselineStore::load(&args.file)?;
+            let mut store = match &output {
+                Some(target) => BaselineStore::from_file(serde_json::from_slice(
+                    target.original().context("baseline is missing")?,
+                )?)?,
+                None => BaselineStore::load(resolve_cli_path(engine.root(), &args.file))?,
+            };
             let report =
                 store.prune_against(&report.diagnostics, engine.root(), scan, args.apply)?;
-            if args.apply {
-                store.save(&args.file)?;
+            if let Some(target) = output {
+                target.publish(&serde_json::to_vec_pretty(store.file())?)?;
             }
             if args.json {
                 print_json(&report)?;
@@ -1154,7 +1258,7 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                         report.scan.reasons.join("; ")
                     );
                 }
-                println!(
+                display_line!(
                     "{} {} resolved entries; {} stale entries retained; {} entries retained.",
                     if report.applied {
                         "Removed"
@@ -1166,7 +1270,7 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                     report.retained
                 );
                 for entry in &report.resolved_entries {
-                    println!(
+                    display_line!(
                         "  resolved [{}] {} {} ({:?})",
                         entry.rule_id,
                         entry.path.display(),
@@ -1175,7 +1279,7 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                     );
                 }
                 for entry in &report.stale_entries {
-                    println!(
+                    display_line!(
                         "  stale-retained [{}] {} {} ({:?})",
                         entry.rule_id,
                         entry.path.display(),
@@ -1186,8 +1290,10 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
             }
         }
         BaselineCommand::Migrate(args) => {
+            let engine = CodeForgeEngine::open(".")?;
+            let target = engine.report_target(&args.to)?;
             let (store, report) = BaselineStore::migrate_legacy(&args.from)?;
-            store.save(&args.to)?;
+            target.publish(&serde_json::to_vec_pretty(store.file())?)?;
             print_json(&report)?;
         }
     }
@@ -1201,10 +1307,10 @@ async fn show_baseline(args: BaselineShowArgs, review: bool) -> Result<()> {
         if args.json {
             print_json(&store.entries())?;
         } else if store.entries().is_empty() {
-            println!("No baseline entries.");
+            display_line!("No baseline entries.");
         } else {
             for entry in store.entries() {
-                println!(
+                display_line!(
                     "{} [{}] {}:{} {:?}",
                     entry.fingerprint,
                     entry.rule_id,
@@ -1213,7 +1319,7 @@ async fn show_baseline(args: BaselineShowArgs, review: bool) -> Result<()> {
                     entry.disposition
                 );
                 if let Some(reason) = &entry.reason {
-                    println!("  reason: {reason}");
+                    display_line!("  reason: {reason}");
                 }
             }
         }
@@ -1264,10 +1370,10 @@ async fn show_baseline(args: BaselineShowArgs, review: bool) -> Result<()> {
     if args.json {
         print_json(&rows)?;
     } else if rows.is_empty() {
-        println!("No unreviewed or human-review findings.");
+        display_line!("No unreviewed or human-review findings.");
     } else {
         for row in rows {
-            println!(
+            display_line!(
                 "{} [{}] {}:{} {} ({}, {})",
                 row["fingerprint"].as_str().unwrap_or_default(),
                 row["rule_id"].as_str().unwrap_or_default(),
@@ -1283,22 +1389,23 @@ async fn show_baseline(args: BaselineShowArgs, review: bool) -> Result<()> {
 }
 
 async fn update_baseline(
-    path: &PathBuf,
-    repository: &PathBuf,
+    path: &Path,
+    repository: &Path,
     finding: &str,
     disposition: FindingDisposition,
     reason: Option<String>,
 ) -> Result<()> {
-    let mut store = if path.exists() {
-        BaselineStore::load(path)?
+    let engine = open(repository)?;
+    let output = engine.report_target(path)?;
+    let mut store = if let Some(bytes) = output.original() {
+        BaselineStore::from_file(serde_json::from_slice(bytes)?)?
     } else {
         BaselineStore::new()
     };
     if !store.set_disposition(finding, disposition, reason.clone())? {
-        let engine = open(repository)?;
         let report = engine
             .review_including_non_production(review_options(&CommonArgs {
-                path: repository.clone(),
+                path: repository.to_path_buf(),
                 json: false,
                 sarif: false,
                 changed: false,
@@ -1307,7 +1414,7 @@ async fn update_baseline(
                 external: true,
                 include_fixtures: true,
                 queue: false,
-                baseline: path.clone(),
+                baseline: path.to_path_buf(),
             }))
             .await?;
         let diagnostic = report
@@ -1322,8 +1429,8 @@ async fn update_baseline(
             .ok_or_else(|| anyhow::anyhow!("finding fingerprint not found: {finding}"))?;
         store.review(&diagnostic, engine.root(), disposition, reason)?;
     }
-    store.save(path)?;
-    println!("Updated {finding} to {disposition}.");
+    output.publish(&serde_json::to_vec_pretty(store.file())?)?;
+    display_line!("Updated {finding} to {disposition}.");
     Ok(())
 }
 
@@ -1339,14 +1446,22 @@ async fn stats(args: StatsArgs) -> Result<()> {
 }
 
 fn print_precision_rows(rows: &[PrecisionRow]) {
-    println!(
+    display_line!(
         "{:<28} {:>9} {:>9} {:>9} {:>9}",
-        "rule", "reviewed", "accepted", "false+", "human"
+        "rule",
+        "reviewed",
+        "accepted",
+        "false+",
+        "human"
     );
     for row in rows {
-        println!(
+        display_line!(
             "{:<28} {:>9} {:>9} {:>9} {:>9}",
-            row.rule_id, row.reviewed, row.accepted, row.false_positive, row.human_review
+            row.rule_id,
+            row.reviewed,
+            row.accepted,
+            row.false_positive,
+            row.human_review
         );
     }
 }
@@ -1383,6 +1498,11 @@ async fn beautify(args: CommonArgs) -> Result<()> {
 async fn ci(args: CiArgs) -> Result<()> {
     let _risk = parse_risk(&args.risk)?;
     let engine = open(&args.path)?;
+    let output = args
+        .sarif
+        .as_deref()
+        .map(|file| engine.report_target(file))
+        .transpose()?;
     let report = engine
         .review(ReviewOptions {
             languages: Vec::new(),
@@ -1408,7 +1528,7 @@ async fn ci(args: CiArgs) -> Result<()> {
     } else {
         Vec::new()
     };
-    if let Some(path) = &args.sarif {
+    if let Some(target) = output {
         let diagnostics = if args.new_only {
             let new_fingerprints = comparison
                 .as_ref()
@@ -1433,23 +1553,21 @@ async fn ci(args: CiArgs) -> Result<()> {
             report.diagnostics.clone()
         };
         let sarif = diagnostics_to_sarif(&diagnostics);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(&sarif)?)?;
+        target.publish(&serde_json::to_vec_pretty(&display_value(&sarif)?)?)?;
     }
     if args.json {
         print_json(&serde_json::json!({
             "diagnostics": report.diagnostics,
             "assessments": assessments,
+            "coverage": report.coverage,
             "baseline": comparison,
             "verification": verification,
         }))?;
     } else {
-        println!("CI diagnostics: {}", report.diagnostics.len());
-        println!("Syntax:        {:?}", verification.syntax.status);
-        println!("Build:         {:?}", verification.build.status);
-        println!("Tests:         {:?}", verification.tests.status);
+        display_line!("CI diagnostics: {}", report.diagnostics.len());
+        display_line!("Syntax:        {:?}", verification.syntax.status);
+        display_line!("Build:         {:?}", verification.build.status);
+        display_line!("Tests:         {:?}", verification.tests.status);
     }
     if matches!(
         verification.syntax.status,
@@ -1483,7 +1601,7 @@ async fn ci(args: CiArgs) -> Result<()> {
     Ok(())
 }
 
-async fn fleet(args: FleetArgs) -> Result<()> {
+async fn fleet(args: FleetArgs, cancellation: CancellationToken) -> Result<()> {
     if let FleetSubcommand::Doctor(args) = &args.command {
         return fleet_doctor(args).await;
     }
@@ -1516,7 +1634,10 @@ async fn fleet(args: FleetArgs) -> Result<()> {
     options.include_external = run_args.external;
     options.benchmark_samples = run_args.samples;
     options.report_dir = run_args.report_dir.clone();
-    let summary = FleetRunner::new(config).run(options).await?;
+    let summary = FleetRunner::new(config)
+        .with_cancellation(cancellation)
+        .run(options)
+        .await?;
     print_fleet_summary(&summary, run_args.json, run_args.sarif)?;
     fleet_exit(&summary)
 }
@@ -1538,10 +1659,10 @@ async fn fleet_doctor(args: &FleetDoctorArgs) -> Result<()> {
     } else {
         for report in reports {
             let repository = report["repository"].as_str().unwrap_or_default();
-            println!("## {repository}");
+            display_line!("## {repository}");
             let entries = report["entries"].as_array().cloned().unwrap_or_default();
             for entry in entries {
-                println!(
+                display_line!(
                     "  {:<24} {}",
                     entry["tool"].as_str().unwrap_or_default(),
                     entry["status"].as_str().unwrap_or_default()
@@ -1564,7 +1685,7 @@ async fn fleet_baseline_report(args: &FleetBaselineArgs) -> Result<()> {
     if report_args.json {
         print_json(&summary)?;
     } else {
-        println!("Baseline entries: {}", store.entries().len());
+        display_line!("Baseline entries: {}", store.entries().len());
         print_precision_rows(&rows);
     }
     Ok(())
@@ -1581,18 +1702,18 @@ fn print_fleet_summary(
     } else if json {
         print_json(summary)?;
     } else {
-        println!("Fleet:  {}", summary.fleet_name);
-        println!("Run:    {}", summary.run_id);
-        println!("Status: {:?}", summary.status);
-        println!("Execution: {:?}", summary.execution_status);
-        println!("Findings:  {:?}", summary.finding_status);
-        println!("Source findings: {}", summary.source_findings);
-        println!("Tool gaps: {}", summary.tool_gaps.len());
-        println!("Verification failures: {}", summary.verification_failures);
-        println!("Configuration failures: {}", summary.configuration_failures);
-        println!("Report: {}", summary.report_dir.display());
+        display_line!("Fleet:  {}", summary.fleet_name);
+        display_line!("Run:    {}", summary.run_id);
+        display_line!("Status: {:?}", summary.status);
+        display_line!("Execution: {:?}", summary.execution_status);
+        display_line!("Findings:  {:?}", summary.finding_status);
+        display_line!("Source findings: {}", summary.source_findings);
+        display_line!("Tool gaps: {}", summary.tool_gaps.len());
+        display_line!("Verification failures: {}", summary.verification_failures);
+        display_line!("Configuration failures: {}", summary.configuration_failures);
+        display_line!("Report: {}", summary.report_dir.display());
         for repository in &summary.repositories {
-            println!(
+            display_line!(
                 "  {:<24} {:<20} source={:<4} gaps={:<3} pending={}",
                 repository.repository,
                 format!("{:?}", repository.status),
@@ -1601,10 +1722,10 @@ fn print_fleet_summary(
                 repository.pending_transformations
             );
             if let Some(report) = &repository.report_path {
-                println!("    report: {}", report.display());
+                display_line!("    report: {}", report.display());
             }
             if !repository.message.is_empty() {
-                println!("    {}", repository.message);
+                display_line!("    {}", repository.message);
             }
         }
     }
@@ -1693,7 +1814,7 @@ fn parse_risk(value: &str) -> Result<codeforge_protocol::RiskLevel> {
     }
 }
 
-fn open(path: &PathBuf) -> Result<CodeForgeEngine> {
+fn open(path: &Path) -> Result<CodeForgeEngine> {
     CodeForgeEngine::open(path).with_context(|| format!("cannot open {}", path.display()))
 }
 
@@ -1742,7 +1863,7 @@ fn filter_diagnostics(
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    println!("{}", serde_json::to_string_pretty(&display_value(value)?)?);
     Ok(())
 }
 
@@ -1804,13 +1925,56 @@ mod tests {
         assert_eq!(exit_code_for(&verification_failure), 2);
     }
 
-    // NOTE: "a fired token cancels an in-flight verify" is deliberately not
-    // tested here. The token is only consulted where the pipeline spawns real
-    // work (`run_command` checks it before each spawn); an empty workspace has
-    // no files and no configured verifier, so `verify_with_cancellation`
-    // honestly returns `syntax: Passed` ("0 source files parsed") rather than a
-    // cancellation. That cancellation behavior is proven at its own layer
-    // (`codeforge-verification` `pre_cancelled_token_short_circuits_spawn`,
-    // `codeforge-mcp` `stdio_cancellation`); the CLI's own contribution is the
-    // signal->token wiring above plus the exit-code mapping, both pinned here.
+    #[tokio::test]
+    async fn verify_observes_a_signal_while_the_command_runs() {
+        // Keep explicit grants inside a test subprocess so concurrent CLI
+        // tests retain their own host permissions.
+        let Some(root) = std::env::var_os("ERGONDESU_TEST_VERIFY_SIGNAL") else {
+            let temp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .envs(codeforge_protocol::spawn::inherited_environment_allowlist())
+                .env("ERGONDESU_TEST_VERIFY_SIGNAL", temp.path())
+                .env("ERGONDESU_ALLOW_EXECUTE", "1")
+                .env("ERGONDESU_ALLOW_PROGRAMS", "python")
+                .env("ERGONDESU_GRANT_WORKSPACES", temp.path())
+                .args([
+                    "--exact",
+                    "tests::verify_observes_a_signal_while_the_command_runs",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("\"cancelled\""), "{stdout}");
+            return;
+        };
+        let root = PathBuf::from(root);
+        std::fs::write(
+            root.join(".codeforge.toml"),
+            r#"[commands.test]
+program = "python"
+args = ["-c", "from pathlib import Path; import time; Path('running').touch(); time.sleep(30)"]
+"#,
+        )
+        .unwrap();
+        let Command::Verify(args) =
+            Cli::parse_from(["ergondesu", "verify", root.to_str().unwrap(), "--json"]).command
+        else {
+            unreachable!()
+        };
+        let token = CancellationToken::new();
+        let (result, ()) = tokio::join!(verify(args, token.clone()), async {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while !root.join("running").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("a live verification process");
+            cancel_token_on(token, async { Ok::<(), ()>(()) }).await;
+        });
+        assert_eq!(exit_code_for(&result.unwrap_err()), 7);
+    }
 }

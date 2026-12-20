@@ -25,6 +25,12 @@ jobs:
       - name: Check release metadata
         run: python scripts/check_release_metadata.py
 
+      - name: Check release asset validation
+        run: python scripts/test_release_assets.py
+
+      - name: Check auto-merge eligibility with controlled inputs
+        run: python scripts/test_native_automerge.py
+
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
@@ -58,7 +64,7 @@ jobs:
         run: cargo test --workspace --lib --bins --tests
 
       - name: Build CLI
-        run: cargo build --release -p codeforge-cli
+        run: cargo build --release -p ergondesu-cli
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
@@ -119,12 +125,12 @@ jobs:
             os: ubuntu-latest
             platform: linux
             python: python3
-            mcp_path: target/release/codeforge-mcp
+            mcp_path: target/release/ergondesu-mcp
           - name: windows-x64
             os: windows-latest
             platform: windows
             python: python
-            mcp_path: target/release/codeforge-mcp.exe
+            mcp_path: target/release/ergondesu-mcp.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
 
@@ -139,7 +145,7 @@ jobs:
           python-version: '3.12'
 
       - name: Build release MCP server
-        run: cargo build --release --locked -p codeforge-mcp
+        run: cargo build --release --locked -p ergondesu-mcp
 
       - name: Package the MCP archive
         shell: bash
@@ -156,18 +162,21 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(artifacts/codeforge-mcp-*.zip artifacts/codeforge-mcp-*.tar.gz)
+          archives=(artifacts/ergondesu-mcp-*.zip artifacts/ergondesu-mcp-*.tar.gz)
           if [ "${#archives[@]}" -ne 1 ]; then echo "expected exactly one MCP archive under artifacts/"; exit 1; fi
           archive=${archives[0]}
           rm -rf unpacked-mcp acceptance
           ${{ matrix.python }} scripts/extract_release_archive.py --archive "$archive" --destination unpacked-mcp
-          binary=$(find unpacked-mcp -type f -name 'codeforge-mcp*' -print -quit)
+          binary=$(find unpacked-mcp -type f -name 'ergondesu-mcp*' -print -quit)
           test -n "$binary"
           if [ "${{ matrix.platform }}" = linux ]; then
             test -x "$binary" || { echo "Linux MCP binary is not executable: $binary"; exit 1; }
           fi
           mkdir -p acceptance
           echo "verifying $archive -> $binary"
+          mkdir -p acceptance/empty-project
+          cargo run --locked --manifest-path scripts/probes/rmcp-v316-era-matrix/Cargo.toml -- \
+            "$binary" acceptance/empty-project --require-dual-era | tee acceptance/official-sdk.log
           ${{ matrix.python }} -X utf8 scripts/verify_mcp_agent_acceptance.py "$binary" 2>&1 | tee acceptance/agent_acceptance.log
           ${{ matrix.python }} -X utf8 scripts/verify_server_side_success_flow.py "$binary" 2>&1 | tee acceptance/server_side_success.log
           ${{ matrix.python }} -X utf8 scripts/verify_real_toolchain_success_flow.py "$binary" --bundle-output acceptance/evidence-bundle.zip 2>&1 | tee acceptance/real_toolchain_success.log
@@ -177,8 +186,8 @@ jobs:
         with:
           name: mcp-archive-${{ matrix.name }}
           path: |
-            artifacts/codeforge-mcp-*.zip
-            artifacts/codeforge-mcp-*.tar.gz
+            artifacts/ergondesu-mcp-*.zip
+            artifacts/ergondesu-mcp-*.tar.gz
             acceptance/*.log
             acceptance/evidence-bundle.zip
           if-no-files-found: error
@@ -242,4 +251,4 @@ jobs:
           cargo test --locked -p codeforge-baseline --lib timestamp
           cargo test --locked -p codeforge-transform --lib history_timestamp
           cargo test --locked -p codeforge-core --test main_api
-          cargo test --locked -p codeforge-cli --test cli_apply history_timestamp_text_and_json_preserve_precision
+          cargo test --locked -p ergondesu-cli --test cli_apply history_timestamp_text_and_json_preserve_precision

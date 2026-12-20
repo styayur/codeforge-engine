@@ -232,9 +232,22 @@ pub struct ToolRunner {
     pipeline: VerificationPipeline,
     policy_root: Option<PathBuf>,
     repository_policy: Option<RepositoryPolicy>,
+    session: Option<(
+        codeforge_verification::Authorization,
+        codeforge_protocol::CancellationToken,
+    )>,
 }
 
 impl ToolRunner {
+    pub(crate) fn with_session(
+        mut self,
+        authorization: codeforge_verification::Authorization,
+        token: codeforge_protocol::CancellationToken,
+    ) -> Self {
+        self.session = Some((authorization, token));
+        self
+    }
+
     /// Runs adapter commands as executions inside `root`.
     ///
     /// `run_scoped_command` refuses a spec that carries no policy root (ADR-0014
@@ -266,6 +279,12 @@ impl ToolRunner {
         };
         let spec = match &self.repository_policy {
             Some(policy) => spec.with_repository_policy(policy.clone()),
+            None => spec,
+        };
+        let spec = match &self.session {
+            Some((auth, token)) => spec
+                .with_authorization(auth.clone())
+                .with_cancellation(token.clone()),
             None => spec,
         };
         let process = self.pipeline.run_scoped_command(spec).await?;

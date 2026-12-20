@@ -31,6 +31,9 @@ interface AppStore {
   fleetConfigPath?: string;
   history: TransactionRecord[];
   loading: boolean;
+  verifying: boolean;
+  closeRepository: () => Promise<void>;
+  cancelVerification: () => Promise<void>;
   error?: string;
   setView: (view: View) => void;
   setTheme: (theme: Theme) => void;
@@ -54,24 +57,46 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const clearedWorkspace = {
+  workspace: undefined, engines: [], diagnostics: [], coverage: undefined,
+  selectedDiagnosticId: undefined, preview: undefined, verification: undefined,
+  optimization: undefined, benchmark: undefined, history: [], error: undefined
+};
+
 export const useAppStore = create<AppStore>((set, get) => ({
   view: "workspace",
-  theme: "dark",
+  theme: "light",
   engines: [],
   diagnostics: [],
   history: [],
   loading: false,
+  verifying: false,
   setView: (view) => set({ view }),
   setTheme: (theme) => set({ theme }),
   clearError: () => set({ error: undefined }),
 
   openRepository: async () => {
-    const path = await chooseWorkspace();
-    if (!path) return;
+    if (get().loading) return;
     set({ loading: true, error: undefined });
     try {
+      const path = await chooseWorkspace();
+      if (!path) return;
       const response = await api.openWorkspace(path);
-      set({ workspace: response.summary, engines: response.engines, diagnostics: [], preview: undefined, view: "workspace" });
+      set({ ...clearedWorkspace, workspace: response.summary, engines: response.engines, view: "workspace" });
+      set({ history: await api.listHistory() });
+    } catch (error) {
+      set({ error: message(error) });
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  closeRepository: async () => {
+    if (get().loading) return;
+    set({ loading: true });
+    try {
+      await api.closeWorkspace();
+      set({ ...clearedWorkspace, view: "workspace" });
     } catch (error) {
       set({ error: message(error) });
     } finally {
@@ -80,12 +105,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   refreshWorkspace: async () => {
-    if (!get().workspace) return;
+    if (!get().workspace || get().loading) return;
+    set({ loading: true, error: undefined });
     try {
       const response = await api.getWorkspace();
-      set({ workspace: response.summary, engines: response.engines });
+      set({ workspace: response.summary, engines: response.engines, history: await api.listHistory() });
     } catch (error) {
       set({ error: message(error) });
+    } finally {
+      set({ loading: false });
     }
   },
 
@@ -151,14 +179,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   runVerification: async () => {
-    if (!get().workspace) return;
-    set({ loading: true, error: undefined });
+    if (get().loading || !get().workspace) return;
+    set({ loading: true, verifying: true, verification: undefined, error: undefined });
     try {
       set({ verification: await api.verify(true) });
     } catch (error) {
       set({ error: message(error) });
     } finally {
-      set({ loading: false });
+      set({ loading: false, verifying: false });
+    }
+  },
+
+  cancelVerification: async () => {
+    try {
+      await api.cancelVerification();
+    } catch (error) {
+      set({ error: message(error) });
     }
   },
 

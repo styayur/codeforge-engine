@@ -9,6 +9,7 @@ description.workspace = true
 repository.workspace = true
 
 [dependencies]
+uuid.workspace = true
 async-trait.workspace = true
 codeforge-benchmark.workspace = true
 codeforge-diagnostics.workspace = true
@@ -24,6 +25,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+url = "2.5"
 toml.workspace = true
 tracing.workspace = true
 

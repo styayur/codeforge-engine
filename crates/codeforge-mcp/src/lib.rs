@@ -2,9 +2,11 @@
 //! CodeForge tool surface to external AI agents.
 
 mod envelope;
+mod evidence;
 pub mod jsonrpc;
 mod ledger;
 mod policy;
+mod protocol;
 mod registry;
 pub mod tools;
 
@@ -17,17 +19,60 @@ use serde_json::{Value, json};
 use crate::jsonrpc::{Request, error, success};
 use crate::tools::McpServer;
 
-/// The only protocol revision this server names. It is a *legacy* revision
-/// (`2025-11-25` and earlier use an `initialize` handshake); `server/discover`
-/// and per-request `_meta` versioning belong to modern revisions and are not
-/// implemented. See `docs/genesis/adr/ADR-0008-mcp-protocol-version-support.md`.
+/// Legacy handshake response. Modern requests negotiate independently.
+pub const MODERN_VERSION: &str = "2026-07-28";
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
-pub const SERVER_NAME: &str = "codeforge-mcp";
+pub const SERVER_NAME: &str = "ergondesu-mcp";
 
 /// Cancellations remembered for a request that has not registered its token yet.
 const MAX_CANCEL_TOMBSTONES: usize = 128;
 
 pub use jsonrpc::{run_stdio, run_stream};
+
+// Related-task metadata is a correlation hint within one stdio session, never
+// authorization. Conflicting or malformed hints get a fresh, unlinked ID.
+fn correlation_key(meta: &Value) -> String {
+    let fresh = || uuid::Uuid::new_v4().to_string();
+    let valid = |v: &Value| {
+        v.as_str()
+            .filter(|s| {
+                !s.trim().is_empty()
+                    && s.len() <= 256
+                    && !s.chars().any(char::is_control)
+                    && codeforge_protocol::redaction::CredentialRedactor::default().text(s) == *s
+            })
+            .map(str::to_owned)
+    };
+    let legacy = meta.get("request_id");
+    if let Some(task) = meta.get("io.modelcontextprotocol/related-task") {
+        let Some(id) = valid(&task["taskId"]) else {
+            return fresh();
+        };
+        if legacy.is_some_and(|raw| valid(raw).as_ref() != Some(&id)) {
+            return fresh();
+        }
+        return format!(
+            "mcp-task-{}",
+            codeforge_workspace::hash_bytes(id.as_bytes())
+        );
+    }
+    legacy
+        .and_then(valid)
+        .filter(|id| !id.starts_with("mcp-task-") && !id.starts_with("operation:"))
+        .unwrap_or_else(fresh)
+}
+
+#[test]
+fn correlation_is_session_local_and_ambiguous_hints_do_not_join() {
+    let task = json!({"io.modelcontextprotocol/related-task":{"taskId":"a"}});
+    let key = correlation_key(&task);
+    assert_eq!(key, correlation_key(&task));
+    assert_ne!(key, correlation_key(&json!({"request_id":key})));
+    assert_ne!(key, correlation_key(&json!({"request_id":"a"})));
+    let mixed = json!({"io.modelcontextprotocol/related-task":{"taskId":"a"},"request_id":"b"});
+    assert_ne!(correlation_key(&mixed), correlation_key(&mixed));
+    assert_ne!(correlation_key(&json!({})), correlation_key(&json!({})));
+}
 
 pub struct Server {
     tools: McpServer,
@@ -51,29 +96,28 @@ impl Server {
     }
 
     pub async fn handle(&self, request: Request) -> Option<Value> {
-        match request.method.as_str() {
-            "notifications/cancelled" => {
+        let Some(id) = request.id.clone() else {
+            if request.method == "notifications/cancelled" {
                 self.cancel_notification(&request);
-                None
             }
-            "notifications/initialized" => None,
-            _ if request.is_notification() => {
-                // Every other method must answer, so an id-less message cannot be
-                // served. Running a write whose result nobody can read would be
-                // worse than ignoring it, and JSON-RPC says to ignore it.
-                None
-            }
-            "initialize" => Some(self.initialize(request)),
-            "ping" => Some(success(request.id.unwrap_or(Value::Null), json!({}))),
-            "tools/list" => Some(self.tools_list(request)),
-            "tools/call" => Some(self.tools_call(request).await),
-            _ => Some(error(
-                request.id.unwrap_or(Value::Null),
-                -32601,
-                "Method not found",
-                None,
-            )),
+            return None;
+        };
+        let modern = match protocol::modern(&request, &id) {
+            Ok(modern) => modern,
+            Err(response) => return Some(response),
+        };
+        let mut response = match request.method.as_str() {
+            "initialize" if !modern => self.initialize(request),
+            "server/discover" => protocol::discover(id),
+            "ping" => success(id, json!({})),
+            "tools/list" => self.tools_list(request),
+            "tools/call" => self.tools_call(request, modern).await,
+            _ => error(id, -32601, "Method not found", None),
+        };
+        if modern && let Some(result) = response.get_mut("result") {
+            result["_meta"]["io.modelcontextprotocol/serverInfo"] = protocol::identity();
         }
+        Some(response)
     }
 
     fn cancel_notification(&self, request: &Request) {
@@ -159,17 +203,15 @@ impl Server {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let client_info = params.get("clientInfo").cloned().unwrap_or(Value::Null);
+        let mut client_info = params.get("clientInfo").cloned().unwrap_or(Value::Null);
+        codeforge_protocol::redaction::CredentialRedactor::from_arguments(&client_info)
+            .value(&mut client_info);
         success(
             id,
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": true } },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "title": "CodeForge MCP",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
+                "serverInfo": protocol::identity(),
                 "_meta": { "client_info": client_info },
             }),
         )
@@ -194,7 +236,7 @@ impl Server {
         )
     }
 
-    async fn tools_call(&self, request: Request) -> Value {
+    async fn tools_call(&self, request: Request, modern: bool) -> Value {
         let id = request.id.clone().unwrap_or(Value::Null);
         let Some(params) = request.params.as_ref().and_then(Value::as_object) else {
             return error(
@@ -216,19 +258,46 @@ impl Server {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let request_id = params
-            .get("_meta")
-            .and_then(|meta| meta.get("request_id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let invalid = if modern {
+            let Some(tool) = registry::tool_definitions()
+                .into_iter()
+                .find(|t| t.name == name)
+            else {
+                return error(id, -32602, "Unknown tool", None);
+            };
+            if !arguments.is_object() {
+                return error(id, -32602, "Expected an arguments object", None);
+            }
+            !registry::accepts(&tool.input_schema, &arguments)
+        } else {
+            false
+        };
+        let request_id = correlation_key(params.get("_meta").unwrap_or(&Value::Null));
 
         let token = self.register(&id);
         let started = std::time::Instant::now();
-        let outcome = self
-            .tools
-            .handle_tool_with_context(name, &arguments, Some(token.clone()), Some(&request_id))
-            .await;
+        let explicit =
+            arguments.get("operation_id").is_some() || arguments["start_operation"] == true;
+        let mixed = explicit
+            && params.get("_meta").is_some_and(|meta| {
+                meta.get("request_id").is_some()
+                    || meta.get("io.modelcontextprotocol/related-task").is_some()
+            });
+        let outcome = if mixed {
+            Err(envelope::ToolError::invalid_input(
+                "CF_EVIDENCE_CORRELATION",
+                "choose either operation_id or host task metadata",
+            ))
+        } else if invalid {
+            Err(envelope::ToolError::invalid_input(
+                "CF_INVALID_ARGUMENTS",
+                "Arguments do not match this tool's inputSchema. Check tools/list.",
+            ))
+        } else {
+            self.tools
+                .handle_tool_with_context(name, &arguments, Some(token.clone()), Some(&request_id))
+                .await
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
         self.unregister(&id);
 
@@ -248,18 +317,16 @@ impl Server {
             Err(tool_error) => (envelope::failure(&request_id, name, tool_error), true),
         };
 
-        success(
-            id,
-            json!({
-                "resultType": "complete",
-                "_meta": {
-                    "request_id": request_id,
-                    "duration_ms": duration_ms,
-                },
-                "content": [ { "type": "text", "text": serde_json::to_string(&text).unwrap_or_else(|_| "{}".to_owned()) } ],
-                "isError": is_error,
-            }),
-        )
+        let mut result = json!({
+            "resultType": "complete",
+            "_meta": { "request_id": request_id, "duration_ms": duration_ms },
+            "content": [ { "type": "text", "text": text.to_string() } ],
+            "isError": is_error,
+        });
+        if modern {
+            result["structuredContent"] = text;
+        }
+        success(id, result)
     }
 }
 
@@ -379,10 +446,24 @@ mod tests {
         );
     }
 
-    /// ADR-0008 decision 2: this is a legacy-only server, so the legacy revision
-    /// semantics apply -- it names the revision it supports and lets the client
-    /// decide whether to continue. Answering `-32022` here would instead make a
-    /// probing client classify the server as modern and stop falling back.
+    #[tokio::test]
+    async fn legacy_calls_without_metadata_are_answered_with_distinct_ids() {
+        let server = Server::new();
+        let root = tempfile::tempdir().unwrap();
+        let mut keys = std::collections::HashSet::new();
+        for id in 1..=2 {
+            let result = server.tools_call(Request {
+                id: Some(json!(id)),
+                method: "tools/call".to_owned(),
+                params: Some(json!({"name":"project_inspect","arguments":{"root":root.path(),"include":["languages"]}})),
+            }, false).await;
+            assert_eq!(result["result"]["isError"], false);
+            let key = result["result"]["_meta"]["request_id"].as_str().unwrap();
+            assert!(keys.insert(key.to_owned()));
+        }
+    }
+
+    /// The legacy handshake still offers the rc.5 revision.
     #[tokio::test]
     async fn initialize_names_the_single_supported_revision_for_every_client_version() {
         let server = Server::new();
@@ -410,30 +491,19 @@ mod tests {
         }
     }
 
-    /// ADR-0008 decision 4: the era determination is what makes a dual-era client
-    /// fall back to `initialize`. The spec treats a *recognised modern* error as
-    /// "modern server, retry instead of falling back" and everything else as
-    /// "legacy server", so this `-32601` is load-bearing. Implementing
-    /// `server/discover` flips the classification, hence this test has to be
-    /// rewritten deliberately rather than drifting.
     #[tokio::test]
-    async fn an_unimplemented_server_discover_keeps_clients_on_the_legacy_path() {
-        let server = Server::new();
-        let response = server
+    async fn discovery_requires_capabilities_even_with_a_supported_version() {
+        let response = Server::new()
             .handle(Request {
                 id: Some(json!(7)),
                 method: "server/discover".to_owned(),
-                params: Some(json!({
-                    "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
-                })),
+                params: Some(
+                    json!({"_meta":{"io.modelcontextprotocol/protocolVersion":MODERN_VERSION}}),
+                ),
             })
             .await
-            .expect("an unknown method must still be answered");
-        assert_eq!(
-            response["error"]["code"],
-            json!(-32601),
-            "a recognised modern error would make probing clients treat this server as modern"
-        );
+            .unwrap();
+        assert_eq!(response["error"]["code"], -32602);
     }
 
     /// A strict client deserialises `cacheScope` as an enum, so an out-of-set

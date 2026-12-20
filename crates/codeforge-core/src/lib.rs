@@ -9,7 +9,12 @@ pub mod context;
 pub mod dependencies;
 pub mod external;
 pub mod policy;
+mod report;
+pub use report::ReportTarget;
+mod review;
+pub use review::{CacheHit, ExternalRun};
 mod sandbox;
+pub mod semantic;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,7 +22,7 @@ use std::sync::RwLock;
 use std::time::Instant;
 
 use codeforge_benchmark::BenchmarkRunner;
-use codeforge_diagnostics::{DiagnosticsAggregator, normalize_severity};
+use codeforge_diagnostics::DiagnosticsAggregator;
 use codeforge_engines::{EngineRegistry, EngineRequest, find_executable};
 use codeforge_git::GitRepository;
 use codeforge_protocol::policy::RepositoryPolicy;
@@ -99,6 +104,12 @@ pub struct ReviewCoverage {
     pub languages: Vec<LanguageCoverage>,
     pub engines: Vec<EngineStatus>,
     pub external_analysis_requested: bool,
+    /// Built-in file results reused during this review, including clean files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_hits: Vec<CacheHit>,
+    /// File-batch and project analyzers report separate scopes and results.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_runs: Vec<ExternalRun>,
     pub notes: Vec<String>,
 }
 
@@ -176,6 +187,11 @@ struct CachedFileAnalysis {
 impl CodeForgeEngine {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, CoreError> {
         let root = root.as_ref();
+        policy::PolicyEngine::new()
+            .require(root, PermissionLevel::Read, None)
+            .map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, error.to_string())
+            })?;
         let workspace = WorkspaceManager::open(root)?;
         let root = workspace.root().to_path_buf();
         let config = CodeForgeConfig::load(&root)?;
@@ -280,6 +296,7 @@ impl CodeForgeEngine {
         include_non_production: bool,
         cancellation: Option<codeforge_protocol::CancellationToken>,
     ) -> Result<ReviewReport, CoreError> {
+        self.require(PermissionLevel::Analyze)?;
         let started = Instant::now();
         let selected_languages = if options.languages.is_empty() {
             self.workspace
@@ -293,17 +310,19 @@ impl CodeForgeEngine {
         let files = self
             .selected_files(&selected_languages, options.changed_only)
             .await?;
-        let (fresh_files, mut reused_diagnostics, content_hashes) =
-            self.partition_cached_files(&files);
-        let request = EngineRequest::new(&self.root, fresh_files);
+        let mut inputs = self.partition_cached_files(&files)?;
+        let request = EngineRequest::new(&self.root, inputs.fresh);
         let mut output = self.registry.analyze(&request).await;
-        if options.include_external {
-            let external = self
-                .run_external_review(&files, &selected_languages, cancellation)
-                .await?;
-            output.extend(external);
-        }
-        output.diagnostics.append(&mut reused_diagnostics);
+        // Keep only raw, per-file, built-in diagnostics. External results, merged
+        // diagnostic producers and fixture visibility are request-specific.
+        self.update_analysis_cache(&request.files, &inputs.hashes, &output.diagnostics);
+        let external_runs = if options.include_external {
+            self.run_external_review(&files, cancellation, &mut output.diagnostics)
+                .await
+        } else {
+            Vec::new()
+        };
+        output.diagnostics.append(&mut inputs.reused);
 
         let mut diagnostics = DiagnosticsAggregator::new()
             .tap(|aggregator| aggregator.extend(output.diagnostics))
@@ -316,7 +335,6 @@ impl CodeForgeEngine {
                 )
             });
         }
-        self.update_analysis_cache(&files, &content_hashes, &diagnostics);
         let engines_used = diagnostics
             .iter()
             .flat_map(|diagnostic| {
@@ -337,21 +355,18 @@ impl CodeForgeEngine {
             .iter()
             .map(|language| {
                 let stats = language_stats.get(language).cloned().unwrap_or_default();
-                let selected = files
-                    .iter()
-                    .filter(|file| {
-                        file.extension()
-                            .and_then(|extension| extension.to_str())
-                            .and_then(Language::from_extension)
-                            == Some(*language)
-                    })
-                    .count();
+                let count = |paths: &[PathBuf]| {
+                    paths
+                        .iter()
+                        .filter(|file| review::file_language(file) == Some(*language))
+                        .count()
+                };
                 LanguageCoverage {
                     language: *language,
                     discovered_files: stats.files,
                     discovered_bytes: stats.bytes,
-                    selected_files: selected,
-                    submitted_files: selected,
+                    selected_files: count(&files),
+                    submitted_files: count(&request.files),
                 }
             })
             .collect::<Vec<_>>();
@@ -370,7 +385,7 @@ impl CodeForgeEngine {
             .collect();
         let mut notes = vec![
             "Only indexed supported source, config and document types are counted; unsupported files and ignore-rule exclusions are not analyzed.".to_owned(),
-            "Submitted-file counts are not line or branch coverage.".to_owned(),
+            "Submitted files count fresh inputs to built-in adapters. See external_runs for project and file-batch analyzers.".to_owned(),
             "Engine status describes availability; each diagnostic producer identifies the tool or heuristic that reported a finding.".to_owned(),
             "Absence of a diagnostic is not evidence that the repository has no defects.".to_owned(),
         ];
@@ -378,7 +393,10 @@ impl CodeForgeEngine {
             notes.push("Changed-file mode limits selection to files reported by Git.".to_owned());
         }
         if options.include_external {
-            notes.push("External analyzers were requested when available; inspect engine status and diagnostic producers for actual execution.".to_owned());
+            notes.push(
+                "External analyzers were requested. Inspect external_runs for execution results."
+                    .to_owned(),
+            );
         } else {
             notes.push("External analyzers were not requested for this review.".to_owned());
         }
@@ -391,7 +409,9 @@ impl CodeForgeEngine {
             requested_languages: options.languages.clone(),
             discovered_files,
             selected_files: files.len(),
-            submitted_files: files.len(),
+            submitted_files: request.files.len(),
+            cache_hits: inputs.hits,
+            external_runs,
             languages: language_coverage,
             engines,
             external_analysis_requested: options.include_external,
@@ -412,6 +432,7 @@ impl CodeForgeEngine {
         diagnostic_id: &str,
         fix_index: usize,
     ) -> Result<FixPreview, CoreError> {
+        self.require(PermissionLevel::Prepare)?;
         let diagnostic = self
             .diagnostics
             .read()
@@ -475,8 +496,25 @@ impl CodeForgeEngine {
         force: bool,
         cancellation: Option<codeforge_protocol::CancellationToken>,
     ) -> Result<codeforge_protocol::TransactionRecord, CoreError> {
+        self.apply_preview_with_operation(preview, title, force, cancellation, None)
+    }
+
+    /// Operation metadata is recorded only after the ordinary write gate.
+    pub fn apply_preview_with_operation(
+        &self,
+        preview: &PreparedChange,
+        title: impl Into<String>,
+        force: bool,
+        cancellation: Option<codeforge_protocol::CancellationToken>,
+        operation: Option<(uuid::Uuid, uuid::Uuid)>,
+    ) -> Result<codeforge_protocol::TransactionRecord, CoreError> {
+        self.require_write()?;
         let verification = verify_prepared_syntax(preview)?;
-        Ok(TransactionManager::new(&self.root)?
+        let mut manager = TransactionManager::new(&self.root)?;
+        if let Some((id, request)) = operation {
+            manager = manager.with_operation(id, request);
+        }
+        Ok(manager
             .apply_with_cancellation(
                 preview,
                 title,
@@ -488,12 +526,33 @@ impl CodeForgeEngine {
             .into())
     }
 
+    fn require_write(&self) -> Result<(), CoreError> {
+        self.require(PermissionLevel::Write)
+    }
+
+    fn require(&self, level: PermissionLevel) -> Result<(), CoreError> {
+        policy::PolicyEngine::with_authorization(self.authorization.clone())
+            .require(&self.root, level, None)
+            .map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, error.to_string())
+            })?;
+        Ok(())
+    }
+
+    pub fn recover_transaction(&self, id: &str) -> Result<(), CoreError> {
+        self.require_write()?;
+        TransactionManager::new(&self.root)?.recover(id)?;
+        Ok(())
+    }
+
     pub fn undo(&self, transaction_id: &str) -> Result<(), CoreError> {
+        self.require_write()?;
         TransactionManager::new(&self.root)?.undo(transaction_id)?;
         Ok(())
     }
 
     pub fn history(&self) -> Result<Vec<codeforge_protocol::TransactionRecord>, CoreError> {
+        self.require(PermissionLevel::Read)?;
         Ok(TransactionManager::new(&self.root)?.history()?)
     }
 
@@ -740,36 +799,6 @@ impl CodeForgeEngine {
         self.verification_plan(&self.root, &languages, full)
     }
 
-    fn partition_cached_files(
-        &self,
-        files: &[PathBuf],
-    ) -> (Vec<PathBuf>, Vec<Diagnostic>, HashMap<PathBuf, String>) {
-        let mut fresh = Vec::new();
-        let mut cached = Vec::new();
-        let mut hashes = HashMap::new();
-        let cache = self
-            .analysis_cache
-            .read()
-            .ok()
-            .map(|cache| cache.clone())
-            .unwrap_or_default();
-        for file in files {
-            let Ok(record) = self.workspace.refresh_file(file) else {
-                fresh.push(file.clone());
-                continue;
-            };
-            hashes.insert(file.clone(), record.hash.clone());
-            if let Some(entry) = cache.get(file)
-                && entry.content_hash == record.hash
-            {
-                cached.extend(entry.diagnostics.clone());
-            } else {
-                fresh.push(file.clone());
-            }
-        }
-        (fresh, cached, hashes)
-    }
-
     fn update_analysis_cache(
         &self,
         files: &[PathBuf],
@@ -781,6 +810,14 @@ impl CodeForgeEngine {
                 let Some(hash) = hashes.get(file) else {
                     continue;
                 };
+                // A concurrent change must not pin results to a different input.
+                if !self
+                    .workspace
+                    .refresh_file(file)
+                    .is_ok_and(|v| &v.hash == hash)
+                {
+                    continue;
+                }
                 let file_diagnostics = diagnostics
                     .iter()
                     .filter(|diagnostic| &diagnostic.file == file)
@@ -826,95 +863,6 @@ impl CodeForgeEngine {
         }
         files.sort();
         Ok(files)
-    }
-
-    async fn run_external_review(
-        &self,
-        files: &[PathBuf],
-        languages: &[Language],
-        cancellation: Option<codeforge_protocol::CancellationToken>,
-    ) -> Result<codeforge_engines::EngineOutput, CoreError> {
-        let mut output = codeforge_engines::EngineOutput::default();
-        let pipeline = VerificationPipeline;
-        if languages.contains(&Language::Python)
-            && let Some(ruff) = find_executable("ruff")
-        {
-            for chunk in files.chunks(100) {
-                let python_files = chunk
-                    .iter()
-                    .filter(|file| {
-                        file.extension()
-                            .and_then(|extension| extension.to_str())
-                            .and_then(Language::from_extension)
-                            == Some(Language::Python)
-                    })
-                    .map(|file| file.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>();
-                if python_files.is_empty() {
-                    continue;
-                }
-                let mut args = vec![
-                    "check".to_owned(),
-                    "--output-format=json".to_owned(),
-                    "--no-fix".to_owned(),
-                ];
-                args.extend(python_files);
-                let mut spec = ScopedCommandSpec::new(ruff.clone(), args, &self.root)
-                    .label("ruff")
-                    .with_policy_root(&self.root)
-                    .with_policy_level(PermissionLevel::Analyze)
-                    .with_authorization(self.authorization.clone())
-                    .with_repository_policy(self.repository_policy.clone())
-                    .timeout(std::time::Duration::from_secs(120))
-                    .max_output_bytes(32 * 1024 * 1024);
-                if let Some(token) = cancellation.as_ref() {
-                    spec = spec.with_cancellation(token.clone());
-                }
-                if let Ok(result) = pipeline.run_scoped_command(spec).await
-                    && matches!(result.exit_code, Some(0 | 1))
-                {
-                    output
-                        .diagnostics
-                        .extend(parse_ruff_json(&result.stdout, &self.root));
-                }
-            }
-        }
-
-        if languages.contains(&Language::Rust)
-            && self.root.join("Cargo.toml").exists()
-            && let Some(cargo) = find_executable("cargo")
-        {
-            let mut spec = ScopedCommandSpec::new(
-                cargo,
-                [
-                    "clippy",
-                    "--message-format=json",
-                    "--all-targets",
-                    "--all-features",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-                &self.root,
-            )
-            .label("clippy")
-            .with_policy_root(&self.root)
-            .with_policy_level(PermissionLevel::Analyze)
-            .with_authorization(self.authorization.clone())
-            .with_repository_policy(self.repository_policy.clone())
-            .timeout(std::time::Duration::from_secs(300))
-            .max_output_bytes(64 * 1024 * 1024);
-            if let Some(token) = cancellation.as_ref() {
-                spec = spec.with_cancellation(token.clone());
-            }
-            let allowed = files.iter().cloned().collect::<HashSet<_>>();
-            if let Ok(result) = pipeline.run_scoped_command(spec).await {
-                output
-                    .diagnostics
-                    .extend(parse_clippy_json(&result.stdout, &self.root, &allowed));
-            }
-        }
-        Ok(output)
     }
 
     fn verification_plan(
@@ -1047,25 +995,19 @@ impl CodeForgeEngine {
                     if root.join("CMakeLists.txt").exists()
                         && let Some(cmake) = find_executable("cmake")
                     {
-                        let build_dir = root.join(".codeforge").join("build");
+                        // Resolve against the verified working directory. Native Windows
+                        // tools may misinterpret the canonical verbatim path spelling.
+                        let build_dir = ".codeforge/build";
                         if plan.build.is_none() {
-                            plan.build = Some(ScopedCommandSpec::new(
-                                cmake,
-                                [
-                                    "-S",
-                                    root.to_string_lossy().as_ref(),
-                                    "-B",
-                                    build_dir.to_string_lossy().as_ref(),
-                                ],
-                                root,
-                            ));
+                            plan.build =
+                                Some(ScopedCommandSpec::new(cmake, ["--build", build_dir], root));
                         }
                         if plan.tests.is_none()
                             && let Some(ctest) = find_executable("ctest")
                         {
                             plan.tests = Some(ScopedCommandSpec::new(
                                 ctest,
-                                ["--test-dir", build_dir.to_string_lossy().as_ref()],
+                                ["--test-dir", build_dir, "--no-tests=error"],
                                 root,
                             ));
                         }
@@ -1085,14 +1027,7 @@ impl CodeForgeEngine {
                 }
                 Language::PowerShell => {
                     if let Some(pwsh) = find_executable("pwsh") {
-                        let script = "[void][System.Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$null,[ref]$errors); if($errors.Count){ exit 1 }";
-                        if plan.syntax.is_none() {
-                            plan.syntax = Some(ScopedCommandSpec::new(
-                                pwsh.clone(),
-                                ["-NoProfile", "-NonInteractive", "-Command", script],
-                                root,
-                            ));
-                        }
+                        // Built-in PowerShell grammar verifies each indexed file.
                         if plan.tests.is_none() {
                             plan.tests = Some(ScopedCommandSpec::new(
                                 pwsh,
@@ -1168,262 +1103,6 @@ impl CodeForgeEngine {
     }
 }
 
-fn parse_ruff_json(output: &str, root: &Path) -> Vec<Diagnostic> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(output) else {
-        return Vec::new();
-    };
-    let Some(items) = value.as_array() else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| {
-            let rule_id = item.get("code")?.as_str()?.to_owned();
-            let filename = item.get("filename")?.as_str()?;
-            let path = resolve_external_path(root, filename);
-            let source = std::fs::read_to_string(&path).ok();
-            let location = item.get("location")?;
-            let end_location = item.get("end_location")?;
-            let start_line = location.get("row")?.as_u64()? as usize;
-            let start_column = location.get("column")?.as_u64()? as usize;
-            let end_line = end_location.get("row")?.as_u64()? as usize;
-            let end_column = end_location.get("column")?.as_u64()? as usize;
-            let (start_byte, end_byte) = source
-                .as_deref()
-                .map(|source| {
-                    (
-                        line_column_to_offset(source, start_line, start_column),
-                        line_column_to_offset(source, end_line, end_column),
-                    )
-                })
-                .unwrap_or((0, 0));
-            let range = SourceRange::new(
-                start_byte,
-                end_byte.max(start_byte),
-                start_line,
-                start_column,
-                end_line,
-                end_column,
-            )
-            .ok()?;
-            let severity = normalize_severity(
-                item.get("severity")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("warning"),
-            );
-            let category = if rule_id.starts_with('E') || rule_id.starts_with('F') {
-                DiagnosticCategory::Correctness
-            } else if rule_id.starts_with('S') {
-                DiagnosticCategory::Security
-            } else {
-                DiagnosticCategory::Style
-            };
-            let mut diagnostic = Diagnostic::new(
-                "ruff",
-                Language::Python,
-                rule_id.clone(),
-                severity,
-                category,
-                Confidence::High,
-                path.clone(),
-                range,
-                item.get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Ruff diagnostic"),
-            )
-            .with_native_rule(rule_id)
-            .with_source_context(SourceContext::classify(
-                &path,
-                source.as_deref().unwrap_or_default(),
-            ));
-            if let Some(explanation) = item.get("url").and_then(serde_json::Value::as_str) {
-                diagnostic = diagnostic.with_explanation(explanation);
-            }
-            if let Some(fix_value) = item.get("fix").filter(|value| !value.is_null()) {
-                let edits = parse_ruff_fix(fix_value, source.as_deref());
-                if !edits.is_empty() {
-                    diagnostic = diagnostic.with_fix(codeforge_protocol::Fix::new(
-                        fix_value
-                            .get("message")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("Apply Ruff fix"),
-                        edits,
-                        false,
-                    ));
-                }
-            }
-            Some(diagnostic)
-        })
-        .collect()
-}
-
-fn parse_ruff_fix(value: &serde_json::Value, source: Option<&str>) -> Vec<TextEdit> {
-    let Some(edits) = value.get("edits").and_then(serde_json::Value::as_array) else {
-        return Vec::new();
-    };
-    edits
-        .iter()
-        .filter_map(|edit| {
-            let content = edit.get("content")?.as_str()?.to_owned();
-            let location = edit.get("location")?;
-            let end_location = edit.get("end_location")?;
-            let start_line = location.get("row")?.as_u64()? as usize;
-            let start_column = location.get("column")?.as_u64()? as usize;
-            let end_line = end_location.get("row")?.as_u64()? as usize;
-            let end_column = end_location.get("column")?.as_u64()? as usize;
-            let (start_byte, end_byte) = source
-                .map(|source| {
-                    (
-                        line_column_to_offset(source, start_line, start_column),
-                        line_column_to_offset(source, end_line, end_column),
-                    )
-                })
-                .unwrap_or((0, 0));
-            Some(TextEdit {
-                range: SourceRange::new(
-                    start_byte,
-                    end_byte.max(start_byte),
-                    start_line,
-                    start_column,
-                    end_line,
-                    end_column,
-                )
-                .ok()?,
-                replacement: content,
-                description: None,
-            })
-        })
-        .collect()
-}
-
-fn parse_clippy_json(output: &str, root: &Path, allowed: &HashSet<PathBuf>) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    for line in output.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if value.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-message") {
-            continue;
-        }
-        let Some(message) = value.get("message") else {
-            continue;
-        };
-        let Some(span) = message
-            .get("spans")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|spans| {
-                spans
-                    .iter()
-                    .find(|span| {
-                        span.get("is_primary").and_then(serde_json::Value::as_bool) == Some(true)
-                    })
-                    .or_else(|| spans.first())
-            })
-        else {
-            continue;
-        };
-        let Some(filename) = span.get("file_name").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let path = resolve_external_path(root, filename);
-        if !allowed.is_empty() && !allowed.contains(&path) {
-            continue;
-        }
-        let start_line = span
-            .get("line_start")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1) as usize;
-        let start_column = span
-            .get("column_start")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1) as usize;
-        let end_line = span
-            .get("line_end")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(start_line as u64) as usize;
-        let end_column = span
-            .get("column_end")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(start_column as u64) as usize;
-        let start_byte = span
-            .get("byte_start")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as usize;
-        let end_byte = span
-            .get("byte_end")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(start_byte as u64) as usize;
-        let Ok(range) = SourceRange::new(
-            start_byte,
-            end_byte.max(start_byte),
-            start_line,
-            start_column,
-            end_line,
-            end_column,
-        ) else {
-            continue;
-        };
-        let rule_id = message
-            .get("code")
-            .and_then(|code| code.get("code"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("clippy")
-            .to_owned();
-        let source = std::fs::read_to_string(&path).unwrap_or_default();
-        diagnostics.push(
-            Diagnostic::new(
-                "clippy",
-                Language::Rust,
-                rule_id.clone(),
-                normalize_severity(
-                    message
-                        .get("level")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("warning"),
-                ),
-                DiagnosticCategory::Correctness,
-                Confidence::High,
-                path.clone(),
-                range,
-                message
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Clippy diagnostic"),
-            )
-            .with_native_rule(rule_id)
-            .with_source_context(SourceContext::classify(&path, &source)),
-        );
-    }
-    diagnostics
-}
-
-fn resolve_external_path(root: &Path, value: &str) -> PathBuf {
-    let path = Path::new(value);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    }
-}
-
-fn line_column_to_offset(source: &str, line: usize, column: usize) -> usize {
-    let target_line = line.max(1) - 1;
-    let target_column = column.max(1) - 1;
-    let mut offset = 0usize;
-    for (current_line, part) in source.split_inclusive('\n').enumerate() {
-        if current_line == target_line {
-            return offset
-                + part
-                    .chars()
-                    .take(target_column)
-                    .map(char::len_utf8)
-                    .sum::<usize>();
-        }
-        offset += part.len();
-    }
-    source.len()
-}
-
 fn verify_prepared_syntax(preview: &PreparedChange) -> Result<VerificationResult, CoreError> {
     let started = Instant::now();
     for file in &preview.files {
@@ -1438,16 +1117,17 @@ fn verify_prepared_syntax(preview: &PreparedChange) -> Result<VerificationResult
                     file.relative_path.display()
                 ))
             })?;
-        let diagnostics = codeforge_engines::analyze_source(
-            "preview-syntax",
-            language,
-            &file.relative_path,
-            &file.after,
-        );
-        if diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.rule_id == "PARSE-001")
-        {
+        let Some(valid) =
+            codeforge_engines::syntax_valid(language, &file.relative_path, &file.after)
+        else {
+            return Ok(VerificationResult {
+                syntax: VerificationCheck::unavailable(format!(
+                    "No grammar available for {language}"
+                )),
+                ..non_syntax_skipped()
+            });
+        };
+        if !valid {
             return Ok(VerificationResult {
                 syntax: VerificationCheck::failed(
                     "transformation produces invalid syntax",
@@ -1480,8 +1160,10 @@ fn non_syntax_skipped() -> VerificationResult {
     }
 }
 
-fn verify_syntax_files(files: &[PathBuf]) -> codeforge_protocol::DetailedVerificationCheck {
+/// Check the supplied file set without running external commands.
+pub fn verify_syntax_files(files: &[PathBuf]) -> codeforge_protocol::DetailedVerificationCheck {
     let started = Instant::now();
+    let mut parsed = 0;
     for file in files {
         let Some(language) = file
             .extension()
@@ -1490,6 +1172,9 @@ fn verify_syntax_files(files: &[PathBuf]) -> codeforge_protocol::DetailedVerific
         else {
             continue;
         };
+        if !language.is_code() {
+            continue;
+        }
         let source = match std::fs::read_to_string(file) {
             Ok(source) => source,
             Err(error) => {
@@ -1499,24 +1184,33 @@ fn verify_syntax_files(files: &[PathBuf]) -> codeforge_protocol::DetailedVerific
                 );
             }
         };
-        let diagnostics =
-            codeforge_engines::analyze_source("syntax-verifier", language, file, &source);
-        if diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.rule_id == "PARSE-001")
-        {
+        let Some(valid) = codeforge_engines::syntax_valid(language, file, &source) else {
+            return codeforge_protocol::DetailedVerificationCheck::unavailable(format!(
+                "No grammar available for {language}"
+            ));
+        };
+        parsed += 1;
+        if !valid {
             return codeforge_protocol::DetailedVerificationCheck::failed(
                 format!("syntax errors in {}", file.display()),
                 started.elapsed().as_millis(),
             );
         }
     }
+    if parsed == 0 {
+        return codeforge_protocol::DetailedVerificationCheck::unavailable(
+            "No supported source files to parse",
+        );
+    }
     codeforge_protocol::DetailedVerificationCheck {
         status: VerificationStatus::Passed,
-        message: Some(format!("{} source files parsed successfully", files.len())),
+        message: Some(format!(
+            "{parsed} source files parsed successfully; syntax unavailable for {} files without grammar",
+            files.len() - parsed
+        )),
         duration_ms: Some(started.elapsed().as_millis()),
         command: None,
-        exit_code: Some(0),
+        exit_code: None,
         reason: None,
     }
 }

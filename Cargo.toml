@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "2.0.0-rc.5"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -11,8 +11,8 @@ license = "Apache-2.0"
 # what lets `cargo deny` treat the intra-workspace path dependencies as local code
 # instead of unpinned registry requirements (see `deny.toml`).
 publish = false
-repository = "https://github.com/styayur/codeforge-engine"
-description = "Local-first, verification-driven, language-aware code transformation runtime"
+repository = "https://github.com/styayur/Ergondesu"
+description = "Ergondesu — Agent Engineering Infrastructure"
 
 [workspace.dependencies]
 codeforge-plugin = { path = "crates/codeforge-plugin" }
@@ -32,7 +32,6 @@ codeforge-workspace = { path = "crates/codeforge-workspace" }
 
 anyhow = "1.0"
 async-trait = "0.1"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 ignore = "0.4"
@@ -78,3 +77,5 @@ opt-level = 1
 # GTK3-compatible RUSTSEC-2024-0429 backport; see security/glib-backport.md.
 [patch.crates-io]
 glib = { path = "vendor/glib" }
+# R-22. Upstream sources with three weak feature forwards removed.
+serde_with = { path = "vendor/serde_with" }
