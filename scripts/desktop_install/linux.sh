@@ -91,6 +91,25 @@ launch() {
       wait_for 15 test_picker_closed
       app_alive && window_present || exit 1
       step '{step:"interaction",action:"open native repository picker and cancel"}'
+      if [ "$title" = Ergondesu ]; then
+        # Dialog teardown precedes the asynchronous WebView state change.
+        # Require the same installed process to accept a second click.
+        xdotool windowfocus "$win" mousemove --window "$win" 100 120
+        sleep 4
+        xdotool mousemove --window "$win" "$((width - 95))" 28
+        sleep 0.5
+        xdotool click 1
+        if ! wait_for 20 xdotool search --onlyvisible --name '^Open repository$'; then
+          import -display "$DISPLAY" -window root "$out/reopen-failure.png"
+          exit 1
+        fi
+        picker=$(xdotool search --onlyvisible --name '^Open repository$' | head -1)
+        import -display "$DISPLAY" -window root "$out/reopened-picker.png"
+        xdotool windowfocus "$picker" key Escape
+        wait_for 15 test_picker_closed
+        app_alive && window_present || exit 1
+        step '{step:"interaction",action:"reopened picker after cancellation in same process"}'
+      fi
     else
       sleep 2
       import -display "$DISPLAY" -window "$picker" "$out/bookmarks.png"
@@ -158,6 +177,9 @@ PY
     source_sha=$(sha256sum "${files[0]}" | cut -d' ' -f1)
     installed_sha=$(sha256sum "$work/$to_tag/$name" | cut -d' ' -f1)
     [[ "$source_sha" =~ ^[0-9a-f]{64}$ && "$installed_sha" =~ ^[0-9a-f]{64}$ ]] || exit 1
+    if [[ "$ext" != deb || "$to_tag" != v2.0.0 ]]; then
+      [[ "$source_sha" == "$installed_sha" ]] || exit 1
+    fi
     step --arg name "$name" --arg source_sha "$source_sha" --arg sha "$installed_sha" \
       '{step:"internal_build",asset:$name,source_sha256:$source_sha,sha256:$sha}'
   done
