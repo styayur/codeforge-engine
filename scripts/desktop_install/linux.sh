@@ -123,7 +123,10 @@ old_deb=$(ls "$work/$from_tag"/*_amd64.deb)
 new_deb=$(ls "$work/$to_tag"/*_amd64.deb)
 package=$(dpkg-deb -f "$new_deb" Package)
 
+test "$package" = "$(dpkg-deb -f "$old_deb" Package)"
+dpkg --compare-versions "$(dpkg-deb -f "$new_deb" Version)" gt "$(dpkg-deb -f "$old_deb" Version)"
 sudo apt-get install -y "$old_deb"
+test "$(dpkg-query -W -f='${Version}' "$package")" = "$(dpkg-deb -f "$old_deb" Version)"
 step --arg pkg "$package" --arg version "$(dpkg-query -W -f='${Version}' "$package")" --arg bin "$(package_binary "$package")" \
   '{step:"deb_install", package:$pkg, installed_version:$version, binary:$bin}'
 if [[ "$(basename "$old_deb")" == ergondesu_* ]]; then title=Ergondesu; fi

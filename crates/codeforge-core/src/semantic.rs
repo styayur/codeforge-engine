@@ -195,7 +195,13 @@ async fn exchange(
     if definitions.is_empty() {
         return Err(io::Error::from(ErrorKind::NotFound));
     }
-    if tokio::fs::read(path).await? != source.as_bytes() {
+    let mut current = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(source.len() as u64 + 1)
+        .read_to_end(&mut current)
+        .await?;
+    if current != source.as_bytes() {
         return Err(io::Error::from(ErrorKind::InvalidData));
     }
     Ok(Resolution {

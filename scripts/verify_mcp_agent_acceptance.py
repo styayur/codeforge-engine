@@ -68,7 +68,7 @@ Usage
   python scripts/verify_mcp_agent_acceptance.py [path/to/ergondesu-mcp[.exe]]
 
 Resolution order for the binary when no argument is given:
-  1. $CODEFORGE_MCP_BIN
+  1. $ERGONDESU_MCP_BIN or legacy $CODEFORGE_MCP_BIN (setting both is an error)
   2. target/debug and target/release (with .exe on Windows)
   3. `cargo build -p ergondesu-mcp --offline` then retry steps above
 """
@@ -186,7 +186,14 @@ def resolve_binary(argv):
         if os.path.isfile(candidate):
             return candidate
         raise SystemExit("explicit binary not found: %s" % candidate)
-    env = os.environ.get("CODEFORGE_MCP_BIN")
+    namespaced = [os.environ[k] for k in ("CODEFORGE_MCP_BIN", "ERGONDESU_MCP_BIN") if k in os.environ]
+    if len(namespaced) > 1:
+        raise SystemExit("conflicting legacy and current MCP executable settings")
+    if namespaced:
+        candidate = os.path.abspath(namespaced[0])
+        if not os.path.isfile(candidate):
+            raise SystemExit("configured binary not found: %s" % candidate)
+        return candidate
     names = ["ergondesu-mcp.exe"] if IS_WINDOWS else ["ergondesu-mcp"]
 
     def probe():
@@ -197,14 +204,14 @@ def resolve_binary(argv):
                     return path
         return None
 
-    found = probe() or (os.path.isfile(env) and env)
+    found = probe()
     if found:
         return found
     log("binary not built; running `cargo build -p ergondesu-mcp --offline` ...")
     subprocess.run(
         ["cargo", "build", "-p", "ergondesu-mcp", "--offline"], cwd=REPO_ROOT, check=True
     )
-    found = probe() or (env or "")
+    found = probe() or ""
     if not os.path.isfile(found):
         raise SystemExit("could not locate the built ergondesu-mcp binary")
     return found

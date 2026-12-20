@@ -14,6 +14,7 @@ import sys
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import zipfile
@@ -22,6 +23,28 @@ from pathlib import Path
 
 def fail(message: str) -> None:
     raise SystemExit(f"release packaging error: {message}")
+
+
+def package_genesis_deb(source: Path, destination: Path, expected: str) -> None:
+    # dpkg treats the historical "-rc.5" as a Debian revision higher than
+    # implicit revision zero. Keep the Project and binary SemVer unchanged.
+    version = "2.0.0+genesis.1"
+    subprocess.run(["dpkg", "--compare-versions", version, "gt", "2.0.0-rc.5"], check=True)
+    subprocess.run(["dpkg", "--compare-versions", version, "lt", "2.0.1"], check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        unpacked = Path(tmp) / "package"
+        subprocess.run(["dpkg-deb", "--raw-extract", source, unpacked], check=True)
+        control = unpacked / "DEBIAN" / "control"
+        text = control.read_text(encoding="utf-8")
+        updated, count = re.subn(r"^Version:[ \t]*" + re.escape(expected) + r"$",
+                                 "Version: " + version, text, flags=re.MULTILINE)
+        if count != 1 or control.is_symlink():
+            fail("unexpected DEB version control field")
+        control.write_text(updated, encoding="utf-8")
+        subprocess.run(["dpkg-deb", "--root-owner-group", "--build", unpacked, destination], check=True)
+        actual = subprocess.check_output(["dpkg-deb", "-f", destination, "Version"], text=True).strip()
+        if actual != version:
+            fail("packaged DEB version mismatch")
 
 
 def normalized(name: str) -> str:
@@ -164,7 +187,10 @@ def main() -> None:
         if not destination_name or destination_name in seen:
             fail(f"installer names are empty or collide after normalization: {installer.name!r}")
         seen.add(destination_name)
-        shutil.copy2(installer, output / destination_name)
+        if tag == "v2.0.0" and installer.suffix == ".deb":
+            package_genesis_deb(installer, output / destination_name, "2.0.0")
+        else:
+            shutil.copy2(installer, output / destination_name)
 
     for path in sorted(output.iterdir()):
         sys.stdout.write(f"{path.name}\t{path.stat().st_size} bytes\n")

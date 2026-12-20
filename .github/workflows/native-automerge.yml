@@ -2,7 +2,7 @@ name: Native auto-merge
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, ready_for_review, edited, converted_to_draft]
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   enable:
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch
+    if: github.event.pull_request.head.repo.full_name == github.repository && ((github.event.pull_request.draft == false && github.event.pull_request.base.ref == github.event.repository.default_branch) || github.event.pull_request.auto_merge != null)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -104,9 +104,20 @@ jobs:
                   return False, "dependabot_not_patch_or_minor"
               return False, "external_or_untrusted"
 
+          def revoke(view, reason):
+              # Ignore stale events and forks. Only withdraw an existing request
+              # on the same open PR at the exact event head.
+              if (view.get("auto_merge") and view["state"] == "open"
+                      and view["head"]["sha"] == os.environ["HEAD_SHA"]
+                      and (view["head"].get("repo") or {}).get("full_name") == base_repo
+                      and view["base"]["repo"]["full_name"] == base_repo):
+                  print(json.dumps({"disable": True, "reason": reason}))
+                  gh(["pr", "merge", number, "--repo", base_repo, "--disable-auto", "--match-head-commit", os.environ["HEAD_SHA"]])
+
           view, default_branch = current()
           enable, reason = eligible(view, default_branch, [])
           if not enable:
+              revoke(view, reason)
               print(json.dumps({"enable": False, "reason": reason}))
               raise SystemExit(0)
           files = [
@@ -118,8 +129,7 @@ jobs:
           enable, reason = eligible(view, default_branch, files)
           print(json.dumps({"enable": enable, "reason": reason, "files": len(files), "update_types": update_types}))
           if not enable:
-              if reason == "trust_root" and view.get("auto_merge"):
-                  gh(["pr", "merge", number, "--repo", base_repo, "--disable-auto", "--match-head-commit", os.environ["HEAD_SHA"]])
+              revoke(view, reason)
               raise SystemExit(0)
           if view.get("auto_merge"):
               print("auto-merge already enabled")

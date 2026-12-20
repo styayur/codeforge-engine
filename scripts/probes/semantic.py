@@ -14,7 +14,7 @@ META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
 
 def query(binary, root, tool, path, line, char, symbol, grant=True):
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("CODEFORGE_", "ERGONDESU_ALLOW_", "ERGONDESU_GRANT_"))}
+           if not k.startswith(("CODEFORGE_", "ERGONDESU_ALLOW_", "ERGONDESU_GRANT_", "ERGONDESU_POLICY_FILE"))}
     env.update(ERGONDESU_ALLOW_EXECUTE=str(int(grant)), ERGONDESU_GRANT_WORKSPACES=str(root),
                ERGONDESU_ALLOW_PROGRAMS=",".join([env["ERGONDESU_RUST_ANALYZER"], env["ERGONDESU_NODE"]]))
     args = {"symbol_lookup": {"name": symbol}, "dependency_trace": {"from": {"path": path}},

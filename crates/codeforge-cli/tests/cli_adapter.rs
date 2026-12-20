@@ -434,6 +434,15 @@ fn registration_recovery_leaves_unattributable_and_live_staging_untouched() {
         .join(format!(".adapter-alive-{}.tmp", std::process::id()));
     fs::write(&dead, ghost.to_string()).unwrap();
     fs::write(&live, alive.to_string()).unwrap();
+    // A live publisher may already have linked a second manifest while
+    // another process starts registration. The active staging must survive.
+    let linked = catalog
+        .path()
+        .join(format!(".adapter-busy-{}.tmp", std::process::id()));
+    let mut busy = alive.clone();
+    busy["id"] = json!("busy");
+    fs::write(&linked, busy.to_string()).unwrap();
+    fs::hard_link(&linked, catalog.path().join("registered-busy.json")).unwrap();
 
     let input = workspace.path().join("two.json");
     let metadata = json!({
@@ -457,6 +466,9 @@ fn registration_recovery_leaves_unattributable_and_live_staging_untouched() {
     // owner is still running: neither may be reclaimed by filename alone.
     assert!(dead.exists());
     assert!(live.exists());
+    assert!(linked.exists());
+    fs::remove_file(catalog.path().join("registered-busy.json")).unwrap();
+    fs::remove_file(linked).unwrap();
     assert_eq!(
         json_output(
             catalog_command(workspace.path(), catalog.path(), "discover")

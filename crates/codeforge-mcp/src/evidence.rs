@@ -534,6 +534,9 @@ pub(crate) fn after_lease() -> Result<(), ToolError> {
 
 fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
     let dir = directory(workspace)?;
+    crate::tools::manifest_head(&dir, true).map_err(|_| {
+        conflict("cannot establish an intact manifest chain; artifacts remain pinned")
+    })?;
     let mut leases = BTreeMap::new();
     let mut journals = Vec::new();
     let mut records = Vec::new();

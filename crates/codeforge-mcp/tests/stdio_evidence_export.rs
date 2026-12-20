@@ -1857,5 +1857,11 @@ async fn altered_intermediate_manifest_blocks_further_publication() {
         "CF_EVIDENCE_HISTORY_INVALID"
     );
     assert_eq!(manifests(temp.path()).len(), 2);
+    let denied = retention_cleanup(&mut session, temp.path()).await;
+    assert_eq!(
+        payload(&denied)["error"]["code"],
+        "CF_EVIDENCE_LIFECYCLE_INVALID"
+    );
+    assert_eq!(manifests(temp.path()).len(), 2);
     session.close_input().await;
 }

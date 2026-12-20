@@ -341,6 +341,19 @@ impl TransactionManager {
                 .into());
             }
         }
+        #[cfg(target_os = "linux")]
+        {
+            ensure_plain_metadata(&fs::File::open(path)?)?;
+            ensure_plain_metadata(staged.as_file())?;
+        }
+        #[cfg(windows)]
+        if file_security(path)? != file_security(staged.path())? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "replacement would change the file security descriptor",
+            )
+            .into());
+        }
         staged.write_all(content.as_bytes())?;
         staged.as_file().set_permissions(permissions)?;
         staged.as_file().sync_all()?;
@@ -760,6 +773,58 @@ fn integrity_of(record: &StoredTransactionRecord) -> Result<String, serde_json::
     let bytes = serde_json::to_vec(&canonical)?;
     let digest = Sha256::digest(&bytes);
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+// Replacing a file with a fresh inode must not discard its access ACL
+// or extended attributes. Refuse if the platform cannot prove the case safe.
+#[cfg(target_os = "linux")]
+fn ensure_plain_metadata(file: &fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flistxattr(fd: i32, list: *mut std::ffi::c_char, size: usize) -> isize;
+    }
+    // SAFETY: this is a size-only query on a live borrowed descriptor.
+    match unsafe { flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) } {
+        0 => Ok(()),
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "replacement would discard extended file attributes",
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn file_security(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetFileSecurityW(
+            path: *const u16,
+            fields: u32,
+            buffer: *mut u8,
+            bytes: u32,
+            required: *mut u32,
+        ) -> i32;
+    }
+    // OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    const FIELDS: u32 = 1 | 2 | 4;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut size = 0;
+    // SAFETY: the path is NUL-terminated and the second call writes at
+    // most the exact number of bytes allocated from the size query.
+    unsafe {
+        GetFileSecurityW(wide.as_ptr(), FIELDS, std::ptr::null_mut(), 0, &mut size);
+        if size == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut bytes = vec![0; size as usize];
+        if GetFileSecurityW(wide.as_ptr(), FIELDS, bytes.as_mut_ptr(), size, &mut size) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        bytes.truncate(size as usize);
+        Ok(bytes)
+    }
 }
 
 fn valid_transaction_id(id: &str) -> bool {

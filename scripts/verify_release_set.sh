@@ -10,9 +10,9 @@ python3 scripts/checksum_release_assets.py verify "$expected/checksums.txt" "$do
 python3 scripts/checksum_release_assets.py validate-payloads "$download" "$RELEASE_TAG" --complete
 test "$GITHUB_REPOSITORY" = styayur/Ergondesu
 test "$GITHUB_REPOSITORY_ID" = 1400085574
-jq -e --arg repo "$GITHUB_REPOSITORY" --arg id "$GITHUB_REPOSITORY_ID" \
+jq -se --arg repo "$GITHUB_REPOSITORY" --arg id "$GITHUB_REPOSITORY_ID" \
   --arg sha "$GITHUB_SHA" --arg tag "$RELEASE_TAG" \
-  '.repository == $repo and .repository_id == $id and .tag == $tag and .commit == $sha' "$download/source.json"
+  'length == 1 and (.[0] | type == "object" and .repository == $repo and .repository_id == $id and .tag == $tag and .commit == $sha)' "$download/source.json"
 for file in "$download"/*; do
   gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
     --source-digest "$GITHUB_SHA" --source-ref "refs/tags/$RELEASE_TAG" \

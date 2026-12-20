@@ -69,6 +69,7 @@ public static class FolderDialogWin32 {
 '@
 
 $Product = 'CodeForge Engine'
+$script:ActiveDesktop = $null
 $Identifier = 'dev.codeforge.engine'
 $Welcome = 'Review, transform, verify, and benchmark in one workflow.'
 $Work = Join-Path $env:RUNNER_TEMP 'desktop-install'
@@ -168,6 +169,7 @@ function Find-Named($Root, [string] $Name) {
 
 function Start-App([hashtable] $Install, [string] $Label) {
     $process = Start-Process -FilePath $Install.Exe -PassThru
+    $script:ActiveDesktop = $process
     $window = Wait-Until {
         $process.Refresh()
         if ($process.HasExited) { throw "application exited with code $($process.ExitCode)" }
@@ -280,5 +282,8 @@ catch {
     throw
 }
 finally {
+    if ($null -ne $script:ActiveDesktop -and -not $script:ActiveDesktop.HasExited) {
+        Stop-App @{ Process = $script:ActiveDesktop }
+    }
     Save-Record
 }

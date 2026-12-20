@@ -63,6 +63,14 @@ class AutoMergeTests(unittest.TestCase):
         self.assertEqual(calls[-1], ["gh", "pr", "merge", "7", "--repo", REPO,
                                      "--disable-auto", "--match-head-commit", SHA])
 
+    def test_retarget_revokes_existing_request_only_for_current_head(self):
+        view = pull()
+        view['auto_merge'] = {'enabled_by': 'owner'}
+        view['base']['ref'] = 'development'
+        self.assertIn('--disable-auto', self.run_policy(initial=view)[-1])
+        view['head']['sha'] = '2' * 40
+        self.assertFalse(any(c[1:3] == ['pr', 'merge'] for c in self.run_policy(initial=view)))
+
     def test_development_base_never_merges(self):
         view = pull()
         view['base']['ref'] = 'genesis/rc5-post-release'

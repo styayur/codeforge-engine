@@ -2320,9 +2320,9 @@ struct HistoryRecheck {
 /// No manifest means the first export: there is nothing to compare against, so
 /// integrity can only be `unverified`. Computing a fresh hash is not the same claim
 /// as matching one that was written earlier.
-type ManifestHead = (u64, String, Value, String);
+pub(crate) type ManifestHead = (u64, String, Value, String);
 
-fn manifest_head(
+pub(crate) fn manifest_head(
     evidence_dir: &Path,
     validate_chain: bool,
 ) -> Result<Option<ManifestHead>, ToolError> {

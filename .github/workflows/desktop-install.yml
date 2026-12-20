@@ -111,6 +111,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/desktop_install/windows.ps1 -FromTag $env:TO_TAG -ToTag $env:INTERNAL_VERSION -CandidateDir target/release/bundle/nsis -OutDir desktop-internal
+      - name: Verify Genesis Debian version ordering on a disposable control fixture
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dpkg --compare-versions 2.0.0 lt 2.0.0-rc.5
+          python3 - <<'PY'
+          import subprocess, tempfile
+          from pathlib import Path
+          from scripts.package_release_assets import package_genesis_deb
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              control = root / 'fixture/DEBIAN/control'
+              control.parent.mkdir(parents=True)
+              control.write_text('Package: version-check\nVersion: 2.0.0\nArchitecture: all\nMaintainer: CI <ci@example.org>\nDescription: disposable ordering check\n')
+              subprocess.run(['dpkg-deb', '--build', root / 'fixture', root / 'before.deb'], check=True)
+              package_genesis_deb(root / 'before.deb', root / 'after.deb', '2.0.0')
+          PY
       - name: Upgrade installed prerelease with internal DEB and launch AppImage
         if: runner.os == 'Linux'
         env:
