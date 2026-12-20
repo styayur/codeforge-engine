@@ -132,18 +132,37 @@ function Open-Repository($App, [string] $Path) {
         $owned = $App.Root.FindFirst($Tree::Descendants, $dialogCondition)
         if ($owned) { $owned } else { $Auto::RootElement.FindFirst($Tree::Children, $dialogCondition) }
     } 60 'native folder dialog'
-    $editCondition = [System.Windows.Automation.PropertyCondition]::new($Auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
-    $edits = @($dialog.FindAll($Tree::Descendants, $editCondition))
-    $folder = $edits | Where-Object { $_.Current.Name -like 'Folder*' -or $_.Current.AutomationId -eq '1152' } | Select-Object -First 1
-    if (-not $folder) { throw "folder edit not found; edits: $(($edits | ForEach-Object { $_.Current.Name }) -join ', ')" }
+    $fieldCondition = [System.Windows.Automation.OrCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($Auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit),
+        [System.Windows.Automation.PropertyCondition]::new($Auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox))
+    $script:seen = @()
+    $script:locator = $null
+    # The Folder field is created after the dialog window appears, so a single enumeration can miss it.
+    $folder = try {
+        Wait-Until {
+            $fields = @($dialog.FindAll($Tree::Descendants, $fieldCondition))
+            $script:seen = $fields | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''):$($_.Current.Name):$($_.Current.AutomationId)" }
+            $match = $fields | Where-Object { $_.Current.Name -like 'Folder*' -or $_.Current.AutomationId -eq '1152' } |
+                Sort-Object { $_.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit } | Select-Object -First 1
+            if ($match) { $script:locator = "uia:$($match.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''):$($match.Current.AutomationId)"; $match }
+        } 20 'Folder field'
+    } catch { $null }
+    if (-not $folder) {
+        $focused = $Auto::FocusedElement
+        if ($focused -and $focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $focused.Current.ProcessId -eq $dialog.Current.ProcessId) {
+            $folder = $focused
+            $script:locator = 'focused-edit-in-dialog-process'
+        }
+    }
+    if (-not $folder) { throw "folder field not found; fields: $($script:seen -join ', ')" }
     $folder.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Path)
     $okCondition = [System.Windows.Automation.PropertyCondition]::new($Auto::AutomationIdProperty, '1')
-    $ok = $dialog.FindFirst($Tree::Descendants, $okCondition)
+    $ok = Wait-Until { $dialog.FindFirst($Tree::Descendants, $okCondition) } 20 'Select Folder button'
     $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     $name = Split-Path -Leaf $Path
     $null = Wait-Until { (Find-Named $App.Root $name) -and (Find-Named $App.Root 'Languages') } 90 'workspace summary'
     Save-Screenshot 'interaction-open-repository'
-    Step 'interaction' @{ action = 'Open Repository button -> native folder dialog -> open_workspace'; workspace_heading_rendered = $name; languages_section_rendered = $true }
+    Step 'interaction' @{ action = 'Open Repository button -> native folder dialog -> open_workspace'; folder_field_locator = $script:locator; workspace_heading_rendered = $name; languages_section_rendered = $true }
 }
 
 function Get-TreeDigest([string] $Path) {
