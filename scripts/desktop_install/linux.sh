@@ -78,22 +78,20 @@ launch() {
   [ "$colors" -gt 64 ] || { echo "$label frame looks blank ($colors colours)" >&2; exit 1; }
   step --arg label "$label" --argjson colors "$colors" --argjson data "$( [ -d "$HOME/.local/share/$identifier" ] && echo true || echo false )" \
     '{step:"launch", label:$label, window_mapped:true, alive_after_8s:true, screenshot_unique_colours:$colors, webview_data_dir_exists:$data}'
-  if [ "$label" = deb-to ]; then
+  if [[ "$label" == deb-to || "$label" == deb-open ]]; then
     local win width picker
     win=$(xdotool search --onlyvisible --name "^${title}\$" | head -1)
     width=$(xdotool getwindowgeometry --shell "$win" | awk -F= '/^WIDTH=/ {print $2}')
     xdotool windowfocus "$win" mousemove --window "$win" "$((width - 95))" 28 click 1
     wait_for 20 xdotool search --onlyvisible --name '^Open repository$'
     picker=$(xdotool search --onlyvisible --name '^Open repository$' | head -1)
-    import -display "$DISPLAY" -window root "$out/repository-picker.png"
-    xdotool windowfocus "$picker" key Escape
-    wait_for 15 test_picker_closed
-    app_alive && window_present || exit 1
-    step '{step:"interaction",action:"open native repository picker and cancel"}'
-    if [ "$title" = Ergondesu ]; then
-      xdotool windowfocus "$win" mousemove --window "$win" "$((width - 95))" 28 click 1
-      wait_for 20 xdotool search --onlyvisible --name '^Open repository$'
-      picker=$(xdotool search --onlyvisible --name '^Open repository$' | head -1)
+    if [ "$label" = deb-to ]; then
+      import -display "$DISPLAY" -window root "$out/repository-picker.png"
+      xdotool windowfocus "$picker" key Escape
+      wait_for 15 test_picker_closed
+      app_alive && window_present || exit 1
+      step '{step:"interaction",action:"open native repository picker and cancel"}'
+    else
       sleep 2
       import -display "$DISPLAY" -window "$picker" "$out/bookmarks.png"
       # Locate our named GTK bookmark in the sidebar, then explicitly click
@@ -122,8 +120,8 @@ launch() {
       for mode in 11 6; do
         tesseract "$work/zoom.png" "$out/workspace-$mode" -l eng --psm "$mode"
       done
-      grep -Eiq 'Genesis[[:space:]]*Sample' "$out"/workspace-*.txt
-      grep -Fiq 'Languages' "$out"/workspace-*.txt
+      grep -Eiq 'Genesis[[:space:]]*Sample' "$out/workspace-11.txt" "$out/workspace-6.txt"
+      grep -Fiq 'Languages' "$out/workspace-11.txt" "$out/workspace-6.txt"
       find "$fixture" -type f -exec sha256sum {} + | sort > "$work/files-after"
       cmp "$work/files-before" "$work/files-after"
       step '{step:"interaction",action:"opened GenesisSample",languages_rendered:true,files_unchanged:true}'
@@ -157,7 +155,10 @@ PY
     else
       cp "${files[0]}" "$work/$to_tag/$name"
     fi
-    step --arg name "$name" --arg source_sha "$(sha256sum "${files[0]}" | cut -d' ' -f1)" --arg sha "$(sha256sum "$work/$to_tag/$name" | cut -d' ' -f1)" \
+    source_sha=$(sha256sum "${files[0]}" | cut -d' ' -f1)
+    installed_sha=$(sha256sum "$work/$to_tag/$name" | cut -d' ' -f1)
+    [[ "$source_sha" =~ ^[0-9a-f]{64}$ && "$installed_sha" =~ ^[0-9a-f]{64}$ ]] || exit 1
+    step --arg name "$name" --arg source_sha "$source_sha" --arg sha "$installed_sha" \
       '{step:"internal_build",asset:$name,source_sha256:$source_sha,sha256:$sha}'
   done
 else
@@ -213,6 +214,11 @@ step --arg version "$(dpkg-query -W -f='${Version}' "$package")" --argjson kept 
   '{step:"deb_upgrade", installed_version:$version, sentinel_kept:$kept}'
 if [[ -n "${4:-}" || "$(basename "$new_deb")" == ergondesu_* ]]; then title=Ergondesu; fi
 launch deb-to "$(package_binary "$package")"
+# The native dialog can disappear before the WebView processes cancellation
+# and enables the button again. Exercise selection on a fresh installed launch.
+if [ "$title" = Ergondesu ]; then
+  launch deb-open "$(package_binary "$package")"
+fi
 bin=$(package_binary "$package")
 
 sudo apt-get remove -y "$package"
