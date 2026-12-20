@@ -7,6 +7,7 @@ download=$2
 test "$(realpath "$expected")" != "$(realpath "$download")"
 cmp "$expected/checksums.txt" "$download/checksums.txt"
 python3 scripts/checksum_release_assets.py verify "$expected/checksums.txt" "$download"
+python3 scripts/checksum_release_assets.py validate-payloads "$download" "$RELEASE_TAG" --complete
 test "$GITHUB_REPOSITORY" = styayur/Ergondesu
 test "$GITHUB_REPOSITORY_ID" = 1400085574
 jq -e --arg repo "$GITHUB_REPOSITORY" --arg id "$GITHUB_REPOSITORY_ID" \

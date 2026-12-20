@@ -3,10 +3,10 @@
 //! only this host-side test uses the public `adapter_v1` types.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use codeforge_protocol::adapter_v1::{
     DiagnosticRequest, DiagnosticResponse, MAX_DIAGNOSTICS, Manifest, Request, Response, VERSION,
@@ -51,15 +51,30 @@ fn install(directory: &Path) -> PathBuf {
     program
 }
 
-fn spawn(program: &Path) -> std::process::Child {
-    Command::new(program)
+fn bounded<T>(probe: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(20), probe)
+                .await
+                .expect("example adapter deadline")
+        })
+}
+
+fn spawn(
+    program: &Path,
+    stderr: Stdio,
+) -> (tokio::process::Child, codeforge_verification::ProcessTree) {
+    let mut command = tokio::process::Command::new(program);
+    command
         .current_dir(program.parent().unwrap())
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+        .stderr(stderr);
+    codeforge_verification::spawn_owned(&mut command, false).unwrap()
 }
 
 fn one_line(stdout: &str) -> &str {
@@ -69,38 +84,46 @@ fn one_line(stdout: &str) -> &str {
 }
 
 fn probe_directly(program: &Path, hello: &str) -> Output {
-    let mut child = spawn(program);
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(hello.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+    bounded(async {
+        let (mut child, _tree) = spawn(program, Stdio::piped());
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(hello.as_bytes())
+            .await
+            .unwrap();
+        child.wait_with_output().await.unwrap()
+    })
 }
 
 /// One diagnostic session: hello, validated ack, then an optional request.
 fn session(program: &Path, request: Option<&str>) -> (ExitStatus, String) {
-    let mut child = spawn(program);
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let hello = DiagnosticRequest::DiagnosticHello {
-        adapter_id: ID.to_owned(),
-        supported_versions: vec![VERSION],
-    };
-    writeln!(stdin, "{}", serde_json::to_string(&hello).unwrap()).unwrap();
-    stdin.flush().unwrap();
-    let mut ack = String::new();
-    stdout.read_line(&mut ack).unwrap();
-    let ack: Response = serde_json::from_str(&ack).unwrap();
-    Request::hello(ID).unwrap().validate_ack(&ack).unwrap();
-    if let Some(request) = request {
-        stdin.write_all(request.as_bytes()).unwrap();
-    }
-    drop(stdin);
-    let mut rest = String::new();
-    stdout.read_to_string(&mut rest).unwrap();
-    (child.wait().unwrap(), rest)
+    bounded(async {
+        let (mut child, _tree) = spawn(program, Stdio::null());
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let hello = DiagnosticRequest::DiagnosticHello {
+            adapter_id: ID.to_owned(),
+            supported_versions: vec![VERSION],
+        };
+        stdin
+            .write_all(format!("{}\n", serde_json::to_string(&hello).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        stdin.flush().await.unwrap();
+        let mut ack = String::new();
+        stdout.read_line(&mut ack).await.unwrap();
+        let ack: Response = serde_json::from_str(&ack).unwrap();
+        Request::hello(ID).unwrap().validate_ack(&ack).unwrap();
+        if let Some(request) = request {
+            stdin.write_all(request.as_bytes()).await.unwrap();
+        }
+        drop(stdin);
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).await.unwrap();
+        (child.wait().await.unwrap(), rest)
+    })
 }
 
 fn diagnose_frame(text: &str) -> String {

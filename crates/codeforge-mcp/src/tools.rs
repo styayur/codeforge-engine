@@ -1600,15 +1600,19 @@ impl McpServer {
                 Err(error) => return Err(workspace_error(error.into())),
             }
             crate::evidence::directory(&workspace)?;
-            let mut history = recheck_previous_manifest(&evidence_dir)?;
+            // Inspect only the chain before recovering. A full retention snapshot
+            // must reject the incomplete lease until its manifest is restored.
+            let head = manifest_head(&evidence_dir, true)?;
+            let predecessor = head
+                .as_ref()
+                .and_then(|(_, _, v, _)| v["bundle_hash"].as_str());
             if crate::evidence::recover_publication(
                 &workspace,
                 &writer,
-                history.prev_hash.as_deref(),
-                history.previous_timestamp,
+                predecessor,
+                head.as_ref().map(|(t, _, _, _)| *t),
                 max_retained_bytes.is_some(),
             )? {
-                history = recheck_previous_manifest(&evidence_dir)?;
                 warnings.push(Warning {
                     code: "CF_EVIDENCE_PUBLICATION_RECOVERED".to_owned(),
                     message: "Completed a previously interrupted retained publication".to_owned(),
@@ -1618,7 +1622,7 @@ impl McpServer {
                 prev_hash,
                 mismatches,
                 previous_timestamp,
-            } = history;
+            } = recheck_previous_manifest(&evidence_dir)?;
             let content_integrity = if mismatches.iter().any(|entry| entry["status"] != "cleaned") {
                 "corrupted"
             } else if previous_timestamp.is_none() || !mismatches.is_empty() {
@@ -2316,7 +2320,12 @@ struct HistoryRecheck {
 /// No manifest means the first export: there is nothing to compare against, so
 /// integrity can only be `unverified`. Computing a fresh hash is not the same claim
 /// as matching one that was written earlier.
-fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, ToolError> {
+type ManifestHead = (u64, String, Value, String);
+
+fn manifest_head(
+    evidence_dir: &Path,
+    validate_chain: bool,
+) -> Result<Option<ManifestHead>, ToolError> {
     let unreadable = |name: Option<&str>, reason: String| {
         ToolError::new(
             "CF_EVIDENCE_HISTORY_UNREADABLE",
@@ -2328,11 +2337,12 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, Tool
     let entries = match std::fs::read_dir(evidence_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HistoryRecheck::default());
+            return Ok(None);
         }
         Err(error) => return Err(unreadable(None, error.to_string())),
     };
-    let mut latest: Option<(u64, String, Value, String)> = None;
+    let mut latest: Option<ManifestHead> = None;
+    let mut links = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| unreadable(None, error.to_string()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -2365,6 +2375,33 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, Tool
             .get("generated_at")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        if validate_chain && value["schema_version"] == 2 {
+            let hash = hash_bytes(&content);
+            let expected = value["artifacts"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .map(|a| bundle_hash(a));
+            if name != format!("manifest-{}.json", &hash[..12])
+                || expected.is_none()
+                || value["bundle_hash"].as_str() != expected.as_deref()
+            {
+                return Err(ToolError::new(
+                    "CF_EVIDENCE_HISTORY_INVALID",
+                    ErrorKind::Conflict,
+                    "manifest digest or artifact index mismatch",
+                )
+                .with_details(json!({"manifest":name,"written":[]})));
+            }
+        }
+        if validate_chain {
+            links.push((
+                at,
+                name.clone(),
+                value["prev_hash"].clone(),
+                value["bundle_hash"].clone(),
+                value["schema_version"] == 2,
+            ));
+        }
         if latest
             .as_ref()
             .is_none_or(|(timestamp, filename, _, _)| (at, &name) > (*timestamp, filename))
@@ -2372,7 +2409,26 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, Tool
             latest = Some((at, name, value, hash_bytes(&content)));
         }
     }
-    let Some((previous_timestamp, _, manifest, manifest_sha256)) = latest else {
+    links.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut previous = Value::Null;
+    for (_, name, parent, bundle, versioned) in links {
+        if versioned && parent != previous {
+            return Err(ToolError::new(
+                "CF_EVIDENCE_HISTORY_INVALID",
+                ErrorKind::Conflict,
+                "manifest predecessor mismatch",
+            )
+            .with_details(json!({"manifest":name,"written":[]})));
+        }
+        previous = bundle;
+    }
+    Ok(latest)
+}
+
+fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, ToolError> {
+    let Some((previous_timestamp, _, manifest, manifest_sha256)) =
+        manifest_head(evidence_dir, false)?
+    else {
         return Ok(HistoryRecheck::default());
     };
     let prev_hash = manifest

@@ -118,6 +118,8 @@ jobs:
           enable, reason = eligible(view, default_branch, files)
           print(json.dumps({"enable": enable, "reason": reason, "files": len(files), "update_types": update_types}))
           if not enable:
+              if reason == "trust_root" and view.get("auto_merge"):
+                  gh(["pr", "merge", number, "--repo", base_repo, "--disable-auto", "--match-head-commit", os.environ["HEAD_SHA"]])
               raise SystemExit(0)
           if view.get("auto_merge"):
               print("auto-merge already enabled")

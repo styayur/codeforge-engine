@@ -152,16 +152,25 @@ fn inline_modern_row(server: &Path, workspace: &Path) -> Result<Value, Box<dyn E
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
             "name":"project_inspect","arguments":{"root":workspace,"max_files":8},"_meta":meta}}),
     ];
-    let mut child = std::process::Command::new(server)
-        .env("CODEFORGE_ALLOW_EXECUTE", "0")
-        .env("CODEFORGE_ALLOW_WRITE", "0")
-        .env("CODEFORGE_GRANT_WORKSPACES", workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take().ok_or("stdin")?;
-    let stdout = child.stdout.take().ok_or("stdout")?;
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Reap(
+        std::process::Command::new(server)
+            .env("CODEFORGE_ALLOW_EXECUTE", "0")
+            .env("CODEFORGE_ALLOW_WRITE", "0")
+            .env("CODEFORGE_GRANT_WORKSPACES", workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let mut stdin = child.0.stdin.take().ok_or("stdin")?;
+    let stdout = child.0.stdout.take().ok_or("stdout")?;
     let (lines, received) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -190,8 +199,7 @@ fn inline_modern_row(server: &Path, workspace: &Path) -> Result<Value, Box<dyn E
         responses.push(response);
     }
     drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     Ok(json!({"row": "modern_inline_without_discover", "responses": responses}))
 }
 

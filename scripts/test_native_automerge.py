@@ -56,6 +56,13 @@ class AutoMergeTests(unittest.TestCase):
         self.assertEqual(calls[-1], ['gh', 'pr', 'merge', '7', '--repo', REPO, '--squash', '--auto', '--match-head-commit', SHA])
         self.assertEqual(sum(c == ['gh', 'api', f'repos/{REPO}/pulls/7'] for c in calls), 2)
 
+    def test_new_sensitive_commit_revokes_existing_auto_merge(self):
+        view = pull()
+        view["auto_merge"] = {"enabled_by": "owner"}
+        calls = self.run_policy(initial=view, files=".github/workflows/release.yml\n")
+        self.assertEqual(calls[-1], ["gh", "pr", "merge", "7", "--repo", REPO,
+                                     "--disable-auto", "--match-head-commit", SHA])
+
     def test_development_base_never_merges(self):
         view = pull()
         view['base']['ref'] = 'genesis/rc5-post-release'

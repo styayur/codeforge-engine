@@ -153,7 +153,7 @@ fn flat(name: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn read(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ToolError> {
+fn open_entry(dir: &Path, name: &str) -> Result<Option<std::fs::File>, ToolError> {
     flat(name)?;
     let path = dir.join(name);
     let meta = match std::fs::symlink_metadata(&path) {
@@ -178,7 +178,7 @@ fn read(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ToolError> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000);
     }
-    let mut file = options.open(path).map_err(io_error)?;
+    let file = options.open(path).map_err(io_error)?;
     let opened = file.metadata().map_err(io_error)?;
     if !opened.is_file() || linked(&opened) {
         return Err(conflict("opened evidence is not a regular file"));
@@ -197,6 +197,13 @@ fn read(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ToolError> {
     if windows_links(&file)? != 1 {
         return Err(conflict("evidence has multiple hard links"));
     }
+    Ok(Some(file))
+}
+
+fn read(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ToolError> {
+    let Some(mut file) = open_entry(dir, name)? else {
+        return Ok(None);
+    };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes).map_err(io_error)?;
     Ok(Some(bytes))
@@ -764,9 +771,9 @@ fn journal(writer: &ArtifactWriter<'_>, dir: &Path, value: &Disposal) -> Result<
 
 pub(crate) fn occupancy(dir: &Path) -> Result<u64, ToolError> {
     names(dir)?.into_iter().try_fold(0u64, |sum, name| {
-        let bytes = read(dir, &name)?
+        let file = open_entry(dir, &name)?
             .ok_or_else(|| transient("evidence disappeared during occupancy measurement"))?;
-        sum.checked_add(bytes.len() as u64)
+        sum.checked_add(file.metadata().map_err(io_error)?.len())
             .ok_or_else(|| conflict("evidence occupancy overflow"))
     })
 }

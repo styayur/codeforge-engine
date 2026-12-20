@@ -373,6 +373,24 @@ async fn redaction_stdio_keeps_raw_apply_and_history_but_projects_outputs() {
         )
         .await;
     assert_eq!(shared["share_summary"]["redaction"]["applied"], true);
+    let mut surfaces = vec![
+        inline.to_string(),
+        exported.to_string(),
+        shared.to_string(),
+        std::fs::read_to_string(&manifest).unwrap(),
+    ];
+    for item in exported["path"].as_array().unwrap() {
+        surfaces.push(std::fs::read_to_string(item.as_str().unwrap()).unwrap());
+    }
+    for surface in surfaces {
+        for secret in [
+            "synthetic-private-original",
+            "synthetic-private-applied",
+            "synthetic-historical-evidence",
+        ] {
+            assert!(!surface.contains(secret));
+        }
+    }
     session.close_input().await;
 }
 
@@ -1729,9 +1747,28 @@ async fn killed_after_unlink_requires_lock_recovery_then_completes_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn killed_after_lease_recovers_verified_manifest_once_and_refuses_tampering() {
+    interrupted_lease(false).await;
+    interrupted_lease(true).await;
+}
+
+async fn interrupted_lease(with_history: bool) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
+    if with_history {
+        let mut initial = Session::spawn(&root).await;
+        initial.initialize().await;
+        initial
+            .call_ok(
+                "evidence_export",
+                json!({"root":root,"destination":{"kind":"path"}}),
+                None,
+            )
+            .await;
+        initial.close_input().await;
+    }
+    let original = manifests(&root);
+    assert_eq!(original.len(), usize::from(with_history));
     let barrier = temp.path().join("leased");
     let mut victim = Session::spawn_with_env(
         &root,
@@ -1761,7 +1798,7 @@ async fn killed_after_lease_recovers_verified_manifest_once_and_refuses_tamperin
     assert!(!victim.child.wait().await.unwrap().success());
     assert_eq!(std::fs::read_to_string(&lock).unwrap(), token);
     std::fs::rename(lock, temp.path().join("dead-owner.lock")).unwrap();
-    assert!(manifests(&root).is_empty());
+    assert_eq!(manifests(&root), original);
     let dir = evidence_dir(&root);
     let stage = std::fs::read_dir(&dir)
         .unwrap()
@@ -1781,23 +1818,44 @@ async fn killed_after_lease_recovers_verified_manifest_once_and_refuses_tamperin
         "CF_EVIDENCE_RECOVERY_REQUIRED"
     );
     assert_eq!(std::fs::read(&stage).unwrap(), bytes);
-    assert!(manifests(&root).is_empty());
+    assert_eq!(manifests(&root), original);
     std::fs::write(&stage, b"{}").unwrap();
     let rejected = retry.call("evidence_export", args.clone(), None).await;
     assert_eq!(
         payload(&rejected)["error"]["code"],
         "CF_EVIDENCE_LIFECYCLE_INVALID"
     );
-    assert!(manifests(&root).is_empty());
+    assert_eq!(manifests(&root), original);
     std::fs::write(&stage, &bytes).unwrap();
     let next = retry.call_ok("evidence_export", args.clone(), None).await;
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     let recovered = verify_manifest_against_disk(&path, &root);
     assert_eq!(next["manifest"]["prev_hash"], recovered["bundle_hash"]);
-    assert_eq!(manifests(&root).len(), 2);
+    assert_eq!(manifests(&root).len(), original.len() + 2);
     assert!(!stage.exists());
     retry.call_ok("evidence_export", args, None).await;
-    assert_eq!(manifests(&root).len(), 3);
+    assert_eq!(manifests(&root).len(), original.len() + 3);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     retry.close_input().await;
+}
+
+#[tokio::test]
+async fn altered_intermediate_manifest_blocks_further_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = Session::spawn(temp.path()).await;
+    session.initialize().await;
+    let args = json!({"root":temp.path(),"destination":{"kind":"path"}});
+    session.call_ok("evidence_export", args.clone(), None).await;
+    let first = manifests(temp.path()).pop().unwrap();
+    session.call_ok("evidence_export", args.clone(), None).await;
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+    value["bundle_hash"] = json!("0".repeat(64));
+    std::fs::write(&first, serde_json::to_vec(&value).unwrap()).unwrap();
+    let response = session.call("evidence_export", args, None).await;
+    assert_eq!(
+        payload(&response)["error"]["code"],
+        "CF_EVIDENCE_HISTORY_INVALID"
+    );
+    assert_eq!(manifests(temp.path()).len(), 2);
+    session.close_input().await;
 }

@@ -97,6 +97,7 @@ launch() {
 package_binary() { dpkg -L "$1" | grep -E '^/usr/bin/' | head -n1; }
 
 [[ "$from_tag" =~ ^v[0-9][0-9A-Za-z.-]+$ && "$to_tag" =~ ^v[0-9][0-9A-Za-z.-]+$ ]]
+[[ "$from_tag" != "$to_tag" ]] || { echo "upgrade requires distinct tags" >&2; exit 1; }
 download "$from_tag"
 if [ -n "${4:-}" ]; then
   mkdir -p "$work/$to_tag"

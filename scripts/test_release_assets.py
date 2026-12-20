@@ -51,6 +51,20 @@ class Inventory(unittest.TestCase):
         with self.assertRaises(SystemExit):
             assets.validate_prerelease(self.root, "v2.0.0", "windows")
 
+    def test_download_must_have_all_subjects_even_if_checksums_agree(self):
+        for name in ("ergondesu-cli-v2.0.0-x86_64-pc-windows-msvc.zip",
+                     "ergondesu-mcp-v2.0.0-x86_64-pc-windows-msvc.zip",
+                     "ergondesu-cli-v2.0.0-x86_64-unknown-linux-gnu.tar.gz",
+                     "ergondesu-mcp-v2.0.0-x86_64-unknown-linux-gnu.tar.gz",
+                     "ergondesu_2.0.0_x64-setup.exe", "ergondesu_2.0.0_amd64.AppImage",
+                     "ergondesu_2.0.0_amd64.deb", "ergondesu-sdk-v2.0.0.tar.gz",
+                     "sbom.spdx.json", "checksums.txt", "source.json"):
+            (self.root / name).touch()
+        with self.assertRaises(SystemExit):
+            assets.validate_prerelease(self.root, "v2.0.0", "all", complete=True)
+        (self.root / "ergondesu_2.0.0_x64_en-US.msi").touch()
+        assets.validate_prerelease(self.root, "v2.0.0", "all", complete=True)
+
     def test_stable_requires_both_windows_installers(self):
         for name in ("ergondesu-cli-v2.0.0-x86_64-pc-windows-msvc.zip",
                      "ergondesu-mcp-v2.0.0-x86_64-pc-windows-msvc.zip",

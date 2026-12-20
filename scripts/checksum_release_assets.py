@@ -34,7 +34,7 @@ def parse_checksums(path: Path) -> dict[str, str]:
     return expected
 
 
-def validate_prerelease(directory: Path, tag: str, platform: str) -> None:
+def validate_prerelease(directory: Path, tag: str, platform: str, *, complete: bool = False) -> None:
     version = tag.removeprefix("v")
     legacy = re.fullmatch(r"v2\.0\.0-rc\.[1-5]", tag) is not None
     prefix, product = ("codeforge", "CodeForge.Engine") if legacy else ("ergondesu", "ergondesu")
@@ -47,6 +47,10 @@ def validate_prerelease(directory: Path, tag: str, platform: str) -> None:
         f"{prefix}-{kind}-{tag}-x86_64-unknown-linux-gnu.tar.gz" for kind in ("cli", "mcp")
     } | {f"{product}_{version}_amd64.{suffix}" for suffix in ("AppImage", "deb")}
     expected = {"windows": windows, "linux": linux, "all": windows | linux}[platform]
+    if complete:
+        if platform != "all" or legacy:
+            raise SystemExit("complete inventory requires a new cross-platform release")
+        expected.update({"sbom.spdx.json", "checksums.txt", "source.json", f"ergondesu-sdk-{tag}.tar.gz"})
     actual = {path.name for path in directory.iterdir() if path.is_file()}
     if actual != expected:
         raise SystemExit(f"release asset set mismatch; missing={sorted(expected - actual)}, "
@@ -103,6 +107,7 @@ def main() -> None:
     validate_parser = subparsers.add_parser("validate-prerelease", aliases=["validate-payloads"])
     validate_parser.add_argument("directory", type=Path)
     validate_parser.add_argument("tag")
+    validate_parser.add_argument("--complete", action="store_true")
     validate_parser.add_argument("--platform", choices=("windows", "linux", "all"), default="all")
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("checksums", type=Path)
@@ -111,7 +116,7 @@ def main() -> None:
     if args.command == "generate":
         generate(args.directory)
     elif args.command in ("validate-prerelease", "validate-payloads"):
-        validate_prerelease(args.directory, args.tag, args.platform)
+        validate_prerelease(args.directory, args.tag, args.platform, complete=args.complete)
     else:
         verify(args.checksums, args.directory)
 

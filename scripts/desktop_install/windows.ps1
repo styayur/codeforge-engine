@@ -227,6 +227,7 @@ function Get-TreeDigest([string] $Path) {
 }
 
 try {
+    if ($FromTag -eq $ToTag) { throw 'upgrade requires distinct tags' }
     $fromSetup = Get-Installer $FromTag
     $toSetup = Get-Installer $ToTag
     $env:GH_TOKEN = $null
