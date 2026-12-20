@@ -1585,11 +1585,25 @@ impl McpServer {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(workspace_error(error.into())),
             }
+            crate::evidence::directory(&workspace)?;
+            let mut history = recheck_previous_manifest(&evidence_dir)?;
+            if crate::evidence::recover_publication(
+                &workspace,
+                &writer,
+                history.prev_hash.as_deref(),
+                history.previous_timestamp,
+            )? {
+                history = recheck_previous_manifest(&evidence_dir)?;
+                warnings.push(Warning {
+                    code: "CF_EVIDENCE_PUBLICATION_RECOVERED".to_owned(),
+                    message: "Completed a previously interrupted retained publication".to_owned(),
+                });
+            }
             let HistoryRecheck {
                 prev_hash,
                 mismatches,
                 previous_timestamp,
-            } = recheck_previous_manifest(&evidence_dir)?;
+            } = history;
             let content_integrity = if mismatches.iter().any(|entry| entry["status"] != "cleaned") {
                 "corrupted"
             } else if previous_timestamp.is_none() || !mismatches.is_empty() {
@@ -1711,8 +1725,16 @@ impl McpServer {
                     "written_as": portable_relative(&written.relative_path),
                 }));
             }
+            let stage = format!("publish-{}.pending", hash_bytes(manifest_bytes.as_bytes()));
             if let Some((relative, bytes)) = &lease {
+                crate::evidence::publish(
+                    &writer,
+                    &evidence_dir,
+                    &relative_dir.join(&stage),
+                    manifest_bytes.as_bytes(),
+                )?;
                 crate::evidence::publish(&writer, &evidence_dir, relative, bytes)?;
+                crate::evidence::after_lease()?;
             }
             let manifest_written =
                 match writer.write_artifact(&manifest_relative, manifest_bytes.as_bytes()) {
@@ -1725,6 +1747,9 @@ impl McpServer {
                     }
                 };
 
+            if lease.is_some() {
+                crate::evidence::discard_stage(&evidence_dir, &stage, manifest_bytes.as_bytes())?;
+            }
             return Ok((
                 json!({
                     // Legacy shape, unchanged in meaning: absolute paths written and
@@ -2229,7 +2254,7 @@ fn portable_relative(path: &Path) -> String {
 /// Hash over the artifact index, so two exports carrying the same bytes produce
 /// the same bundle hash regardless of when they ran, and regardless of which
 /// platform produced them.
-fn bundle_hash(index: &[Value]) -> String {
+pub(crate) fn bundle_hash(index: &[Value]) -> String {
     hash_bytes(serde_json::to_string(index).unwrap_or_default().as_bytes())
 }
 

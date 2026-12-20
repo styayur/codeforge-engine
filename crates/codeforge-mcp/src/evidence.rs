@@ -415,6 +415,108 @@ pub(crate) fn publish(
     Ok(())
 }
 
+// Only the next authorized path export can finish a publication, while holding
+// the same workspace lock. A staged manifest alone never grants a lease.
+pub(crate) fn recover_publication(
+    workspace: &WorkspaceManager,
+    writer: &ArtifactWriter<'_>,
+    previous: Option<&str>,
+    previous_timestamp: Option<u64>,
+) -> Result<bool, ToolError> {
+    let dir = directory(workspace)?;
+    let mut ready = None;
+    for name in names(&dir)? {
+        let Some(id) = name
+            .strip_prefix("publish-")
+            .and_then(|s| s.strip_suffix(".pending"))
+        else {
+            continue;
+        };
+        if !digest(id) {
+            return Err(conflict("invalid pending manifest name"));
+        }
+        let Some(record) = read(&dir, &format!("retention-{id}.json"))? else {
+            // Interrupted before the commit point. Preserve unowned files.
+            continue;
+        };
+        let bytes = read(&dir, &name)?.ok_or_else(|| transient("pending manifest disappeared"))?;
+        let manifest = format!("manifest-{}.json", &id[..12]);
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| conflict(e.to_string()))?;
+        let binding: Lease =
+            serde_json::from_slice(&record).map_err(|e| conflict(e.to_string()))?;
+        let artifacts = artifact_index(&value)?;
+        if hash_bytes(&bytes) != id
+            || binding.schema_version != 1
+            || binding.manifest_sha256 != id
+            || binding.manifest != manifest
+            || binding.repository != workspace.root()
+            || binding.artifacts != artifacts
+            || binding.expires_at <= binding.observed_at
+            || value["schema_version"] != 2
+            || value["repository"].as_str() != workspace.root().to_str()
+            || value["bundle_hash"]
+                != crate::tools::bundle_hash(value["artifacts"].as_array().unwrap())
+        {
+            return Err(conflict(
+                "pending publication does not match its retention record",
+            ));
+        }
+        if let Some(existing) = read(&dir, &manifest)? {
+            if existing != bytes {
+                return Err(conflict("conflicting published manifest"));
+            }
+            discard_stage(&dir, &name, &bytes)?;
+            continue;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if ready.is_some()
+            || value["prev_hash"] != json!(previous)
+            || value["generated_at"]
+                .as_u64()
+                .is_none_or(|t| previous_timestamp.is_some_and(|p| t <= p))
+        {
+            return Err(conflict("pending publication has an ambiguous predecessor"));
+        }
+        for item in &artifacts {
+            if !owned(item)
+                || !seen.insert(&item.name)
+                || read(&dir, &item.name)?
+                    .is_none_or(|v| v.len() as u64 != item.bytes || hash_bytes(&v) != item.sha256)
+            {
+                return Err(conflict("pending artifact missing, altered or unsupported"));
+            }
+        }
+        ready = Some((name, manifest, bytes));
+    }
+    if let Some((name, manifest, bytes)) = ready {
+        publish(
+            writer,
+            &dir,
+            &Path::new(".codeforge/evidence").join(manifest),
+            &bytes,
+        )?;
+        discard_stage(&dir, &name, &bytes)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+pub(crate) fn discard_stage(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), ToolError> {
+    if name != format!("publish-{}.pending", hash_bytes(bytes))
+        || read(dir, name)?.as_deref() != Some(bytes)
+    {
+        return Err(conflict("pending manifest changed during publication"));
+    }
+    std::fs::remove_file(dir.join(name)).map_err(io_error)
+}
+
+pub(crate) fn after_lease() -> Result<(), ToolError> {
+    #[cfg(debug_assertions)]
+    test_barrier("CODEFORGE_TEST_LEASE_BARRIER")?;
+    Ok(())
+}
+
 fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
     let dir = directory(workspace)?;
     let mut leases = BTreeMap::new();

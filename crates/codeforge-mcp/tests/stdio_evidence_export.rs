@@ -1726,3 +1726,69 @@ async fn killed_after_unlink_requires_lock_recovery_then_completes_once() {
     assert_eq!(manifests(&root).len(), 1);
     retry.close_input().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_after_lease_recovers_verified_manifest_once_and_refuses_tampering() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let barrier = temp.path().join("leased");
+    let mut victim = Session::spawn_with_env(
+        &root,
+        &[("CODEFORGE_TEST_LEASE_BARRIER", barrier.to_str().unwrap())],
+    )
+    .await;
+    victim.initialize().await;
+    victim
+        .send(
+            json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{
+                "name":"evidence_export","arguments":{"root":root,"destination":{"kind":"path"},
+                "expires_at":"2099-12-19T00:01:00Z"}
+            }}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !barrier.with_extension("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let lock = root.join(".codeforge/workspace.lock");
+    let token = std::fs::read_to_string(&lock).unwrap();
+    assert!(token.starts_with(&format!("{}-", victim.child.id().unwrap())));
+    victim.child.kill().await.unwrap();
+    assert!(!victim.child.wait().await.unwrap().success());
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), token);
+    std::fs::rename(lock, temp.path().join("dead-owner.lock")).unwrap();
+    assert!(manifests(&root).is_empty());
+    let dir = evidence_dir(&root);
+    let stage = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|v| v == "pending"))
+        .unwrap();
+    let bytes = std::fs::read(&stage).unwrap();
+    let path = dir.join(format!("manifest-{}.json", &sha256_hex(&bytes)[..12]));
+    let mut retry = Session::spawn(&root).await;
+    retry.initialize().await;
+    let args = json!({"root":root,"destination":{"kind":"path"}});
+    std::fs::write(&stage, b"{}").unwrap();
+    let rejected = retry.call("evidence_export", args.clone(), None).await;
+    assert_eq!(
+        payload(&rejected)["error"]["code"],
+        "CF_EVIDENCE_LIFECYCLE_INVALID"
+    );
+    assert!(manifests(&root).is_empty());
+    std::fs::write(&stage, &bytes).unwrap();
+    let next = retry.call_ok("evidence_export", args.clone(), None).await;
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let recovered = verify_manifest_against_disk(&path, &root);
+    assert_eq!(next["manifest"]["prev_hash"], recovered["bundle_hash"]);
+    assert_eq!(manifests(&root).len(), 2);
+    assert!(!stage.exists());
+    retry.call_ok("evidence_export", args, None).await;
+    assert_eq!(manifests(&root).len(), 3);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    retry.close_input().await;
+}
