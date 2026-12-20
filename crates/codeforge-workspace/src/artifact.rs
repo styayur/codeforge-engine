@@ -14,6 +14,47 @@ use uuid::Uuid;
 
 use crate::{WorkspaceError, WorkspaceManager, boundary_error, hash_bytes};
 
+/// Check the lexical path before following any component. A Windows junction
+/// is a reparse point even when it is not reported as a symbolic link.
+pub fn reject_links(root: &Path, target: &Path) -> std::io::Result<()> {
+    let refused = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe workspace path",
+        )
+    };
+    let mut cursor = root.to_path_buf();
+    for component in target
+        .strip_prefix(root)
+        .map_err(|_| refused())?
+        .components()
+    {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(refused());
+        }
+        cursor.push(component);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if is_link(&meta) => return Err(refused()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// A file produced through [`WorkspaceManager::write_artifact`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenArtifact {
@@ -58,7 +99,9 @@ impl WorkspaceLock {
     ) -> Result<Self, WorkspaceError> {
         let path = workspace.root().join(".codeforge").join("workspace.lock");
         if let Some(parent) = path.parent() {
+            reject_links(workspace.root(), parent)?;
             fs::create_dir_all(parent)?;
+            reject_links(workspace.root(), parent)?;
         }
         let token = format!("{}-{}", std::process::id(), Uuid::new_v4());
         let mut options = fs::OpenOptions::new();
@@ -86,7 +129,13 @@ impl Drop for WorkspaceLock {
     fn drop(&mut self) {
         // Only remove the lock while it is still ours; a lock file that was
         // replaced belongs to whoever took it after a crash.
-        if fs::read_to_string(&self.path).is_ok_and(|content| content == self.token) {
+        if self
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|root| reject_links(root, &self.path).is_ok())
+            && fs::read_to_string(&self.path).is_ok_and(|content| content == self.token)
+        {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -163,7 +212,7 @@ impl WorkspaceManager {
 
         self.enforce_ancestor_boundaries(target)?;
         if let Ok(metadata) = fs::symlink_metadata(target) {
-            if metadata.file_type().is_symlink() {
+            if is_link(&metadata) {
                 return Err(WorkspaceError::from(
                     crate::WorkspaceFailure::OutsideWorkspace(target.to_path_buf()),
                 ));
@@ -244,7 +293,7 @@ impl WorkspaceManager {
         let mut ancestor = target.parent();
         while let Some(candidate) = ancestor {
             if let Ok(metadata) = fs::symlink_metadata(candidate) {
-                if metadata.file_type().is_symlink() {
+                if is_link(&metadata) {
                     return Err(WorkspaceError::from(
                         crate::WorkspaceFailure::OutsideWorkspace(candidate.to_path_buf()),
                     ));

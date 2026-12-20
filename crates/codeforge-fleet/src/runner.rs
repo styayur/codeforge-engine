@@ -334,6 +334,27 @@ impl DefaultRepoExecutor {
 #[async_trait]
 impl RepoOperationExecutor for DefaultRepoExecutor {
     async fn execute(&self, context: RepoExecutionContext) -> Result<RepoRunSummary, FleetError> {
+        use codeforge_protocol::policy::{PermissionLevel, PolicyEngine};
+        let policy = PolicyEngine::with_authorization(self.authorization.clone());
+        let require = |level| {
+            policy
+                .require(&context.repository.path, level, None)
+                .map_err(|error| FleetError::SafetyRefusal {
+                    repository: context.repository.name.clone(),
+                    reason: error.to_string(),
+                })
+        };
+        if context.options.should_apply()
+            && matches!(
+                context.options.command,
+                FleetCommand::Format | FleetCommand::Refactor
+            )
+        {
+            require(PermissionLevel::Write)?;
+        }
+        if context.options.open_pr {
+            require(PermissionLevel::Publish)?;
+        }
         if context.options.open_pr {
             let git = GitRepository::discover(&context.repository.path)?;
             if git

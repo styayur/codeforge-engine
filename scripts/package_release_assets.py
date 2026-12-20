@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Create normalized CLI and MCP archives plus installer assets for a release.
 
-The CLI archive keeps its published name and contents. When `--mcp` is given, a
-separate `codeforge-mcp-<tag>-<target>.*` archive is produced beside it so an MCP
+The CLI and MCP archives use the Ergondesu brand. When `--mcp` is given, a
+separate `ergondesu-mcp-<tag>-<target>.*` archive is produced beside it so an MCP
 client can be pointed at a real executable without downloading the desktop
-installers (ADR-0011 decision 1). Omitting `--mcp` reproduces the previous
-behaviour exactly.
+installers (ADR-0011 decision 1). Earlier release assets remain unchanged.
 """
 
 from __future__ import annotations
@@ -45,7 +44,7 @@ def main() -> None:
         "--mcp",
         type=Path,
         default=None,
-        help="Optional codeforge-mcp binary; when given, a separate MCP archive "
+        help="Optional ergondesu-mcp binary; when given, a separate MCP archive "
         "is produced beside the CLI archive (ADR-0011 decision 1)",
     )
     parser.add_argument(
@@ -115,13 +114,12 @@ def main() -> None:
     if mcp is not None and mcp.suffix.lower() != suffix:
         fail(f"MCP binary suffix {mcp.suffix!r} does not match platform {args.platform!r}")
 
-    # One archive per binary. The CLI archive keeps its published identity byte for
-    # byte; the MCP server ships beside it under its own name (ADR-0011 decision 1).
+    # One archive per binary. The MCP server ships separately (ADR-0011 decision 1).
     archives = []
     if cli is not None:
-        archives.append(("cli", cli, f"codeforge-cli-{tag}-{target}"))
+        archives.append(("cli", cli, f"ergondesu-cli-{tag}-{target}"))
     if mcp is not None:
-        archives.append(("mcp", mcp, f"codeforge-mcp-{tag}-{target}"))
+        archives.append(("mcp", mcp, f"ergondesu-mcp-{tag}-{target}"))
 
     with tempfile.TemporaryDirectory(prefix="codeforge-release-") as temporary:
         for _, binary, archive_root in archives:
@@ -160,6 +158,9 @@ def main() -> None:
     seen: set[str] = set()
     for installer in installers:
         destination_name = normalized(installer.name)
+        # Tauri productName remains the historical installer upgrade key.
+        if destination_name.startswith("CodeForge.Engine_"):
+            destination_name = "ergondesu_" + destination_name.removeprefix("CodeForge.Engine_")
         if not destination_name or destination_name in seen:
             fail(f"installer names are empty or collide after normalization: {installer.name!r}")
         seen.add(destination_name)

@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import {
   Activity,
   Boxes,
-  Braces,
   ChevronRight,
   CircleGauge,
   FileSearch,
@@ -67,8 +66,8 @@ export default function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark"><Braces size={21} /></div>
-          <div><strong>CodeForge</strong><span>ENGINE</span></div>
+          <div className="brand-mark"><img src="/ergondesu.svg" width="34" alt="" /></div>
+          <div><strong>Ergondesu</strong><span>LOCAL ENGINE</span></div>
         </div>
         <nav>
           {navItems.map((item) => {
@@ -175,12 +174,11 @@ function WorkspaceView({ summary }: { summary?: WorkspaceSummary }) {
   if (!summary) {
     return (
       <section className="welcome">
-        <div className="welcome-mark"><Braces size={46} /></div>
-        <span className="eyebrow">Local-first code transformation runtime</span>
+        <div className="welcome-mark"><img src="/ergondesu.svg" width="76" alt="" /></div>
+        <span className="eyebrow">Agent Engineering Infrastructure</span>
         <h1>Review, transform, verify, and benchmark in one workflow.</h1>
         <p>
-          CodeForge keeps each language’s native AST and tooling while sharing workspace,
-          diagnostics, transactions, verification, and benchmark protocols.
+          Ergondesu helps agents inspect a local project, preview changes, and record the checks that ran.
         </p>
         <button className="button primary large" disabled={loading} onClick={() => void openRepository()}>
           <FolderOpen size={18} /> Open Repository

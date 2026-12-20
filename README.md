@@ -1,14 +1,15 @@
-# CodeForge Engine
+# Ergondesu — Agent Engineering Infrastructure
 
 [Unreleased Genesis changes and compatibility notes (中文)](docs/genesis/INTEGRATION.md)
 
-Inspect a repository locally, preview changes and record which checks passed.
-The CLI and desktop app share the same Rust core. Built-in analysis works offline.
+Ergondesu continues CodeForge Engine. It gives agents local project analysis, authorized changes, verification and auditable transactions. Built-in analysis works offline.
 
-[Download v1.1.1](https://github.com/styayur/codeforge-engine/releases/tag/v1.1.1) · [Genesis rc.5 prerelease](https://github.com/styayur/codeforge-engine/releases/tag/v2.0.0-rc.5) · [Guides](docs/README.md) · [简体中文](README.zh-CN.md)
+Build the Genesis source with `cargo build --locked -p ergondesu-cli -p ergondesu-mcp`. Run `ergondesu scan .` or configure your MCP client with the absolute path to `ergondesu-mcp`. The Rust SDK lives in `crates/ergondesu-sdk`. Language servers require separate configuration and execution grants. Windows development builds have no verified signature.
 
-[![CI](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml)
-[![Security](https://github.com/styayur/codeforge-engine/actions/workflows/security.yml/badge.svg)](https://github.com/styayur/codeforge-engine/actions/workflows/security.yml)
+[Download v1.1.1](https://github.com/styayur/Ergondesu/releases/tag/v1.1.1) · [Genesis rc.5 prerelease](https://github.com/styayur/Ergondesu/releases/tag/v2.0.0-rc.5) · [Guides](docs/README.md) · [简体中文](README.zh-CN.md)
+
+[![CI](https://github.com/styayur/Ergondesu/actions/workflows/ci.yml/badge.svg)](https://github.com/styayur/Ergondesu/actions/workflows/ci.yml)
+[![Security](https://github.com/styayur/Ergondesu/actions/workflows/security.yml/badge.svg)](https://github.com/styayur/Ergondesu/actions/workflows/security.yml)
 
 **Alpha.** Independent installation, upgrades and sustained use still need validation.
 Examples use v1.1.1. Features on the default branch may differ.

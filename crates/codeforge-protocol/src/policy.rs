@@ -310,6 +310,11 @@ impl Authorization {
     /// Reads the ambient host environment and trusted configuration files.
     pub fn ambient() -> Self {
         let mut grants = Vec::new();
+        // Combining flags from one host configuration with scopes from
+        // another can accidentally broaden a grant.
+        if conflicting_host_namespaces(|key| std::env::var_os(key).is_some()) {
+            return Self { grants };
+        }
         if let Some(grant) = session_grant_from_env() {
             grants.push(grant);
         }
@@ -934,9 +939,33 @@ fn canonical_document_path(path: &Path) -> PathBuf {
     out
 }
 
+fn conflicting_host_namespaces(present: impl Fn(&str) -> bool) -> bool {
+    let used = |prefix: &str| {
+        [
+            "ALLOW_WRITE",
+            "ALLOW_EXECUTE",
+            "ALLOW_PUBLISH",
+            "ALLOW_PROGRAMS",
+            "GRANT_WORKSPACES",
+            "POLICY_FILE",
+        ]
+        .iter()
+        .any(|suffix| present(&format!("{prefix}_{suffix}")))
+    };
+    used("CODEFORGE") && used("ERGONDESU")
+}
+
+fn host_setting(legacy: &str) -> Result<String, std::env::VarError> {
+    let key = legacy.replacen("CODEFORGE_", "ERGONDESU_", 1);
+    match std::env::var(key) {
+        Err(std::env::VarError::NotPresent) => std::env::var(legacy),
+        value => value,
+    }
+}
+
 fn trusted_config_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(explicit) = std::env::var("CODEFORGE_POLICY_FILE")
+    if let Some(explicit) = host_setting("CODEFORGE_POLICY_FILE")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -975,6 +1004,18 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+#[test]
+fn mixed_host_grants_fail_closed() {
+    assert!(conflicting_host_namespaces(|name| matches!(
+        name,
+        "ERGONDESU_ALLOW_EXECUTE" | "CODEFORGE_GRANT_WORKSPACES"
+    )));
+    assert!(!conflicting_host_namespaces(|name| matches!(
+        name,
+        "ERGONDESU_RUST_ANALYZER" | "CODEFORGE_ALLOW_WRITE"
+    )));
+}
+
 fn session_grant_from_env() -> Option<Grant> {
     let mut levels = BTreeSet::new();
     if env_flag("CODEFORGE_ALLOW_WRITE") {
@@ -1011,7 +1052,7 @@ fn session_grant_from_env() -> Option<Grant> {
 }
 
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
+    host_setting(name).is_ok_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes"
@@ -1020,7 +1061,7 @@ fn env_flag(name: &str) -> bool {
 }
 
 fn env_set(name: &str) -> BTreeSet<String> {
-    std::env::var(name)
+    host_setting(name)
         .ok()
         .map(|value| {
             value

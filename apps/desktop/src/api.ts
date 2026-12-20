@@ -32,7 +32,7 @@ export async function chooseFleetConfig(): Promise<string | null> {
   const selected = await open({
     multiple: false,
     title: "Open fleet.toml",
-    filters: [{ name: "CodeForge fleet configuration", extensions: ["toml"] }]
+    filters: [{ name: "Ergondesu fleet configuration", extensions: ["toml"] }]
   });
   return typeof selected === "string" ? selected : null;
 }

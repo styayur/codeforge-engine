@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Ergondesu Genesis
+
+- Introduce Ergondesu CLI, MCP and SDK names with transitional binaries and host grants.
+- Add opt-in language-server definitions and references for Rust and TypeScript.
+- Enforce write authorization for engine edits, stage transactions and retain undo records.
+- See the [migration and recovery guide](docs/genesis/INTEGRATION.md) before upgrading.
+
 ## Unreleased
 
 - Support MCP 2026-07-28 discovery and per-request metadata alongside legacy stdio. Keep read-only defaults. Add explicit evidence retention status and authorized cleanup.

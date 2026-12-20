@@ -1,6 +1,6 @@
 # Contributing
 
-Open an [issue](https://github.com/styayur/codeforge-engine/issues) with a minimal reproduction, platform, CodeForge version and expected behavior. Remove private paths, source and credentials from shared reports. Report vulnerabilities through [SECURITY.md](SECURITY.md).
+Open an [issue](https://github.com/styayur/Ergondesu/issues) with a minimal reproduction, platform, CodeForge version and expected behavior. Remove private paths, source and credentials from shared reports. Report vulnerabilities through [SECURITY.md](SECURITY.md).
 
 Before a pull request, read [Development](docs/DEVELOPMENT.md), [Evidence Model](docs/EVIDENCE_MODEL.md) and the relevant engine documentation. Keep changes focused, add regression evidence for behavior changes, and describe unsupported or untested cases. Do not refresh a baseline merely to hide new findings.
 

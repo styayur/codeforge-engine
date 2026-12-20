@@ -1,0 +1,17 @@
+[package]
+name = "ergondesu-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[dependencies]
+codeforge-core.workspace = true
+codeforge-protocol.workspace = true
+codeforge-plugin.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

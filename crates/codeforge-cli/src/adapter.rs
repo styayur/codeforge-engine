@@ -1032,58 +1032,7 @@ mod runtime {
         Ok(program)
     }
 
-    #[cfg(target_os = "linux")]
-    struct ProcessTree(libc::pid_t);
-
-    #[cfg(target_os = "linux")]
-    fn bind_tree(child: &Child) -> Result<ProcessTree> {
-        Ok(ProcessTree(
-            child.id().context("adapter already exited")?.try_into()?,
-        ))
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Drop for ProcessTree {
-        fn drop(&mut self) {
-            // SAFETY: the spawned adapter leads its own process group, even
-            // when it exits first and a descendant keeps the pipe open.
-            unsafe {
-                libc::killpg(self.0, libc::SIGKILL);
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    type ProcessTree = std::os::windows::io::OwnedHandle;
-
-    #[cfg(windows)]
-    fn bind_tree(child: &Child) -> Result<ProcessTree> {
-        use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::System::JobObjects::*;
-        let child = child.raw_handle().context("adapter already exited")?;
-        // SAFETY: a new unnamed job transfers ownership exactly once. Its
-        // lifetime covers the exchange, including all error and timeout paths.
-        unsafe {
-            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if handle.is_null() {
-                return Err(io::Error::last_os_error().into());
-            }
-            let job = ProcessTree::from_raw_handle(handle);
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                std::ptr::from_ref(&info).cast(),
-                std::mem::size_of_val(&info) as u32,
-            ) == 0
-                || AssignProcessToJobObject(handle, child) == 0
-            {
-                return Err(io::Error::last_os_error()).context("cannot bind adapter job");
-            }
-            Ok(job)
-        }
-    }
+    use codeforge_verification::{ProcessTree, bind_tree};
 
     fn spawn_adapter(
         program: &Path,

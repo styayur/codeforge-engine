@@ -33,7 +33,7 @@ body { background: var(--bg); }
 .app-shell { display: grid; grid-template-columns: 218px minmax(0, 1fr); width: 100%; height: 100%; }
 .sidebar { display: flex; flex-direction: column; background: #070c12; border-right: 1px solid var(--line-soft); }
 .brand { height: 76px; display: flex; align-items: center; gap: 11px; padding: 0 18px; border-bottom: 1px solid var(--line-soft); }
-.brand-mark { width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid rgba(54,224,194,.55); border-radius: 10px; color: var(--accent); background: linear-gradient(145deg, rgba(54,224,194,.13), rgba(54,224,194,.02)); box-shadow: inset 0 1px rgba(255,255,255,.04); }
+.brand-mark, .welcome-mark { display: grid; place-items: center; }
 .brand div:last-child { display: flex; flex-direction: column; line-height: 1.05; }
 .brand strong { font-size: 15px; letter-spacing: .02em; }
 .brand span { color: var(--accent); font-size: 9px; letter-spacing: .22em; margin-top: 5px; }
@@ -69,7 +69,7 @@ body { background: var(--bg); }
 .muted { color: var(--muted); }
 
 .welcome { height: 100%; min-height: 600px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 40px; background: radial-gradient(circle at 50% 35%, rgba(54,224,194,.07), transparent 34%), linear-gradient(180deg, rgba(255,255,255,.01), transparent); }
-.welcome-mark { width: 82px; height: 82px; display: grid; place-items: center; border: 1px solid rgba(54,224,194,.4); border-radius: 22px; color: var(--accent); margin-bottom: 24px; background: rgba(54,224,194,.04); }
+.welcome-mark { margin-bottom: 24px; }
 .welcome h1 { max-width: 760px; margin: 8px 0 14px; font-size: 38px; letter-spacing: -.04em; line-height: 1.1; }
 .welcome p { max-width: 700px; color: var(--muted); font-size: 14px; line-height: 1.7; margin-bottom: 24px; }
 .workflow-line { display: flex; gap: 8px; align-items: center; color: #748399; margin-top: 28px; font-size: 11px; }
@@ -218,7 +218,7 @@ html[data-theme="light"] .diff-panel,
 html[data-theme="light"] .review-toolbar,
 html[data-theme="light"] .coverage-strip,
 html[data-theme="light"] .verification-strip { background: #ffffff; }
-html[data-theme="light"] .welcome { background: radial-gradient(circle at 50% 35%, rgba(8,127,112,.08), transparent 34%), #f8fafb; }
+html[data-theme="light"] .welcome { background: #f8fafb; }
 html[data-theme="light"] .button.primary { color: #ffffff; background: linear-gradient(180deg, #0b9584, #087568); border-color: #087568; }
 html[data-theme="light"] .button.secondary { background: #f4f7f9; }
 html[data-theme="light"] .monaco-editor,

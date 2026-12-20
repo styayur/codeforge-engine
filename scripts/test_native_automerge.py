@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 WORKFLOW = Path(__file__).resolve().parents[1] / '.github/workflows/native-automerge.yml'
 SOURCE = textwrap.dedent(WORKFLOW.read_text().split("python3 - << 'PY'\n", 1)[1].rsplit('          PY', 1)[0])
-REPO = 'styayur/codeforge-engine'
+REPO = 'styayur/Ergondesu'
 SHA = '1' * 40
 
 

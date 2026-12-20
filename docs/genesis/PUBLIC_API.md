@@ -1,5 +1,7 @@
 # Genesis 对主线 Rust 调用方的兼容说明
 
+Ergondesu 的源码 SDK、兼容入口、语义查询、授权与撤销变化见[联合版迁移说明](INTEGRATION.md)。
+
 非时间接口的兼容基线为 8e4cc1c；本次时间迁移集成基线为 main `0bd1b37`，候选分支 `genesis/timestamp-migration`。原 plugin、scheduler、禁用的 AI 提供者及对应协议类型保留，清单发现不会启动插件。已发布的 Genesis rc.5 明确将公共时间类型改为 `codeforge_protocol::Timestamp`，不承诺 Chrono 全 API 源码兼容；已发布 v1.1.1 和 rc.4 资产不变。
 
 | 原入口 | 新能力与边界 |

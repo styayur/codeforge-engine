@@ -65,7 +65,7 @@ const clearedWorkspace = {
 
 export const useAppStore = create<AppStore>((set, get) => ({
   view: "workspace",
-  theme: "dark",
+  theme: "light",
   engines: [],
   diagnostics: [],
   history: [],

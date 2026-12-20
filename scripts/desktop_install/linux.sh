@@ -135,6 +135,7 @@ test "$(dpkg-query -W -f='${Version}' "$package")" = "$(dpkg-deb -f "$new_deb" V
 grep -Fxq 'kept across upgrade' "$data_dir/upgrade-sentinel.txt"
 step --arg version "$(dpkg-query -W -f='${Version}' "$package")" --argjson kept "$( [ -f "$data_dir/upgrade-sentinel.txt" ] && echo true || echo false )" \
   '{step:"deb_upgrade", installed_version:$version, sentinel_kept:$kept}'
+if [ -n "${4:-}" ]; then title=Ergondesu; fi
 launch deb-to "$(package_binary "$package")"
 bin=$(package_binary "$package")
 

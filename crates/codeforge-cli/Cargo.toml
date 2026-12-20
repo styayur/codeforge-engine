@@ -1,5 +1,6 @@
 [package]
-name = "codeforge-cli"
+name = "ergondesu-cli"
+default-run = "ergondesu"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +13,14 @@ repository.workspace = true
 name = "codeforge"
 path = "src/main.rs"
 
+[[bin]]
+name = "ergondesu"
+path = "src/ergondesu.rs"
+test = false
+
 [dependencies]
 codeforge-core.workspace = true
+codeforge-verification.workspace = true
 codeforge-baseline.workspace = true
 codeforge-fleet.workspace = true
 codeforge-protocol.workspace = true
@@ -31,6 +38,3 @@ tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

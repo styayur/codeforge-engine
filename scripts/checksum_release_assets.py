@@ -37,13 +37,13 @@ def parse_checksums(path: Path) -> dict[str, str]:
 def validate_prerelease(directory: Path, tag: str, platform: str) -> None:
     version = tag.removeprefix("v")
     windows = {
-        f"codeforge-{kind}-{tag}-x86_64-pc-windows-msvc.zip" for kind in ("cli", "mcp")
-    } | {f"CodeForge.Engine_{version}_x64-setup.exe"}
+        f"ergondesu-{kind}-{tag}-x86_64-pc-windows-msvc.zip" for kind in ("cli", "mcp")
+    } | {f"ergondesu_{version}_x64-setup.exe"}
     if "-" not in tag:
-        windows.add(f"CodeForge.Engine_{version}_x64_en-US.msi")
+        windows.add(f"ergondesu_{version}_x64_en-US.msi")
     linux = {
-        f"codeforge-{kind}-{tag}-x86_64-unknown-linux-gnu.tar.gz" for kind in ("cli", "mcp")
-    } | {f"CodeForge.Engine_{version}_amd64.{suffix}" for suffix in ("AppImage", "deb")}
+        f"ergondesu-{kind}-{tag}-x86_64-unknown-linux-gnu.tar.gz" for kind in ("cli", "mcp")
+    } | {f"ergondesu_{version}_amd64.{suffix}" for suffix in ("AppImage", "deb")}
     expected = {"windows": windows, "linux": linux, "all": windows | linux}[platform]
     actual = {path.name for path in directory.iterdir() if path.is_file()}
     if actual != expected:

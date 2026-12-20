@@ -1,12 +1,21 @@
 [package]
-name = "codeforge-mcp"
+name = "ergondesu-mcp"
+default-run = "ergondesu-mcp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "MCP stdio server exposing the CodeForge tool surface"
+description = "MCP stdio server exposing the Ergondesu tool surface"
 repository.workspace = true
+
+[lib]
+name = "codeforge_mcp"
+
+[[bin]]
+name = "codeforge-mcp"
+path = "src/legacy.rs"
+test = false
 
 [dependencies]
 codeforge-core.workspace = true

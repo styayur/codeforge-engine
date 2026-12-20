@@ -238,14 +238,17 @@ try {
     New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
     Set-Content -Path $sentinel -Value 'kept across upgrade'
 
+    if ($CandidateDir) { $Product = "Ergondesu" }
     $new = Install-Silently $toSetup $ToTag
     $entries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
-        ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq $Product })
+        ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -in @('CodeForge Engine', 'Ergondesu') })
     Step 'upgrade' @{ from = $FromTag; to = $ToTag; same_install_dir = ($old.Dir -eq $new.Dir); uninstall_entries = $entries.Count; sentinel_kept = (Test-Path $sentinel) }
+    if ($new.Dir -ne $old.Dir) { throw 'upgrade changed install directory' }
     if ($entries.Count -ne 1) { throw "expected one uninstall entry after upgrade, found $($entries.Count)" }
 
     if (-not (Test-Path -LiteralPath $sentinel)) { throw 'upgrade lost user data' }
     $fixture = Join-Path $Work 'cf-desktop-fixture-示例'
+    if ($CandidateDir) { $fixture = Join-Path $fixture ('工程路径' * 40) }
     New-Item -ItemType Directory -Force -Path (Join-Path $fixture 'src') | Out-Null
     Set-Content -Path (Join-Path $fixture 'Cargo.toml') -Value "[package]`nname = `"cf-desktop-fixture`"`nversion = `"0.1.0`"`nedition = `"2021`"`n"
     Set-Content -Path (Join-Path $fixture 'src\lib.rs') -Value "pub fn add(a: i32, b: i32) -> i32 {`n    a + b`n}`n"

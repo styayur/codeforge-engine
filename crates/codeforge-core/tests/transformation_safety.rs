@@ -26,6 +26,19 @@ async fn reviewed_standard_string_fix_is_idempotent_and_parseable() {
         .preview_fix(&diagnostic.id, 0)
         .expect("preview")
         .preview;
+    use codeforge_core::policy::{Authorization, Grant, GrantSource, PermissionLevel};
+    let denied = CodeForgeEngine::open(temp.path())
+        .unwrap()
+        .with_authorization(Authorization::with_grants([]));
+    assert!(denied.apply_preview(&preview, "denied", true).is_err());
+    assert!(denied.undo("denied").is_err());
+    assert!(!temp.path().join(".codeforge").exists());
+    let engine = engine.with_authorization(Authorization::with_grants([Grant::new(
+        GrantSource::HostSession,
+        [temp.path().to_path_buf()],
+        [PermissionLevel::Write],
+        Vec::<String>::new(),
+    )]));
     engine
         .apply_preview(&preview, "idempotency fixture", false)
         .expect("apply");

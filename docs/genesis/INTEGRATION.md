@@ -1,4 +1,29 @@
-# Genesis 联合开发版
+# Ergondesu v2.0.0 — Genesis 联合开发版
+
+Ergondesu 是 CodeForge Engine 的延续。仓库 ID 保持 `1400085574`。改名前核对旧远端、开放 PR、分支规则、发布历史和治理引用。改名后在原检出中执行 `git remote set-url origin https://github.com/styayur/Ergondesu.git`，核对 `git ls-remote origin HEAD` 和 PR #111，勿重新占用旧名。主仓和治理清单都以原 ID 对账。历史签名、来源证明和历史文档仍指向构建当时的身份。新标签发布只接受上述 ID、完整新仓库名、main 祖先和匹配的标签提交。
+
+| 接口 | 迁移方式 |
+|---|---|
+| CLI | `cargo build -p ergondesu-cli` 同时生成 `ergondesu` 和 `codeforge`。新发行归档只提供新命令。原自动化可先用旧名构建或在已核验二进制上配置本机别名。 |
+| MCP | `cargo build -p ergondesu-mcp` 同时生成新旧入口，服务名 `ergondesu-mcp`。原有工具名、JSON-RPC、错误代码与两种握手保留。 |
+| 配置和授权 | 继续读取 `.codeforge.toml`、`.codeforge/policy.toml` 和原宿主策略路径。授权变量统一使用 `ERGONDESU_` 或 `CODEFORGE_` 加 `ALLOW_WRITE`、`ALLOW_EXECUTE`、`ALLOW_PUBLISH`、`ALLOW_PROGRAMS`、`GRANT_WORKSPACES`、`POLICY_FILE`。两套授权变量混用时拒绝环境及文件授权。工作区和程序列表用逗号分隔。不要省略范围。 |
+| 数据 | 保留 `.codeforge/`、历史时间戳、哈希和 CF_*。只在信任原始记录和工作区时撤销。旧无完整性值的历史仅供查阅。新撤销保留原字节为 `.revoked`，失败回滚保留 `.aborted`。 |
+| 桌面 | 窗口和 NSIS 卸载展示使用 Ergondesu。为原位升级保留 `dev.codeforge.engine`、原进程名和生成安装键的 Tauri productName。旧名仍可能出现在安装向导、MSI、DEB 与快捷方式。升级前备份用户数据。卸载默认保留数据，彻底清理由所有者在核对备份、实际数据路径与审计保留义务后另行执行。 |
+| Rust | `ergondesu-sdk` 提供 Engine、protocol、plugin、policy、dependencies、semantic。保留内部 crate 及旧库导入。进程内扩展与宿主同权限。 |
+
+### MCP 与语义查询
+
+```json
+{"mcpServers":{"ergondesu":{"command":"C:/tools/ergondesu-mcp.exe","args":[]}}}
+```
+
+默认不启动语义服务。宿主单独设置 `ERGONDESU_RUST_ANALYZER` 为可信 rust-analyzer 路径，或 `ERGONDESU_NODE` 和 `ERGONDESU_TS_SERVER` 为可信 Node 与 typescript-language-server 的 cli.mjs 绝对路径。限制 Execute 的程序为对应可执行文件绝对路径，限定工作区。语言服务可读取项目外依赖、执行工具链或写缓存，仅对受信工程授权。每次会话限时 30 秒。Rust 不索引标准库、不运行构建脚本和过程宏。TypeScript 禁用快速语法服务和自动类型下载。
+
+对 `symbol_lookup`、`dependency_trace`、`impact_analyze` 在原参数上附加 `"semantic":{"path":"src/lib.rs","line":1,"character":7}`。坐标从零开始，列按 UTF-16 计。指定位置应匹配查询名、起点或目标。仅 `data.semantic` 返回单位置的语言服务定义、引用与引用文件到唯一声明文件的边。原图保留原层级。每类最多 256 个工作区位置，源文件最大 1 MiB。缺工具、无本地定义、超时和工具失败显式降级为 unavailable。拒绝执行返回策略错误。结果不证明全项目覆盖。宿主可在同一连接提供 `_meta["io.modelcontextprotocol/related-task"].taskId`，或沿用 `_meta.request_id`。冲突或缺失时不跨请求关联。
+
+### 事务恢复
+
+仅在停止所有写入者并核验遗留锁（见下文）后检查 `.codeforge/history/`。备份原件，核对可信来源和每个文件的前后摘要，再授予此工作区 Write，运行 `ergondesu recover . --transaction UUID`。它将指定的 `.pending` 或 `.undoing` 恢复到变更前状态，遇第三种内容即拒绝，新申请的写操作也会拒绝未解决的中断。重复执行不会重写已回滚的文件。单文件替换可能改变文件身份、ACL 或扩展属性，无法消除外部写入者最后一次检查后的竞态。摘要不能抵御可重写所有记录的攻击者。
 
 本页描述尚待合并的源码。正式下载仍见 [v1.1.1](https://github.com/styayur/codeforge-engine/releases/tag/v1.1.1) 和 [rc.5](https://github.com/styayur/codeforge-engine/releases/tag/v2.0.0-rc.5)。版本字段沿用 rc.5，内部测试包另加 dev 编号，均不能用作 Stable 发行证据。
 

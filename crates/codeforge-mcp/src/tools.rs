@@ -186,11 +186,42 @@ impl McpServer {
         let mut redactor =
             codeforge_protocol::redaction::CredentialRedactor::from_arguments(arguments);
         match result {
-            Ok((mut data, capability, mut warnings, truncated, mut evidence)) => {
+            Ok((mut data, mut capability, mut warnings, mut truncated, mut evidence)) => {
                 check_cancelled()?;
+                if matches!(
+                    name,
+                    "symbol_lookup" | "dependency_trace" | "impact_analyze"
+                ) && let Some(position) = arguments.get("semantic")
+                {
+                    let semantic = self
+                        .semantic_query(
+                            name,
+                            arguments,
+                            position,
+                            read_token.clone().unwrap_or_default(),
+                        )
+                        .await?;
+                    check_cancelled()?;
+                    if semantic["level"] == "semantic" {
+                        truncated |= semantic["resolution"]["omitted"] != 0;
+                        capability.limits.push("Only data.semantic is language-server evidence. Its position is independent of graph traversal limits.".into());
+                    } else {
+                        warnings.push(Warning {
+                            code: "CF_SEMANTIC_UNAVAILABLE".into(),
+                            message: "No semantic result. Original analysis retained.".into(),
+                        });
+                    }
+                    data["semantic"] = semantic;
+                }
                 // Exported artifact bytes are already projected before their hashes are computed.
                 if name != "evidence_export" && name != "evidence_retention" {
                     redactor.value(&mut data);
+                }
+                if let Some(semantic) = data.get("semantic") {
+                    evidence.push(EvidenceItem::hashed(
+                        "semantic_query",
+                        hash_bytes(semantic.to_string().as_bytes()),
+                    ));
                 }
                 if matches!(name, "verification_plan" | "verification_run") {
                     let hash = hash_bytes(
@@ -534,6 +565,123 @@ impl McpServer {
         ))
     }
 
+    async fn semantic_query(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        position: &Value,
+        cancel: codeforge_protocol::CancellationToken,
+    ) -> Result<Value, ToolError> {
+        use codeforge_core::semantic::{LanguageServer, PositionQuery, SemanticProvider};
+        use codeforge_verification::{VerificationError, VerificationFailure};
+        let root = root_arg(arguments)?;
+        self.policy.require(&root, PermissionLevel::Analyze, None)?;
+        let mut query: PositionQuery = serde_json::from_value(position.clone()).map_err(|_| {
+            ToolError::invalid_input(
+                "CF_INVALID_INPUT",
+                "expected semantic path, line and character",
+            )
+        })?;
+        let path = relative_selector(query.path.to_str().unwrap_or_default())?;
+        query.path = PathBuf::from(&path);
+        let file =
+            codeforge_protocol::path::WorkspacePath::bind(&root, &query.path).map_err(|_| {
+                ToolError::denied(
+                    "CF_PATH_ESCAPE",
+                    "semantic source must resolve inside workspace",
+                )
+            })?;
+        let bound = match tool {
+            "dependency_trace" => {
+                arguments["from"]["path"] == path
+                    || arguments["from"]["module"]
+                        .as_str()
+                        .is_some_and(|m| path.starts_with(&format!("{m}/")))
+            }
+            "impact_analyze" => arguments["targets"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|t| t["path"] == path)),
+            _ => {
+                let languages = languages_arg(arguments)?;
+                let language = query
+                    .path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .and_then(Language::from_extension);
+                let source = std::fs::File::open(file.absolute())
+                    .and_then(|f| {
+                        use std::io::Read;
+                        let mut text = String::new();
+                        f.take(1024 * 1024).read_to_string(&mut text)?;
+                        Ok(text)
+                    })
+                    .map_err(|_| {
+                        ToolError::invalid_input("CF_INVALID_INPUT", "unreadable semantic source")
+                    })?;
+                let name = string_arg(arguments, "name")?;
+                (languages.is_empty() || language.is_some_and(|l| languages.contains(&l)))
+                    && source.lines().nth(query.line as usize).is_some_and(|line| {
+                        line.match_indices(&name).any(|(i, _)| {
+                            let start = line[..i].encode_utf16().count();
+                            (start..start + name.encode_utf16().count())
+                                .contains(&(query.character as usize))
+                        })
+                    })
+            }
+        };
+        if !bound {
+            return Err(ToolError::invalid_input(
+                "CF_ANALYSIS_INVALID_QUERY",
+                "semantic position does not match selector",
+            ));
+        }
+        let unavailable =
+            |reason: &str| json!({"level":"unavailable","position":query,"reason":reason});
+        let Some(server) = LanguageServer::configured(&query.path) else {
+            return Ok(unavailable("unsupported language or missing host provider"));
+        };
+        match server
+            .resolve(&root, &query, self.policy.authorization().clone(), cancel)
+            .await
+        {
+            Ok(resolution) => {
+                let mut dependencies = BTreeSet::new();
+                // Do not invent edges from an ambiguous definition set.
+                if let [definition] = resolution.definitions.as_slice() {
+                    for location in &resolution.references {
+                        if location.path != definition.path {
+                            dependencies.insert((&location.path, &definition.path));
+                        }
+                    }
+                }
+                let edges:Vec<_>=dependencies.iter().map(|(from,to)|json!({"from":from,"to":to,"kind":"symbol_reference","provenance":"semantic"})).collect();
+                Ok(
+                    json!({"level":"semantic","position":query,"resolution":resolution,"edges":edges,
+                    "coverage":"One position, workspace definitions and references only. Aliases follow the server. Rust excludes sysroot, build scripts and procedural macros. References indicate potential impact, not a complete call graph."}),
+                )
+            }
+            Err(error) => match error.failure() {
+                Some(VerificationFailure::Denied { code, message }) => {
+                    Err(ToolError::denied(code, message))
+                }
+                Some(VerificationFailure::Cancelled { .. }) => Err(ToolError::new(
+                    "CF_CANCELLED",
+                    ErrorKind::Cancelled,
+                    "semantic analysis cancelled",
+                )),
+                None => Ok(unavailable(match error {
+                    VerificationError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        "provider timeout"
+                    }
+                    VerificationError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        "no workspace definition"
+                    }
+                    _ => "provider failed or source changed",
+                })),
+            },
+        }
+    }
+
     async fn symbol_lookup(
         &self,
         arguments: &Value,
@@ -785,7 +933,7 @@ impl McpServer {
                     "targets must carry repository-relative paths",
                 ));
             };
-            changed.push(PathBuf::from(path.replace('\\', "/")));
+            changed.push(PathBuf::from(relative_selector(path)?));
         }
         let graph = SourceGraph::build(&root, 8192).map_err(core_error)?;
         let report = graph.impact(changed, depth);
@@ -1020,7 +1168,13 @@ impl McpServer {
                     "no diagnostic matches the selector",
                 )
             })?;
-        let index = fix_index.min(diagnostic.fixes.len().saturating_sub(1));
+        if fix_index >= diagnostic.fixes.len() {
+            return Err(ToolError::invalid_input(
+                "CF_CHANGE_NOT_APPLICABLE",
+                "fix_index does not identify a fix",
+            ));
+        }
+        let index = fix_index;
         let preview = engine
             .preview_fix(&diagnostic.id, index)
             .map_err(core_error)?
@@ -1049,6 +1203,7 @@ impl McpServer {
             .read()
             .map(|map| {
                 map.get(&preview_id)
+                    .filter(|stored| stored.created.elapsed() < PREVIEW_TTL)
                     .map(|s| (s.preview.clone(), s.root.clone()))
             })
             .ok()

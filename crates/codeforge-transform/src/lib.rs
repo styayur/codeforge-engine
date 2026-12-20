@@ -140,32 +140,8 @@ impl TransactionManager {
             let after = apply_edits(path.absolute(), &before, &edits)?;
             let before_hash = hash_text(&before);
             let after_hash = hash_text(&after);
-            let diff = TextDiff::from_lines(&before, &after);
-            let mut additions = 0usize;
-            let mut deletions = 0usize;
-            for change in diff.iter_all_changes() {
-                match change.tag() {
-                    ChangeTag::Insert => additions += 1,
-                    ChangeTag::Delete => deletions += 1,
-                    ChangeTag::Equal => {}
-                }
-            }
             let relative_path = relative_form(&path);
-            let unified_diff = diff
-                .unified_diff()
-                .header(
-                    &format!("a/{}", relative_path.to_string_lossy().replace('\\', "/")),
-                    &format!("b/{}", relative_path.to_string_lossy().replace('\\', "/")),
-                )
-                .to_string();
-            file_patches.push(FilePatch {
-                file: relative_path.clone(),
-                before_hash: before_hash.clone(),
-                after_hash: after_hash.clone(),
-                additions,
-                deletions,
-                unified_diff,
-            });
+            file_patches.push(file_patch(&relative_path, &before, &after));
             prepared_files.push(PreparedFile {
                 path: path.absolute().to_owned(),
                 relative_path,
@@ -236,6 +212,32 @@ impl TransactionManager {
             }
         }
 
+        // PreparedChange is public. Never trust a caller-modified diff,
+        // replacement, path list, or rollback image, even with force enabled.
+        let patches: Vec<_> = prepared
+            .files
+            .iter()
+            .map(|f| file_patch(&f.relative_path, &f.before, &f.after))
+            .collect();
+        if patches != prepared.patch.files
+            || prepared.patch.additions != patches.iter().map(|p| p.additions).sum::<usize>()
+            || prepared.patch.deletions != patches.iter().map(|p| p.deletions).sum::<usize>()
+            || prepared
+                .files
+                .iter()
+                .zip(&patches)
+                .any(|(f, p)| f.after_hash != p.after_hash || f.before_hash != p.before_hash)
+            || targets
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != targets.len()
+        {
+            return Err(TransformError::CorruptTransaction(
+                prepared.patch.id.clone(),
+            ));
+        }
+        self.ensure_no_pending()?;
         let mut transaction = StoredTransactionRecord {
             id: Uuid::new_v4().to_string(),
             created_at: Timestamp::now(),
@@ -262,7 +264,8 @@ impl TransactionManager {
             // CN-02: history is a side effect too; skip the write entirely.
             return Err(TransformError::from(crate::TransformFailure::Cancelled(0)));
         }
-        self.write_history(&transaction)?;
+        let pending = self.history_path(&transaction.id).with_extension("pending");
+        self.stage_record(&transaction, &pending)?;
         let mut written = Vec::<PathBuf>::new();
         for (file, target) in prepared.files.iter().zip(targets) {
             if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
@@ -274,9 +277,9 @@ impl TransactionManager {
                     written.len(),
                 )));
             }
-            if let Err(error) = fs::write(target.absolute(), &file.after) {
+            if let Err(error) = self.replace(&target, &file.before_hash, &file.after) {
                 self.rollback(&transaction.id, prepared, &written);
-                return Err(error.into());
+                return Err(error);
             }
             written.push(target.absolute().to_path_buf());
         }
@@ -286,7 +289,49 @@ impl TransactionManager {
                 written.len(),
             )));
         }
+        for file in &prepared.files {
+            if !self.matches_file(&file.path, &file.after_hash) {
+                self.rollback(&transaction.id, prepared, &written);
+                return Err(TransformError::StalePreview(file.relative_path.clone()));
+            }
+        }
+        let history = self.history_path(&transaction.id);
+        if let Err(error) = fs::rename(&pending, &history) {
+            self.rollback(&transaction.id, prepared, &written);
+            return Err(error.into());
+        }
         Ok(transaction)
+    }
+
+    fn matches_file(&self, path: &Path, expected: &str) -> bool {
+        codeforge_workspace::artifact::reject_links(&self.workspace_root, path).is_ok()
+            && fs::read_to_string(path).is_ok_and(|current| hash_text(&current) == expected)
+    }
+
+    fn replace(
+        &self,
+        target: &WorkspacePath,
+        expected: &str,
+        content: &str,
+    ) -> Result<(), TransformError> {
+        let path = target.absolute();
+        codeforge_workspace::artifact::reject_links(&self.workspace_root, path)?;
+        let permissions = fs::metadata(path)?.permissions();
+        if permissions.readonly() {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+        }
+        let mut staged = tempfile::NamedTempFile::new_in(
+            path.parent()
+                .ok_or_else(|| TransformError::OutsideWorkspace(path.into()))?,
+        )?;
+        staged.write_all(content.as_bytes())?;
+        staged.as_file().set_permissions(permissions)?;
+        staged.as_file().sync_all()?;
+        if !self.matches_file(path, expected) {
+            return Err(TransformError::StalePreview(relative_form(target)));
+        }
+        staged.persist(path).map_err(|error| error.error)?;
+        Ok(())
     }
 
     fn rollback(&self, transaction_id: &str, prepared: &PreparedChange, written: &[PathBuf]) {
@@ -300,13 +345,92 @@ impl TransactionManager {
             };
             // Only roll back files still carrying our written content; never
             // clobber a concurrent edit made after our write.
-            if fs::read_to_string(written_path)
-                .is_ok_and(|current| hash_text(&current) == original.after_hash)
+            if let Ok(target) = self.resolve_and_validate(&original.relative_path)
+                && target.absolute() == written_path
             {
-                let _ = fs::write(written_path, &original.before);
+                let _ = self.replace(&target, &original.after_hash, &original.before);
             }
         }
-        let _ = fs::remove_file(self.history_path(transaction_id));
+        if prepared
+            .files
+            .iter()
+            .all(|f| self.matches_file(&f.path, &f.before_hash))
+        {
+            let pending = self.history_path(transaction_id).with_extension("pending");
+            let _ = fs::rename(&pending, pending.with_extension("aborted"));
+        }
+    }
+
+    fn ensure_no_pending(&self) -> Result<(), TransformError> {
+        let dir = self.history_dir();
+        codeforge_workspace::artifact::reject_links(&self.workspace_root, &dir)?;
+        if dir.try_exists()? {
+            for item in fs::read_dir(dir)? {
+                let path = item?.path();
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext == "pending" || ext == "undoing")
+                {
+                    return Err(std::io::Error::other(format!(
+                        "incomplete transaction requires recovery: {}",
+                        path.display()
+                    ))
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resume an interrupted undo, or roll an interrupted apply back to the
+    /// recorded preimage. Only explicitly selected, hash-bound files are touched.
+    pub fn recover(&self, id: &str) -> Result<(), TransformError> {
+        if !valid_transaction_id(id) {
+            return Err(TransformError::CorruptTransaction(id.into()));
+        }
+        let _lock = acquire_lock(&self.root)?;
+        let path = self.history_path(id);
+        let pending = path.with_extension("pending");
+        let undoing = path.with_extension("undoing");
+        for file in [&pending, &undoing] {
+            codeforge_workspace::artifact::reject_links(&self.workspace_root, file)?;
+        }
+        let (source, finish) = match (pending.try_exists()?, undoing.try_exists()?) {
+            (true, false) => (pending, path.with_extension("aborted")),
+            (false, true) => (undoing, path.with_extension("revoked")),
+            (false, false)
+                if path.with_extension("aborted").try_exists()?
+                    || path.with_extension("revoked").try_exists()? =>
+            {
+                return Ok(());
+            }
+            _ => return Err(TransformError::TransactionNotFound(id.to_owned())),
+        };
+        let record: StoredTransactionRecord = serde_json::from_slice(&fs::read(&source)?)?;
+        if record.id != id
+            || record.integrity.is_none()
+            || finish.try_exists()?
+            || path.try_exists()?
+        {
+            return Err(TransformError::CorruptTransaction(id.into()));
+        }
+        self.verify_integrity(&record)?;
+        let mut restore = Vec::new();
+        for file in &record.files {
+            let target = self.resolve_and_validate(&file.path)?;
+            if self.matches_file(target.absolute(), &file.before_hash) {
+                continue;
+            }
+            if !self.matches_file(target.absolute(), &file.after_hash) {
+                return Err(TransformError::UndoConflict(file.path.clone()));
+            }
+            restore.push((target, file));
+        }
+        for (target, file) in restore {
+            self.replace(&target, &file.after_hash, &file.before)?;
+        }
+        fs::rename(source, finish)?;
+        Ok(())
     }
 
     pub fn undo(&self, id: &str) -> Result<codeforge_protocol::TransactionRecord, TransformError> {
@@ -317,6 +441,7 @@ impl TransactionManager {
         transaction_id: &str,
     ) -> Result<StoredTransactionRecord, TransformError> {
         let _lock = acquire_lock(&self.root)?;
+        self.ensure_no_pending()?;
         let transaction = self.load_history(transaction_id)?;
         let mut targets = Vec::<(WorkspacePath, TransactionFile)>::new();
         for file in &transaction.files {
@@ -331,21 +456,28 @@ impl TransactionManager {
             }
             targets.push((path, file.clone()));
         }
-        let mut restored = Vec::<PathBuf>::new();
-        for (path, file) in &targets {
-            let target = path.absolute();
-            if let Err(error) = fs::write(target, &file.before) {
-                for (target_path, target_file) in targets.iter().rev() {
-                    let target_path = target_path.absolute();
-                    if restored.contains(&target_path.to_path_buf()) {
-                        let _ = fs::write(target_path, &target_file.after);
-                    }
-                }
-                return Err(error.into());
-            }
-            restored.push(target.to_path_buf());
+        let history = self.history_path(transaction_id);
+        let undoing = history.with_extension("undoing");
+        let revoked = history.with_extension("revoked");
+        if revoked.try_exists()? {
+            return Err(TransformError::CorruptTransaction(transaction_id.into()));
         }
-        fs::remove_file(self.history_path(transaction_id))?;
+        fs::rename(&history, &undoing)?;
+        for (index, (target, file)) in targets.iter().enumerate() {
+            if let Err(error) = self.replace(target, &file.after_hash, &file.before) {
+                for (changed, prior) in targets[..index].iter().rev() {
+                    let _ = self.replace(changed, &prior.before_hash, &prior.after);
+                }
+                if targets
+                    .iter()
+                    .all(|(path, f)| self.matches_file(path.absolute(), &f.after_hash))
+                {
+                    fs::rename(&undoing, &history)?;
+                }
+                return Err(error);
+            }
+        }
+        fs::rename(undoing, revoked)?;
         Ok(transaction)
     }
 
@@ -358,6 +490,7 @@ impl TransactionManager {
     }
     pub fn verified_history(&self) -> Result<Vec<StoredTransactionRecord>, TransformError> {
         let directory = self.history_dir();
+        codeforge_workspace::artifact::reject_links(&self.workspace_root, &directory)?;
         if !directory.exists() {
             return Ok(Vec::new());
         }
@@ -367,6 +500,7 @@ impl TransactionManager {
             if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
+            codeforge_workspace::artifact::reject_links(&self.workspace_root, &entry.path())?;
             match serde_json::from_str::<StoredTransactionRecord>(&fs::read_to_string(
                 entry.path(),
             )?) {
@@ -419,13 +553,25 @@ impl TransactionManager {
         })
     }
 
+    #[cfg(test)]
     fn write_history(&self, transaction: &StoredTransactionRecord) -> Result<(), TransformError> {
+        self.stage_record(transaction, &self.history_path(&transaction.id))
+    }
+
+    fn stage_record(
+        &self,
+        transaction: &StoredTransactionRecord,
+        path: &Path,
+    ) -> Result<(), TransformError> {
+        codeforge_workspace::artifact::reject_links(&self.workspace_root, path)?;
+        if path.try_exists()? {
+            return Err(TransformError::CorruptTransaction(transaction.id.clone()));
+        }
         fs::create_dir_all(self.history_dir())?;
-        let path = self.history_path(&transaction.id);
         let temporary = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(transaction)?;
         {
-            let mut file = fs::File::create(&temporary)?;
+            let mut file = fs::File::create_new(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
@@ -437,7 +583,7 @@ impl TransactionManager {
             let _ = fs::remove_file(&temporary);
             return Err(TransformError::CorruptTransaction(transaction.id.clone()));
         }
-        fs::rename(&temporary, &path)?;
+        fs::rename(&temporary, path)?;
         #[cfg(unix)]
         if let Some(parent) = path.parent()
             && let Ok(directory) = fs::File::open(parent)
@@ -457,6 +603,7 @@ impl TransactionManager {
             ));
         }
         let path = self.history_path(transaction_id);
+        codeforge_workspace::artifact::reject_links(&self.workspace_root, &path)?;
         if !path.exists() {
             return Err(TransformError::TransactionNotFound(
                 transaction_id.to_owned(),
@@ -469,12 +616,19 @@ impl TransactionManager {
             ));
         }
         self.verify_integrity(&record)?;
+        if record.integrity.is_none() {
+            return Err(TransformError::CorruptTransaction(record.id));
+        }
         Ok(record)
     }
 
     fn verify_integrity(&self, record: &StoredTransactionRecord) -> Result<(), TransformError> {
         if let Some(expected) = &record.integrity
-            && integrity_of(record)? != *expected
+            && (integrity_of(record)? != *expected
+                || record.files.iter().any(|file| {
+                    hash_text(&file.before) != file.before_hash
+                        || hash_text(&file.after) != file.after_hash
+                }))
         {
             return Err(TransformError::CorruptTransaction(record.id.clone()));
         }
@@ -535,6 +689,34 @@ fn apply_edits(path: &Path, source: &str, edits: &[TextEdit]) -> Result<String, 
     Ok(output)
 }
 
+fn file_patch(relative_path: &Path, before: &str, after: &str) -> FilePatch {
+    let diff = TextDiff::from_lines(before, after);
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Insert => additions += 1,
+            ChangeTag::Delete => deletions += 1,
+            ChangeTag::Equal => {}
+        }
+    }
+    let unified_diff = diff
+        .unified_diff()
+        .header(
+            &format!("a/{}", relative_path.to_string_lossy().replace('\\', "/")),
+            &format!("b/{}", relative_path.to_string_lossy().replace('\\', "/")),
+        )
+        .to_string();
+    FilePatch {
+        file: relative_path.to_owned(),
+        before_hash: hash_text(before),
+        after_hash: hash_text(after),
+        additions,
+        deletions,
+        unified_diff,
+    }
+}
+
 fn hash_text(source: &str) -> String {
     let digest = Sha256::digest(source.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -572,6 +754,147 @@ mod tests {
     use codeforge_protocol::{
         Confidence, DiagnosticCategory, FileEdit, Language, Severity, SourceRange,
     };
+
+    fn two_files(dir: &Path) -> (TransactionManager, PreparedChange) {
+        let manager = TransactionManager::new(dir).unwrap();
+        let mut edits = Vec::new();
+        for name in ["a.rs", "b.rs"] {
+            fs::write(dir.join(name), "old").unwrap();
+            edits.push(FileEdit {
+                file: name.into(),
+                edits: vec![TextEdit {
+                    range: SourceRange::from_offsets("old", 0, 3).unwrap(),
+                    replacement: "new".to_owned(),
+                    description: None,
+                }],
+            });
+        }
+        let change = manager
+            .preview(&[Transformation::new(
+                "test",
+                Language::Rust,
+                "update",
+                "fixture",
+                edits,
+            )])
+            .unwrap();
+        (manager, change)
+    }
+
+    #[test]
+    fn modified_preview_is_never_executed_even_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, mut change) = two_files(dir.path());
+        change.files[0].after = "unreviewed".into();
+        assert!(matches!(
+            manager.apply(
+                &change,
+                "bad",
+                VerificationResult::default(),
+                vec![],
+                ApplyOptions { force: true }
+            ),
+            Err(TransformError::CorruptTransaction(_))
+        ));
+        assert_eq!(fs::read_to_string(dir.path().join("a.rs")).unwrap(), "old");
+        assert!(manager.history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restart_recovery_refuses_foreign_changes_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, change) = two_files(dir.path());
+        let record = manager
+            .apply(
+                &change,
+                "fixture",
+                VerificationResult::default(),
+                vec![],
+                ApplyOptions { force: true },
+            )
+            .unwrap();
+        let path = manager.history_path(&record.id);
+        let bytes = fs::read(&path).unwrap();
+        fs::rename(&path, path.with_extension("pending")).unwrap();
+        let b = dir.path().join("b.rs");
+        fs::write(&b, "foreign").unwrap();
+        let restarted = TransactionManager::new(dir.path()).unwrap();
+        assert!(matches!(
+            restarted.recover(&record.id),
+            Err(TransformError::UndoConflict(_))
+        ));
+        assert_eq!(fs::read_to_string(&b).unwrap(), "foreign");
+        assert_eq!(fs::read_to_string(dir.path().join("a.rs")).unwrap(), "new");
+        fs::write(&b, "old").unwrap();
+        for _ in 0..2 {
+            restarted.recover(&record.id).unwrap();
+        }
+        assert_eq!(fs::read_to_string(dir.path().join("a.rs")).unwrap(), "old");
+        assert_eq!(fs::read(path.with_extension("aborted")).unwrap(), bytes);
+        let applied = manager
+            .apply(
+                &change,
+                "retry",
+                VerificationResult::default(),
+                vec![],
+                ApplyOptions { force: true },
+            )
+            .unwrap();
+        let active = manager.history_path(&applied.id);
+        let original = fs::read(&active).unwrap();
+        manager.undo(&applied.id).unwrap();
+        assert_eq!(
+            fs::read(active.with_extension("revoked")).unwrap(),
+            original
+        );
+        assert!(manager.history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn independent_process_cannot_enter_locked_workspace() {
+        const CHILD: &str = "ERGONDESU_LOCK_TEST_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let other = TransactionManager::new(root).unwrap();
+            assert!(acquire_lock(&other.root).is_err());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TransactionManager::new(dir.path()).unwrap();
+        let holder = acquire_lock(&manager.root).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::independent_process_cannot_enter_locked_workspace",
+            ])
+            .env(CHILD, dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed")
+        );
+        drop(holder);
+        assert!(acquire_lock(&manager.root).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_cannot_redirect_lock_or_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = dir.path().join(".codeforge");
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(elsewhere.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let manager = TransactionManager::new(dir.path()).unwrap();
+        assert!(acquire_lock(&manager.root).is_err());
+        assert!(manager.history().is_err());
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        fs::remove_dir(link).unwrap();
+    }
 
     const TIMESTAMP_HISTORY_JSON: &str = concat!(
         r#"{"id":"00000000-0000-4000-8000-000000000001","created_at":"2026-12-16T12:34:56.123456789Z","title":"timestamp fixture","#,

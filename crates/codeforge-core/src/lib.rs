@@ -10,6 +10,7 @@ pub mod dependencies;
 pub mod external;
 pub mod policy;
 mod sandbox;
+pub mod semantic;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -475,6 +476,7 @@ impl CodeForgeEngine {
         force: bool,
         cancellation: Option<codeforge_protocol::CancellationToken>,
     ) -> Result<codeforge_protocol::TransactionRecord, CoreError> {
+        self.require_write()?;
         let verification = verify_prepared_syntax(preview)?;
         Ok(TransactionManager::new(&self.root)?
             .apply_with_cancellation(
@@ -488,7 +490,23 @@ impl CodeForgeEngine {
             .into())
     }
 
+    fn require_write(&self) -> Result<(), CoreError> {
+        policy::PolicyEngine::with_authorization(self.authorization.clone())
+            .require(&self.root, PermissionLevel::Write, None)
+            .map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, error.to_string())
+            })?;
+        Ok(())
+    }
+
+    pub fn recover_transaction(&self, id: &str) -> Result<(), CoreError> {
+        self.require_write()?;
+        TransactionManager::new(&self.root)?.recover(id)?;
+        Ok(())
+    }
+
     pub fn undo(&self, transaction_id: &str) -> Result<(), CoreError> {
+        self.require_write()?;
         TransactionManager::new(&self.root)?.undo(transaction_id)?;
         Ok(())
     }

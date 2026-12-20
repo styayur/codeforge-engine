@@ -37,7 +37,7 @@ fn title_for(name: &str) -> &'static str {
         "verification_run" => "Verification run",
         "evidence_export" => "Evidence export",
         "evidence_retention" => "Evidence retention",
-        _ => "CodeForge tool",
+        _ => "Ergondesu tool",
     }
 }
 
@@ -49,6 +49,12 @@ fn schema(properties: Value, required: &[&str]) -> Value {
         "required": required,
         "properties": properties,
     })
+}
+
+fn semantic_property() -> Value {
+    json!({"type":"object","description":"Optional definition and references at a single source position (zero-based UTF-16). Starts a host-configured language server with Execute permission. Separate from the default graph.",
+        "properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":0},"character":{"type":"integer","minimum":0}},
+        "required":["path","line","character"],"additionalProperties":false})
 }
 
 fn root_property() -> Value {
@@ -156,9 +162,10 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "symbol_lookup",
             description: "Find definitions by literal name match. Provenance is heuristic (syntax extraction); an empty result does not prove the symbol is absent.",
-            annotations: read_only.clone(),
+            annotations: json!({"readOnlyHint":false}),
             input_schema: schema(
                 json!({
+                    "semantic": semantic_property(),
                     "root": root_property(),
                     "name": { "type": "string" },
                     "exact": { "type": "boolean" },
@@ -171,9 +178,10 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "dependency_trace",
             description: "Trace dependency edges. Import edges come from resolved import declarations and name a workspace file only when exactly one candidate matches; a manifest edge names a declared package, never a file. Specifiers matching nothing or several files are reported as unresolved or ambiguous with a reason, never guessed. Name-match call edges are heuristic and belong to impact_analyze, not here.",
-            annotations: read_only.clone(),
+            annotations: json!({"readOnlyHint":false}),
             input_schema: schema(
                 json!({
+                    "semantic": semantic_property(),
                     "root": root_property(),
                     "from": { "type": "object", "description": "Selector: { path } for one repository-relative file, or { module } for a directory prefix. A symbol name is not a dependency selector." },
                     "direction": { "type": "string", "enum": ["outbound", "inbound", "both"] },
@@ -191,9 +199,10 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "impact_analyze",
             description: "Reverse reachability over name-based symbol edges. Results are heuristic and never replace the verification gate.",
-            annotations: read_only.clone(),
+            annotations: json!({"readOnlyHint":false}),
             input_schema: schema(
                 json!({
+                    "semantic": semantic_property(),
                     "root": root_property(),
                     "targets": { "type": "array", "items": { "type": "object" } },
                     "depth": { "type": "integer", "minimum": 0, "maximum": 32 },

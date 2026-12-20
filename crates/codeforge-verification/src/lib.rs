@@ -551,93 +551,8 @@ impl VerificationPipeline {
         &self,
         spec: ScopedCommandSpec,
     ) -> Result<ProcessResult, VerificationError> {
-        if spec.cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
-            return Err(VerificationError::from(
-                crate::VerificationFailure::Cancelled { label: spec.label },
-            ));
-        }
-        // ADR-0014 decisions 1 and 2: an unbound spec is refused instead of run
-        // unchecked, and the working directory has to be inside the root that the
-        // grant is about. Both sides are resolved first because on Windows
-        // `canonicalize` yields a verbatim spelling while callers usually hold the
-        // plain one; comparing the two would report an inside directory as escaping.
-        let root = spec
-            .policy_root
-            .as_ref()
-            .ok_or_else(|| VerificationError::from(crate::VerificationFailure::Denied {
-                code: "CF_POLICY_ROOT_MISSING".to_owned(),
-                message: format!(
-                    "no workspace root was declared for {}; refusing to spawn against no policy root",
-                    spec.label
-                ),
-            }))?;
-        let root = root.canonicalize().map_err(|source| {
-            VerificationError::from(crate::VerificationFailure::Denied {
-                code: "CF_POLICY_ROOT_MISSING".to_owned(),
-                message: format!(
-                    "policy root {} cannot be resolved: {source}",
-                    root.display()
-                ),
-            })
-        })?;
-        let cwd = spec.cwd.canonicalize().map_err(|source| {
-            VerificationError::from(crate::VerificationFailure::Denied {
-                code: "CF_PATH_ESCAPE".to_owned(),
-                message: format!(
-                    "working directory {} cannot be resolved: {source}",
-                    spec.cwd.display()
-                ),
-            })
-        })?;
-        if !codeforge_protocol::path::path_within(&root, &cwd) {
-            return Err(VerificationError::from(
-                crate::VerificationFailure::Denied {
-                    code: "CF_PATH_ESCAPE".to_owned(),
-                    message: format!(
-                        "working directory {} is outside the policy root {}",
-                        spec.cwd.display(),
-                        root.display()
-                    ),
-                },
-            ));
-        }
-        let engine = match &spec.authorization {
-            Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
-            None => PolicyEngine::new(),
-        };
-        if let Err(denied) = engine.require_with_repository(
-            &root,
-            spec.policy_level,
-            Some(&spec.program),
-            spec.repository_policy.as_ref(),
-        ) {
-            return Err(VerificationError::from(
-                crate::VerificationFailure::Denied {
-                    code: denied.code.to_owned(),
-                    message: denied.message,
-                },
-            ));
-        }
         let started = Instant::now();
-        let mut command = Command::new(&spec.program);
-        command
-            .args(&spec.args)
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        command.env_clear();
-        for (key, value) in &spec.env {
-            command.env(key, value);
-        }
-
-        let mut child = command.spawn().map_err(|source| VerificationError::Start {
-            program: spec.program.clone(),
-            source,
-        })?;
+        let (mut child, tree) = spawn_scoped(&spec, false)?;
         let stdout = child.stdout.take().ok_or_else(|| {
             VerificationError::Io(std::io::Error::other("child stdout was not captured"))
         })?;
@@ -660,11 +575,8 @@ impl VerificationPipeline {
             biased;
             r = tokio::time::timeout(spec.timeout, execution) => r,
             () = poll_cancellation(cancellation.as_ref()) => {
-                // Same termination path as a timeout: kill the whole tree, then
-                // reap within a grace window so the child cannot linger.
-                if let Some(pid) = child.id() {
-                    let _ = kill_tree(pid);
-                }
+                // Also close descendants holding inherited pipes after parent exit.
+                drop(tree);
                 let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
                 return Err(VerificationError::from(VerificationFailure::Cancelled { label }));
             }
@@ -675,13 +587,8 @@ impl VerificationPipeline {
                 (Some(status), stdout, stderr, false, out_cut || err_cut)
             }
             Err(_) => {
-                // Terminate the whole tree, not just the direct child. The
-                // direct child is the root of a process group on unix; on
-                // Windows taskkill /T walks the child tree. Never accept
-                // incomplete output as verification.
-                if let Some(pid) = child.id() {
-                    let _ = kill_tree(pid);
-                }
+                // Also close descendants holding inherited pipes after parent exit.
+                drop(tree);
                 let status = tokio::time::timeout(Duration::from_secs(1), child.wait())
                     .await
                     .ok()
@@ -738,38 +645,199 @@ async fn poll_cancellation(token: Option<&CancellationToken>) {
     }
 }
 
-// Cleanup for a child this pipeline already spawned, on the cancel/timeout path.
-// It stays a raw spawn rather than going through `run_scoped_command` on purpose:
-// ADR-0014 decision 5 keeps process-group termination and `PATH` resolution out
-// of the policy engine, and routing the cleanup through policy would let a
-// refusal leave the child running — defeating the cancellation guarantee. The
-// program is fixed (`taskkill`, a Windows system tool) and the pid comes from
-// our own child, so neither is attacker-chosen.
-#[cfg(windows)]
-fn kill_tree(pid: u32) -> std::io::Result<()> {
-    let output = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(
-            "taskkill failed to terminate the process tree",
-        ))
-    }
+#[cfg(unix)]
+pub struct ProcessTree(libc::pid_t);
+
+#[cfg(unix)]
+pub fn bind_tree(child: &tokio::process::Child) -> std::io::Result<ProcessTree> {
+    Ok(ProcessTree(
+        child
+            .id()
+            .ok_or_else(|| std::io::Error::other("child already exited"))?
+            .try_into()
+            .map_err(std::io::Error::other)?,
+    ))
 }
 
 #[cfg(unix)]
-fn kill_tree(pid: u32) -> std::io::Result<()> {
-    let result = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // SAFETY: the spawned child leads its own process group, even
+        // when it exits first and a descendant keeps the pipe open.
+        unsafe {
+            libc::killpg(self.0, libc::SIGKILL);
+        }
     }
+}
+
+#[cfg(windows)]
+pub type ProcessTree = std::os::windows::io::OwnedHandle;
+
+#[cfg(windows)]
+pub fn bind_tree(child: &tokio::process::Child) -> std::io::Result<ProcessTree> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::System::JobObjects::*;
+    let child = child
+        .raw_handle()
+        .ok_or_else(|| std::io::Error::other("child already exited"))?;
+    // SAFETY: a new unnamed job transfers ownership exactly once. Its
+    // lifetime covers the exchange, including all error and timeout paths.
+    unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = ProcessTree::from_raw_handle(handle);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+            || AssignProcessToJobObject(handle, child) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
+fn spawn_scoped(
+    spec: &ScopedCommandSpec,
+    interactive: bool,
+) -> Result<(tokio::process::Child, ProcessTree), VerificationError> {
+    if spec.cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return Err(VerificationError::from(
+            crate::VerificationFailure::Cancelled {
+                label: spec.label.clone(),
+            },
+        ));
+    }
+    // ADR-0014 decisions 1 and 2: an unbound spec is refused instead of run
+    // unchecked, and the working directory has to be inside the root that the
+    // grant is about. Both sides are resolved first because on Windows
+    // `canonicalize` yields a verbatim spelling while callers usually hold the
+    // plain one; comparing the two would report an inside directory as escaping.
+    let root = spec.policy_root.as_ref().ok_or_else(|| {
+        VerificationError::from(crate::VerificationFailure::Denied {
+            code: "CF_POLICY_ROOT_MISSING".to_owned(),
+            message: format!(
+                "no workspace root was declared for {}; refusing to spawn against no policy root",
+                spec.label
+            ),
+        })
+    })?;
+    let root = root.canonicalize().map_err(|source| {
+        VerificationError::from(crate::VerificationFailure::Denied {
+            code: "CF_POLICY_ROOT_MISSING".to_owned(),
+            message: format!(
+                "policy root {} cannot be resolved: {source}",
+                root.display()
+            ),
+        })
+    })?;
+    let cwd = spec.cwd.canonicalize().map_err(|source| {
+        VerificationError::from(crate::VerificationFailure::Denied {
+            code: "CF_PATH_ESCAPE".to_owned(),
+            message: format!(
+                "working directory {} cannot be resolved: {source}",
+                spec.cwd.display()
+            ),
+        })
+    })?;
+    if !codeforge_protocol::path::path_within(&root, &cwd) {
+        return Err(VerificationError::from(
+            crate::VerificationFailure::Denied {
+                code: "CF_PATH_ESCAPE".to_owned(),
+                message: format!(
+                    "working directory {} is outside the policy root {}",
+                    spec.cwd.display(),
+                    root.display()
+                ),
+            },
+        ));
+    }
+    let engine = match &spec.authorization {
+        Some(authorization) => PolicyEngine::with_authorization(authorization.clone()),
+        None => PolicyEngine::new(),
+    };
+    if let Err(denied) = engine.require_with_repository(
+        &root,
+        spec.policy_level,
+        Some(&spec.program),
+        spec.repository_policy.as_ref(),
+    ) {
+        return Err(VerificationError::from(
+            crate::VerificationFailure::Denied {
+                code: denied.code.to_owned(),
+                message: denied.message,
+            },
+        ));
+    }
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .current_dir(&cwd)
+        .stdin(if interactive {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(if interactive {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    command.env_clear();
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+
+    let child = command.spawn().map_err(|source| VerificationError::Start {
+        program: spec.program.clone(),
+        source,
+    })?;
+    let tree = bind_tree(&child)?;
+    Ok((child, tree))
+}
+
+/// One request/response session. The same grants, environment, cwd checks and
+/// process ownership apply to interactive language tools and verification.
+pub async fn run_stdio_session<T, F, Fut>(
+    mut spec: ScopedCommandSpec,
+    exchange: F,
+) -> Result<T, VerificationError>
+where
+    F: FnOnce(tokio::process::ChildStdin, tokio::process::ChildStdout) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    spec.policy_level = PermissionLevel::Execute;
+    let (mut child, tree) = spawn_scoped(&spec, true)?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing stdout"))?;
+    let result = tokio::select! {
+        biased;
+        ()=poll_cancellation(spec.cancellation.as_ref())=>Err(VerificationFailure::Cancelled{label:spec.label}.into()),
+        result=tokio::time::timeout(spec.timeout,exchange(stdin,stdout))=> match result{
+            Ok(result)=>result.map_err(VerificationError::Io),
+            Err(_)=>Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+        }
+    };
+    drop(tree);
+    let _ = child.kill().await;
+    result
 }
 
 fn summarize_process(

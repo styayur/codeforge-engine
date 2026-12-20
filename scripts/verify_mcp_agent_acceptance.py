@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible MCP stdio acceptance harness for CodeForge Genesis (G1).
 
-This script drives the built `codeforge-mcp` server over newline-delimited
+This script drives the built `ergondesu-mcp` server over newline-delimited
 JSON-RPC 2.0 on stdio and mechanically exercises the SERVER side of the G1
 end-to-end acceptance conditions in docs/genesis/ROADMAP.md section "G1 端到端
 验收":
@@ -65,12 +65,12 @@ Offline: standard library only, no network, no third-party deps.
 
 Usage
 -----
-  python scripts/verify_mcp_agent_acceptance.py [path/to/codeforge-mcp[.exe]]
+  python scripts/verify_mcp_agent_acceptance.py [path/to/ergondesu-mcp[.exe]]
 
 Resolution order for the binary when no argument is given:
   1. $CODEFORGE_MCP_BIN
   2. target/debug and target/release (with .exe on Windows)
-  3. `cargo build -p codeforge-mcp --offline` then retry steps above
+  3. `cargo build -p ergondesu-mcp --offline` then retry steps above
 """
 
 import hashlib
@@ -187,7 +187,7 @@ def resolve_binary(argv):
             return candidate
         raise SystemExit("explicit binary not found: %s" % candidate)
     env = os.environ.get("CODEFORGE_MCP_BIN")
-    names = ["codeforge-mcp.exe"] if IS_WINDOWS else ["codeforge-mcp"]
+    names = ["ergondesu-mcp.exe"] if IS_WINDOWS else ["ergondesu-mcp"]
 
     def probe():
         for profile in ("debug", "release"):
@@ -200,19 +200,19 @@ def resolve_binary(argv):
     found = probe() or (os.path.isfile(env) and env)
     if found:
         return found
-    log("binary not built; running `cargo build -p codeforge-mcp --offline` ...")
+    log("binary not built; running `cargo build -p ergondesu-mcp --offline` ...")
     subprocess.run(
-        ["cargo", "build", "-p", "codeforge-mcp", "--offline"], cwd=REPO_ROOT, check=True
+        ["cargo", "build", "-p", "ergondesu-mcp", "--offline"], cwd=REPO_ROOT, check=True
     )
     found = probe() or (env or "")
     if not os.path.isfile(found):
-        raise SystemExit("could not locate the built codeforge-mcp binary")
+        raise SystemExit("could not locate the built ergondesu-mcp binary")
     return found
 
 
 def make_workspace():
     """A tiny read-only sample repo: two Rust files with a shared symbol."""
-    root = tempfile.mkdtemp(prefix="codeforge-mcp-accept-")
+    root = tempfile.mkdtemp(prefix="ergondesu-mcp-accept-")
     src = os.path.join(root, "src")
     os.makedirs(src)
     write(os.path.join(src, "lib.rs"), "pub fn helper() -> i32 {\n    1\n}\n")
@@ -283,7 +283,7 @@ def make_evidence_workspace():
     scoped to this directory alone and the directory carries no policy file, so
     nothing here can be authorized by repository content (ADR-0006 decision 1).
     """
-    root = tempfile.mkdtemp(prefix="codeforge-mcp-evidence-")
+    root = tempfile.mkdtemp(prefix="ergondesu-mcp-evidence-")
     write(os.path.join(root, "a.py"), "x = 1\n")
     if IS_WINDOWS:
         program = "ping"

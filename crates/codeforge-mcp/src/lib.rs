@@ -22,12 +22,57 @@ use crate::tools::McpServer;
 /// Legacy handshake response. Modern requests negotiate independently.
 pub const MODERN_VERSION: &str = "2026-07-28";
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
-pub const SERVER_NAME: &str = "codeforge-mcp";
+pub const SERVER_NAME: &str = "ergondesu-mcp";
 
 /// Cancellations remembered for a request that has not registered its token yet.
 const MAX_CANCEL_TOMBSTONES: usize = 128;
 
 pub use jsonrpc::{run_stdio, run_stream};
+
+// Related-task metadata is a correlation hint within one stdio session, never
+// authorization. Conflicting or malformed hints get a fresh, unlinked ID.
+fn correlation_key(meta: &Value) -> String {
+    let fresh = || uuid::Uuid::new_v4().to_string();
+    let valid = |v: &Value| {
+        v.as_str()
+            .filter(|s| {
+                !s.trim().is_empty()
+                    && s.len() <= 256
+                    && !s.chars().any(char::is_control)
+                    && codeforge_protocol::redaction::CredentialRedactor::default().text(s) == *s
+            })
+            .map(str::to_owned)
+    };
+    let legacy = meta.get("request_id");
+    if let Some(task) = meta.get("io.modelcontextprotocol/related-task") {
+        let Some(id) = valid(&task["taskId"]) else {
+            return fresh();
+        };
+        if legacy.is_some_and(|raw| valid(raw).as_ref() != Some(&id)) {
+            return fresh();
+        }
+        return format!(
+            "mcp-task-{}",
+            codeforge_workspace::hash_bytes(id.as_bytes())
+        );
+    }
+    legacy
+        .and_then(valid)
+        .filter(|id| !id.starts_with("mcp-task-"))
+        .unwrap_or_else(fresh)
+}
+
+#[test]
+fn correlation_is_session_local_and_ambiguous_hints_do_not_join() {
+    let task = json!({"io.modelcontextprotocol/related-task":{"taskId":"a"}});
+    let key = correlation_key(&task);
+    assert_eq!(key, correlation_key(&task));
+    assert_ne!(key, correlation_key(&json!({"request_id":key})));
+    assert_ne!(key, correlation_key(&json!({"request_id":"a"})));
+    let mixed = json!({"io.modelcontextprotocol/related-task":{"taskId":"a"},"request_id":"b"});
+    assert_ne!(correlation_key(&mixed), correlation_key(&mixed));
+    assert_ne!(correlation_key(&json!({})), correlation_key(&json!({})));
+}
 
 pub struct Server {
     tools: McpServer,
@@ -227,18 +272,7 @@ impl Server {
         } else {
             false
         };
-        let request_id = params
-            .get("_meta")
-            .and_then(|meta| meta.get("request_id"))
-            .and_then(Value::as_str)
-            .filter(|value| {
-                !value.is_empty()
-                    && value.len() <= 256
-                    && codeforge_protocol::redaction::CredentialRedactor::default().text(value)
-                        == *value
-            })
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let request_id = correlation_key(&params["_meta"]);
 
         let token = self.register(&id);
         let started = std::time::Instant::now();

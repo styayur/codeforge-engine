@@ -12,14 +12,14 @@
   "app": {
     "windows": [
       {
-        "title": "CodeForge Engine",
+        "title": "Ergondesu",
         "width": 1480,
         "height": 920,
         "minWidth": 1080,
         "minHeight": 680,
         "resizable": true,
         "fullscreen": false,
-        "theme": "Dark"
+        "theme": "Light"
       }
     ],
     "security": {
@@ -30,8 +30,13 @@
     "active": true,
     "targets": "all",
     "category": "DeveloperTool",
-    "shortDescription": "Verification-driven code transformation runtime",
-    "longDescription": "CodeForge Engine is a local-first workspace for multi-language review, structural transformation, verification, and benchmarking.",
+    "windows": {
+      "nsis": {
+        "installerHooks": "ergondesu.nsh"
+      }
+    },
+    "shortDescription": "Ergondesu — Agent Engineering Infrastructure",
+    "longDescription": "Ergondesu is a local-first workspace for multi-language review, structural transformation, verification, and benchmarking.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

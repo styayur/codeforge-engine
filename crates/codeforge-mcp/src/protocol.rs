@@ -12,7 +12,7 @@ const LOG: &str = "io.modelcontextprotocol/logLevel";
 const SUPPORTED: [&str; 2] = [MODERN_VERSION, PROTOCOL_VERSION];
 
 pub fn identity() -> Value {
-    json!({"name":SERVER_NAME, "title":"CodeForge MCP", "version":env!("CARGO_PKG_VERSION")})
+    json!({"name":SERVER_NAME, "title":"Ergondesu MCP", "version":env!("CARGO_PKG_VERSION")})
 }
 
 pub fn discover(id: Value) -> Value {

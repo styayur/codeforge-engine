@@ -44,7 +44,29 @@ fn apply_history_and_undo_round_trip() {
             .contains("values.len() == 0")
     );
 
-    let apply = run(&[
+    let authorized = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_codeforge"))
+            .args(arguments)
+            .env("ERGONDESU_ALLOW_WRITE", "1")
+            .env("ERGONDESU_GRANT_WORKSPACES", &root)
+            .output()
+            .expect("run authorized CLI")
+    };
+    let denied = run(&[
+        "apply",
+        &root,
+        "--rule",
+        "RS-PERFORMANCE-001",
+        "--file",
+        "fixable.rs",
+        "--apply",
+        "--allow-unsafe",
+        "--json",
+    ]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("CF_POLICY"));
+    assert!(!workspace.path().join(".codeforge").exists());
+    let apply = authorized(&[
         "apply",
         &root,
         "--rule",
@@ -81,7 +103,7 @@ fn apply_history_and_undo_round_trip() {
     let records: serde_json::Value = serde_json::from_str(&stdout(&history)).expect("history json");
     assert_eq!(records[0]["id"], transaction_id);
 
-    let undo = run(&["undo", &root, "--transaction", &transaction_id, "--json"]);
+    let undo = authorized(&["undo", &root, "--transaction", &transaction_id, "--json"]);
     assert!(
         undo.status.success(),
         "{}",

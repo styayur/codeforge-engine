@@ -2233,7 +2233,7 @@ pub fn diagnostics_to_sarif(diagnostics: &[Diagnostic]) -> SarifLog {
         runs: vec![SarifRun {
             tool: SarifTool {
                 driver: SarifDriver {
-                    name: "CodeForge Engine".to_owned(),
+                    name: "Ergondesu".to_owned(),
                     semantic_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                     rules: rules.into_values().collect(),
                 },

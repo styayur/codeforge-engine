@@ -1,13 +1,15 @@
-# CodeForge Engine
+# Ergondesu — Agent Engineering Infrastructure
 
 [Genesis 联合开发版的接口、迁移与验收边界](docs/genesis/INTEGRATION.md)
 
-在本地检查仓库、预览修改，并记录各项验证结果。命令行和桌面应用共用 Rust 核心，内置分析可离线运行。
+Ergondesu 由 CodeForge Engine 演进而来，为 Agent 提供本地项目分析、授权变更、验证和可审计的事务记录。内置分析可离线运行。
 
-[下载 v1.1.1](https://github.com/styayur/codeforge-engine/releases/tag/v1.1.1) · [使用指南](docs/README.md) · [English](README.md)
+Genesis 源码版可用 `cargo build --locked -p ergondesu-cli -p ergondesu-mcp` 构建。运行 `ergondesu scan .` 或将 MCP 客户端指向 `ergondesu-mcp` 的绝对路径。Rust SDK 位于 `crates/ergondesu-sdk`。语义工具需另行配置并授权执行。Windows 开发包未验证签名。
 
-[![CI](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/styayur/codeforge-engine/actions/workflows/ci.yml)
-[![Security](https://github.com/styayur/codeforge-engine/actions/workflows/security.yml/badge.svg)](https://github.com/styayur/codeforge-engine/actions/workflows/security.yml)
+[下载 v1.1.1](https://github.com/styayur/Ergondesu/releases/tag/v1.1.1) · [Genesis rc.5 预发行](https://github.com/styayur/Ergondesu/releases/tag/v2.0.0-rc.5) · [使用指南](docs/README.md) · [English](README.md)
+
+[![CI](https://github.com/styayur/Ergondesu/actions/workflows/ci.yml/badge.svg)](https://github.com/styayur/Ergondesu/actions/workflows/ci.yml)
+[![Security](https://github.com/styayur/Ergondesu/actions/workflows/security.yml/badge.svg)](https://github.com/styayur/Ergondesu/actions/workflows/security.yml)
 
 **Alpha 阶段。** 独立安装、升级和长期使用仍需验证。示例适用于 v1.1.1，默认分支可能包含尚未发布的功能。
 

@@ -43,13 +43,13 @@ class Inventory(unittest.TestCase):
                 assets.parse_checksums(self.manifest)
 
     def test_stable_requires_both_windows_installers(self):
-        for name in ("codeforge-cli-v2.0.0-x86_64-pc-windows-msvc.zip",
-                     "codeforge-mcp-v2.0.0-x86_64-pc-windows-msvc.zip",
-                     "CodeForge.Engine_2.0.0_x64-setup.exe"):
+        for name in ("ergondesu-cli-v2.0.0-x86_64-pc-windows-msvc.zip",
+                     "ergondesu-mcp-v2.0.0-x86_64-pc-windows-msvc.zip",
+                     "ergondesu_2.0.0_x64-setup.exe"):
             (self.root / name).touch()
         with self.assertRaises(SystemExit):
             assets.validate_prerelease(self.root, "v2.0.0", "windows")
-        (self.root / "CodeForge.Engine_2.0.0_x64_en-US.msi").touch()
+        (self.root / "ergondesu_2.0.0_x64_en-US.msi").touch()
         assets.validate_prerelease(self.root, "v2.0.0", "windows")
 
 

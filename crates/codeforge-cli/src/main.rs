@@ -40,9 +40,9 @@ macro_rules! display_line {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "codeforge",
+    name = env!("CARGO_BIN_NAME"),
     version,
-    about = "Local-first, verification-driven code transformation runtime"
+    about = "Ergondesu — Agent Engineering Infrastructure"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -65,6 +65,8 @@ enum Command {
     Apply(ApplyArgs),
     /// Undo a recorded transaction when the workspace still matches its after-state.
     Undo(UndoArgs),
+    /// Resume an interrupted undo or restore an interrupted apply by transaction ID.
+    Recover(UndoArgs),
     /// List persisted transactions that can be reviewed or undone.
     History(HistoryArgs),
     /// Generate a performance candidate, verify it in a sandbox, and benchmark it.
@@ -455,6 +457,17 @@ async fn main() -> ExitCode {
         Command::Refactor(args) => refactor(args, cancellation.clone()).await,
         Command::Apply(args) => apply(args, cancellation.clone()).await,
         Command::Undo(args) => undo(args).await,
+        Command::Recover(args) => {
+            open(&args.path)?.recover_transaction(&args.transaction)?;
+            if args.json {
+                print_json(
+                    &serde_json::json!({"transaction_id":args.transaction,"recovered":true}),
+                )?;
+            } else {
+                display_line!("Recovered transaction {}.", args.transaction);
+            }
+            Ok(())
+        }
         Command::History(args) => history(args).await,
         Command::Optimize(args) => optimize(args, cancellation.clone()).await,
         Command::Verify(args) => verify(args, cancellation.clone()).await,
