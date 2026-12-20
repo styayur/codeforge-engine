@@ -1,0 +1,7 @@
+{
+  "manifest_version": 1,
+  "id": "todo-markers",
+  "name": "TODO and FIXME marker diagnostics",
+  "capabilities": ["diagnostics"],
+  "description": "Example third-party adapter built outside the CodeForge workspace; speaks adapter protocol v1 over stdio."
+}
