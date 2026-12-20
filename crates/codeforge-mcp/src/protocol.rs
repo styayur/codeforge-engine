@@ -106,6 +106,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_inspection_is_not_reported_as_a_success_or_reused() {
+        let server = Server::new();
+        let dir = tempfile::tempdir().unwrap();
+        server
+            .handle(Request {
+                id: None,
+                method: "notifications/cancelled".into(),
+                params: Some(json!({"requestId":1})),
+            })
+            .await;
+        let args = json!({"name":"project_inspect","arguments":{"root":dir.path()}});
+        let cancelled = send(&server, "tools/call", args.clone()).await;
+        assert_eq!(
+            cancelled["result"]["structuredContent"]["error"]["code"],
+            "CF_CANCELLED"
+        );
+        assert_eq!(cancelled["result"]["isError"], true);
+        let next = send(&server, "tools/call", args).await;
+        assert_eq!(next["result"]["structuredContent"]["ok"], true);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
     async fn discovery_is_optional_and_never_grants_or_pins_a_version() {
         let server = Server::new();
         let list = send(&server, "tools/list", json!({})).await;

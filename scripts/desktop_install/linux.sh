@@ -101,10 +101,12 @@ download "$from_tag"
 if [ -n "${4:-}" ]; then
   mkdir -p "$work/$to_tag"
   for ext in deb AppImage; do
-    files=("$4/$ext/"*_amd64."$ext")
+    files=("$4/${ext,,}/"*_amd64."$ext")
     [ "${#files[@]}" = 1 ] && [ -f "${files[0]}" ] || exit 1
-    cp "${files[0]}" "$work/$to_tag/"
-    step --arg name "$(basename "${files[0]}")" --arg sha "$(sha256sum "${files[0]}" | cut -d' ' -f1)" \
+    name=$(basename "${files[0]}")
+    name=${name// /.}
+    cp "${files[0]}" "$work/$to_tag/$name"
+    step --arg name "$name" --arg sha "$(sha256sum "${files[0]}" | cut -d' ' -f1)" \
       '{step:"internal_build",asset:$name,sha256:$sha}'
   done
 else

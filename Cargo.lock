@@ -594,8 +594,6 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

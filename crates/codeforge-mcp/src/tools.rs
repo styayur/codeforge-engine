@@ -137,6 +137,30 @@ impl McpServer {
         cancellation: Option<codeforge_protocol::CancellationToken>,
         request_id: Option<&str>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
+        // Pure reads have no commit point. Observe cancellation before starting
+        // and discard their results if it arrives during a synchronous scan.
+        // Never turn an already committed write or audit entry into a cancellation.
+        let read_token = match name {
+            "project_inspect" | "project_map" | "code_search" | "symbol_lookup"
+            | "dependency_trace" | "impact_analyze" | "diagnostics_run" => cancellation.clone(),
+            _ => None,
+        };
+        let check_cancelled = || {
+            if read_token
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return Err(ToolError {
+                    code: "CF_CANCELLED".to_owned(),
+                    kind: ErrorKind::Cancelled,
+                    message: "Read request was cancelled".to_owned(),
+                    retryable: true,
+                    details: None,
+                });
+            }
+            Ok(())
+        };
+        check_cancelled()?;
         let result = match name {
             "project_inspect" => self.project_inspect(arguments).await,
             "project_map" => self.project_map(arguments).await,
@@ -163,6 +187,7 @@ impl McpServer {
             codeforge_protocol::redaction::CredentialRedactor::from_arguments(arguments);
         match result {
             Ok((mut data, capability, mut warnings, truncated, mut evidence)) => {
+                check_cancelled()?;
                 // Exported artifact bytes are already projected before their hashes are computed.
                 if name != "evidence_export" && name != "evidence_retention" {
                     redactor.value(&mut data);
