@@ -9,6 +9,9 @@ publish.workspace = true
 description.workspace = true
 repository.workspace = true
 
+[lib]
+name = "codeforge_cli"
+
 [[bin]]
 name = "codeforge"
 path = "src/main.rs"

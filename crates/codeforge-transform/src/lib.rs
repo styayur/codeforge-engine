@@ -316,7 +316,8 @@ impl TransactionManager {
     ) -> Result<(), TransformError> {
         let path = target.absolute();
         codeforge_workspace::artifact::reject_links(&self.workspace_root, path)?;
-        let permissions = fs::metadata(path)?.permissions();
+        let original = fs::metadata(path)?;
+        let permissions = original.permissions();
         if permissions.readonly() {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
         }
@@ -324,6 +325,22 @@ impl TransactionManager {
             path.parent()
                 .ok_or_else(|| TransformError::OutsideWorkspace(path.into()))?,
         )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let replacement = staged.as_file().metadata()?;
+            if original.uid() != replacement.uid()
+                || original.gid() != replacement.gid()
+                || original.nlink() != 1
+                || original.mode() & 0o6000 != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cannot safely preserve ownership, links or special mode bits",
+                )
+                .into());
+            }
+        }
         staged.write_all(content.as_bytes())?;
         staged.as_file().set_permissions(permissions)?;
         staged.as_file().sync_all()?;
@@ -392,24 +409,30 @@ impl TransactionManager {
         let path = self.history_path(id);
         let pending = path.with_extension("pending");
         let undoing = path.with_extension("undoing");
-        for file in [&pending, &undoing] {
+        let aborted = path.with_extension("aborted");
+        let revoked = path.with_extension("revoked");
+        for file in [&path, &pending, &undoing, &aborted, &revoked] {
             codeforge_workspace::artifact::reject_links(&self.workspace_root, file)?;
         }
-        let (source, finish) = match (pending.try_exists()?, undoing.try_exists()?) {
-            (true, false) => (pending, path.with_extension("aborted")),
-            (false, true) => (undoing, path.with_extension("revoked")),
-            (false, false)
-                if path.with_extension("aborted").try_exists()?
-                    || path.with_extension("revoked").try_exists()? =>
-            {
-                return Ok(());
+        let (source, finish) = match (
+            pending.try_exists()?,
+            undoing.try_exists()?,
+            aborted.try_exists()?,
+            revoked.try_exists()?,
+        ) {
+            (true, false, false, false) => (pending, Some(aborted)),
+            (false, true, false, false) => (undoing, Some(revoked)),
+            (false, false, true, false) => (aborted, None),
+            (false, false, false, true) => (revoked, None),
+            (false, false, false, false) => {
+                return Err(TransformError::TransactionNotFound(id.to_owned()));
             }
-            _ => return Err(TransformError::TransactionNotFound(id.to_owned())),
+            _ => return Err(TransformError::CorruptTransaction(id.into())),
         };
         let record: StoredTransactionRecord = serde_json::from_slice(&fs::read(&source)?)?;
         if record.id != id
             || record.integrity.is_none()
-            || finish.try_exists()?
+            || record.files.is_empty()
             || path.try_exists()?
         {
             return Err(TransformError::CorruptTransaction(id.into()));
@@ -421,7 +444,7 @@ impl TransactionManager {
             if self.matches_file(target.absolute(), &file.before_hash) {
                 continue;
             }
-            if !self.matches_file(target.absolute(), &file.after_hash) {
+            if finish.is_none() || !self.matches_file(target.absolute(), &file.after_hash) {
                 return Err(TransformError::UndoConflict(file.path.clone()));
             }
             restore.push((target, file));
@@ -429,7 +452,15 @@ impl TransactionManager {
         for (target, file) in restore {
             self.replace(&target, &file.after_hash, &file.before)?;
         }
-        fs::rename(source, finish)?;
+        if let Some(finish) = finish {
+            for file in &record.files {
+                let target = self.resolve_and_validate(&file.path)?;
+                if !self.matches_file(target.absolute(), &file.before_hash) {
+                    return Err(TransformError::UndoConflict(file.path.clone()));
+                }
+            }
+            fs::rename(source, finish)?;
+        }
         Ok(())
     }
 
@@ -443,6 +474,10 @@ impl TransactionManager {
         let _lock = acquire_lock(&self.root)?;
         self.ensure_no_pending()?;
         let transaction = self.load_history(transaction_id)?;
+        // Legacy records remain readable, but cannot authorize file replacement.
+        if transaction.integrity.is_none() {
+            return Err(TransformError::CorruptTransaction(transaction.id));
+        }
         let mut targets = Vec::<(WorkspacePath, TransactionFile)>::new();
         for file in &transaction.files {
             // The write target comes from `.codeforge/history/*.json`, which is
@@ -616,9 +651,6 @@ impl TransactionManager {
             ));
         }
         self.verify_integrity(&record)?;
-        if record.integrity.is_none() {
-            return Err(TransformError::CorruptTransaction(record.id));
-        }
         Ok(record)
     }
 
@@ -831,6 +863,13 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(dir.path().join("a.rs")).unwrap(), "old");
         assert_eq!(fs::read(path.with_extension("aborted")).unwrap(), bytes);
+        fs::write(path.with_extension("aborted"), b"").unwrap();
+        assert!(restarted.recover(&record.id).is_err());
+        fs::write(path.with_extension("aborted"), &bytes).unwrap();
+        fs::write(&b, "new").unwrap();
+        assert!(restarted.recover(&record.id).is_err());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "new");
+        fs::write(&b, "old").unwrap();
         let applied = manager
             .apply(
                 &change,
@@ -1041,6 +1080,10 @@ mod tests {
         let later_bytes = fs::read(&later_path).expect("stored legacy bytes");
         let loaded = manager.load_history(&earlier.id).expect("legacy");
         assert!(loaded.integrity.is_none());
+        assert!(matches!(
+            manager.undo(&earlier.id),
+            Err(TransformError::CorruptTransaction(_))
+        ));
         assert_eq!(loaded.created_at, earlier.created_at);
         assert_eq!(
             serde_json::to_string(&loaded).expect("loaded legacy json"),

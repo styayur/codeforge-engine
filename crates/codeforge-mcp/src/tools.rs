@@ -621,11 +621,15 @@ impl McpServer {
                 let name = string_arg(arguments, "name")?;
                 (languages.is_empty() || language.is_some_and(|l| languages.contains(&l)))
                     && source.lines().nth(query.line as usize).is_some_and(|line| {
-                        line.match_indices(&name).any(|(i, _)| {
-                            let start = line[..i].encode_utf16().count();
-                            (start..start + name.encode_utf16().count())
-                                .contains(&(query.character as usize))
-                        })
+                        let mut previous = 0;
+                        let mut units = 0;
+                        let width = name.encode_utf16().count();
+                        width > 0
+                            && line.match_indices(&name).any(|(i, _)| {
+                                units += line[previous..i].encode_utf16().count();
+                                previous = i;
+                                (units..units + width).contains(&(query.character as usize))
+                            })
                     })
             }
         };
@@ -654,7 +658,17 @@ impl McpServer {
                         }
                     }
                 }
-                let edges:Vec<_>=dependencies.iter().map(|(from,to)|json!({"from":from,"to":to,"kind":"symbol_reference","provenance":"semantic"})).collect();
+                let mut edges: Vec<_> = dependencies.iter().map(|(from,to)| {
+                    json!({"from":from,"to":to,"kind":"symbol_reference","provenance":"semantic"})
+                }).collect();
+                // A resolved use can point through a re-export even when the
+                // provider lists only the alias declaration as a reference.
+                if let [definition] = resolution.definitions.as_slice()
+                    && path != definition.path
+                    && !dependencies.contains(&(&path, &definition.path))
+                {
+                    edges.push(json!({"from":path,"to":definition.path,"kind":"definition","provenance":"semantic"}));
+                }
                 Ok(
                     json!({"level":"semantic","position":query,"resolution":resolution,"edges":edges,
                     "coverage":"One position, workspace definitions and references only. Aliases follow the server. Rust excludes sysroot, build scripts and procedural macros. References indicate potential impact, not a complete call graph."}),

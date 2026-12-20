@@ -272,7 +272,7 @@ impl Server {
         } else {
             false
         };
-        let request_id = correlation_key(&params["_meta"]);
+        let request_id = correlation_key(params.get("_meta").unwrap_or(&Value::Null));
 
         let token = self.register(&id);
         let started = std::time::Instant::now();
@@ -432,6 +432,23 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_calls_without_metadata_are_answered_with_distinct_ids() {
+        let server = Server::new();
+        let root = tempfile::tempdir().unwrap();
+        let mut keys = std::collections::HashSet::new();
+        for id in 1..=2 {
+            let result = server.tools_call(Request {
+                id: Some(json!(id)),
+                method: "tools/call".to_owned(),
+                params: Some(json!({"name":"project_inspect","arguments":{"root":root.path(),"include":["languages"]}})),
+            }, false).await;
+            assert_eq!(result["result"]["isError"], false);
+            let key = result["result"]["_meta"]["request_id"].as_str().unwrap();
+            assert!(keys.insert(key.to_owned()));
+        }
     }
 
     /// The legacy handshake still offers the rc.5 revision.
