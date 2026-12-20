@@ -168,6 +168,12 @@ fn diagnose(mode: &str) {
         writeln!(stdout, "{{}}").unwrap();
     }
     stdout.flush().unwrap();
+    if mode == "held_stdout" {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("hold-stdout")
+            .spawn()
+            .unwrap();
+    }
     if mode == "stall" {
         std::thread::sleep(Duration::from_secs(3));
         std::fs::write("adapter-late", "not stopped").unwrap();

@@ -1,7 +1,7 @@
 //! Opt-in, single-position LSP sessions. No server is chosen by the repository.
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use codeforge_protocol::CancellationToken;
@@ -12,8 +12,7 @@ use codeforge_verification::{
 use codeforge_workspace::hash_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use url::Url;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -121,7 +120,12 @@ impl SemanticProvider for LanguageServer {
             .with_cancellation(cancel)
             .timeout(Duration::from_secs(30))
             .env("CARGO_NET_OFFLINE", "true");
+        let start = Instant::now();
         run_stdio_session(spec, |input, output| {
+            tracing::debug!(
+                elapsed_ms = start.elapsed().as_millis(),
+                "semantic provider spawned"
+            );
             exchange(input, output, self.rust, &root, path, query)
         })
         .await
@@ -129,13 +133,14 @@ impl SemanticProvider for LanguageServer {
 }
 
 async fn exchange(
-    input: ChildStdin,
-    output: ChildStdout,
+    input: impl AsyncWrite + Unpin,
+    output: impl AsyncRead + Unpin,
     rust: bool,
     root: &Path,
     path: &Path,
     query: &PositionQuery,
 ) -> io::Result<Resolution> {
+    let start = Instant::now();
     let mut server = Session {
         input,
         output: BufReader::new(output),
@@ -166,7 +171,16 @@ async fn exchange(
     };
     let root_uri = uri(root)?.to_string();
     let options = if rust {
-        json!({"cargo":{"sysroot":null,"buildScripts":{"enable":false}},"procMacro":{"enable":false},"checkOnSave":false,"cachePriming":{"enable":false}})
+        // This session needs definitions and references, not diagnostics. Keep
+        // dependency metadata for cross-crate references, but don't let a
+        // metadata probe generate or update the project's lock file.
+        json!({
+            "cargo":{"sysroot":null,"buildScripts":{"enable":false},"metadataExtraArgs":["--locked"]},
+            "diagnostics":{"enable":false},
+            "procMacro":{"enable":false},
+            "checkOnSave":false,
+            "cachePriming":{"enable":false}
+        })
     } else {
         json!({"disableAutomaticTypingAcquisition":true,"tsserver":{"useSyntaxServer":"never"}})
     };
@@ -176,19 +190,46 @@ async fn exchange(
                 "initializationOptions":options,
                 "capabilities":{"experimental":{"serverStatusNotification":true},"textDocument":{"definition":{},"references":{}}}
             })).await?;
+    tracing::debug!(
+        elapsed_ms = start.elapsed().as_millis(),
+        "semantic provider initialized"
+    );
     server
         .send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}))
         .await?;
-    server.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":document,"version":1,"languageId":language,"text":source}}})).await?;
-    while rust && !server.ready {
-        server.next().await?;
+    // Opening a member before rust-analyzer has loaded its Cargo workspace
+    // can trigger an extra project discovery and metadata reload. Detached
+    // files still need didOpen to initiate discovery. Both paths share the
+    // same cancellation token and the original 30 s session deadline.
+    let cargo_workspace = rust
+        && tokio::fs::symlink_metadata(root.join("Cargo.toml"))
+            .await
+            .is_ok_and(|metadata| metadata.is_file());
+    if cargo_workspace {
+        server.wait_ready().await?;
     }
+    server.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":document,"version":1,"languageId":language,"text":source}}})).await?;
+    if rust && !cargo_workspace {
+        server.wait_ready().await?;
+    }
+    tracing::debug!(
+        elapsed_ms = start.elapsed().as_millis(),
+        "semantic document ready"
+    );
     let mut params = json!({"textDocument":{"uri":document},"position":{"line":query.line,"character":query.character}});
     let defs = server
         .call(2, "textDocument/definition", params.clone())
         .await?;
+    tracing::debug!(
+        elapsed_ms = start.elapsed().as_millis(),
+        "semantic definitions received"
+    );
     params["context"] = json!({"includeDeclaration":false});
     let refs = server.call(3, "textDocument/references", params).await?;
+    tracing::debug!(
+        elapsed_ms = start.elapsed().as_millis(),
+        "semantic references received"
+    );
     let mut omitted = 0;
     let definitions = locations(root, defs, &mut omitted)?;
     let references = locations(root, refs, &mut omitted)?;
@@ -263,13 +304,20 @@ fn locations(root: &Path, result: Value, omitted: &mut usize) -> io::Result<Vec<
     Ok(out)
 }
 
-struct Session {
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+struct Session<W, R> {
+    input: W,
+    output: BufReader<R>,
     ready: bool,
 }
 
-impl Session {
+impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Session<W, R> {
+    async fn wait_ready(&mut self) -> io::Result<()> {
+        while !self.ready {
+            self.next().await?;
+        }
+        Ok(())
+    }
+
     async fn send(&mut self, message: Value) -> io::Result<()> {
         let body = serde_json::to_vec(&message)?;
         self.input
@@ -278,7 +326,7 @@ impl Session {
         self.input.write_all(&body).await?;
         self.input.flush().await
     }
-    async fn next(&mut self) -> io::Result<Value> {
+    async fn read_message(&mut self) -> io::Result<Value> {
         let mut size = None;
         let mut header = Vec::new();
         loop {
@@ -311,6 +359,10 @@ impl Session {
         if msg["jsonrpc"] != "2.0" {
             return Err(invalid());
         }
+        Ok(msg)
+    }
+    async fn next(&mut self) -> io::Result<Value> {
+        let msg = self.read_message().await?;
         if msg["method"] == "experimental/serverStatus" {
             if msg["params"]["quiescent"] == true && msg["params"]["health"] == "error" {
                 return Err(invalid());
@@ -330,6 +382,88 @@ impl Session {
             if msg.get("method").is_none() && msg["id"] == id {
                 return msg.get_mut("result").map(Value::take).ok_or_else(invalid);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rust_queries_wait_for_workspace_discovery_without_disabling_dependencies() {
+        for manifest in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            if manifest {
+                std::fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
+            }
+            let file = root.join("lib.rs");
+            std::fs::write(&file, "fn test() {}").unwrap();
+            let query = PositionQuery {
+                path: "lib.rs".into(),
+                line: 0,
+                character: 3,
+            };
+            // Neither peer can finish a frame before the other starts
+            // reading. A premature didOpen or query cannot pass unnoticed.
+            let (client, provider) = tokio::io::duplex(1);
+            let (read, write) = tokio::io::split(client);
+            let (output, input) = tokio::io::split(provider);
+            let mut peer = Session {
+                input,
+                output: BufReader::new(output),
+                ready: false,
+            };
+            let serve = async {
+                let init = peer.read_message().await.unwrap();
+                let options = &init["params"]["initializationOptions"];
+                assert_eq!(options["diagnostics"]["enable"], false);
+                assert_eq!(options["cargo"]["metadataExtraArgs"], json!(["--locked"]));
+                assert_ne!(options["cargo"]["noDeps"], true);
+                assert_eq!(options["cargo"]["buildScripts"]["enable"], false);
+                assert_eq!(options["procMacro"]["enable"], false);
+                peer.send(json!({"jsonrpc":"2.0","id":init["id"],"result":{}}))
+                    .await
+                    .unwrap();
+                assert_eq!(peer.read_message().await.unwrap()["method"], "initialized");
+                if !manifest {
+                    assert_eq!(
+                        peer.read_message().await.unwrap()["method"],
+                        "textDocument/didOpen"
+                    );
+                }
+                for ready in [false, true] {
+                    peer.send(json!({"jsonrpc":"2.0","method":"experimental/serverStatus",
+                        "params":{"quiescent":ready,"health":"ok"}}))
+                        .await
+                        .unwrap();
+                }
+                if manifest {
+                    assert_eq!(
+                        peer.read_message().await.unwrap()["method"],
+                        "textDocument/didOpen"
+                    );
+                }
+                let request = peer.read_message().await.unwrap();
+                assert_eq!(request["method"], "textDocument/definition");
+                let result = json!([{"uri":request["params"]["textDocument"]["uri"],
+                    "range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}}}]);
+                peer.send(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+                    .await
+                    .unwrap();
+                let request = peer.read_message().await.unwrap();
+                assert_eq!(request["method"], "textDocument/references");
+                peer.send(json!({"jsonrpc":"2.0","id":request["id"],"result":[]}))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(exchange(write, read, true, &root, &file, &query), serve)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap().definitions[0].path, "lib.rs");
         }
     }
 }

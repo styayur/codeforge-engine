@@ -122,6 +122,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
+                    "start_operation":{"type":"boolean","description":"Set true once without operation_id. Returns a new operation_id. Preparations are memory-only until an authorized commit or verification."},
                     "include": json!({ "type": "array", "items": { "type": "string" }, "description": "Sections to include." }),
                     "max_files": { "type": "integer", "minimum": 1 },
                 }),
@@ -235,6 +237,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
+                    "start_operation":{"type":"boolean","description":"Set true once without operation_id. Returns a new operation_id. Preparations are memory-only until an authorized commit or verification."},
                     "source": preview_source_property(),
                     "max_diff_bytes": { "type": "integer", "minimum": 1 },
                 }),
@@ -248,6 +252,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
                     "preview_id": { "type": "string", "description": "Handle returned by change_preview; preferred over patch." },
                     "patch": {
                         "type": "string",
@@ -282,6 +287,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
+                    "start_operation":{"type":"boolean","description":"Set true once without operation_id. Returns a new operation_id. Preparations are memory-only until an authorized commit or verification."},
                     "full": { "type": "boolean" },
                 }),
                 &["root"],
@@ -289,11 +296,12 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "verification_run",
-            description: "Execute a verification plan under Execute permission. Child process trees are terminated on timeout; skipped/unavailable slots are never counted as passed.",
+            description: "Execute a verification plan under Execute permission. Explicit operation_id also requires Write for the execution receipt and plan_hash from this operation. Child process trees are terminated on timeout; skipped/unavailable slots are never counted as passed.",
             annotations: json!({ "openWorldHint": true }),
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
                     "full": { "type": "boolean" },
                     "timeout_ms": { "type": "integer", "minimum": 1 },
                     "plan_hash": { "type": "string", "description": "Opaque session-local identity from verification_plan, not a credential-bearing digest. Stable for the same workspace/checks while cached (64 entries, 30-minute idle TTL); restart, expiry or eviction requires a fresh plan. Mismatch refuses execution." },
@@ -309,6 +317,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "root": root_property(),
+                    "operation_id":{"type":"string","description":"Server-issued work item UUID. Pass unchanged on related calls. Grants no access. Use separately from host request_id or related-task hints."},
                     "format": { "type": "string", "enum": ["json", "sarif", "markdown"] },
                     "mode": { "type": "string", "enum": ["share"], "description": "Requires inline JSON and Read. Share only data.share_summary, not the MCP transcript. No file writes. Review before sharing." },
                     "expires_at": { "type": "string", "format": "date-time", "description": "Optional absolute UTC expiry for this path export only. Stored in an immutable manifest-digest-bound retention sidecar. No deletion grant is stored; unleased manifests retain artifacts indefinitely." },

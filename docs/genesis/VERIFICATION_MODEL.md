@@ -1,5 +1,7 @@
 # 验证模型（VERIFICATION_MODEL）
 
+2.0 的工作项绑定、隔离副本与重试见 [迁移指南](INTEGRATION.md)。旧会话与进程内接口保留原调用约定。验证分类各自独立。取消回执使用 cancelled，兼容接口仍可用 failed 和原因 cancelled 表达。下文缺口描述对应 G0 时点。
+
 > 状态：G0 设计提案。**所有“现状缺口”均为已验证的源码事实**，修复属 G1/G4 范围，本轮不改代码。
 > 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。
 > 相关：[SECURITY_MODEL.md](SECURITY_MODEL.md)、[EVIDENCE_MODEL.md](EVIDENCE_MODEL.md)、[AGENT_INTERFACE.md](AGENT_INTERFACE.md)。

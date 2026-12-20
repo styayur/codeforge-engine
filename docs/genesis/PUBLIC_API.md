@@ -1,5 +1,7 @@
 # Genesis 对主线 Rust 调用方的兼容说明
 
+2.0 的 `StoredTransactionRecord.evidence` 为可选字段，旧 JSON 和旧摘要按原格式读取。新建 Rust 结构体字面量需补齐该字段。ReviewCoverage 增加 external_runs 和 cache_hits。VerificationPipeline 的 run_with_evidence 返回逐槽采集信息。SDK 使用 [外部消费示例](../../crates/ergondesu-sdk/tests/consumer.rs) 所示的宿主授权方式。
+
 Ergondesu 的源码 SDK、兼容入口、语义查询、授权与撤销变化见[联合版迁移说明](INTEGRATION.md)。
 
 非时间接口的兼容基线为 8e4cc1c；本次时间迁移集成基线为 main `0bd1b37`，候选分支 `genesis/timestamp-migration`。原 plugin、scheduler、禁用的 AI 提供者及对应协议类型保留，清单发现不会启动插件。已发布的 Genesis rc.5 明确将公共时间类型改为 `codeforge_protocol::Timestamp`，不承诺 Chrono 全 API 源码兼容；已发布 v1.1.1 和 rc.4 资产不变。

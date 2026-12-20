@@ -1,5 +1,7 @@
 # 证据模型（EVIDENCE_MODEL）
 
+2.0 [显式工作项](INTEGRATION.md#跨调用工作项) 以 .codeforge/history 下的事务文件为提交事实。原文及备份可能包含完整私有源码，只用于可信的恢复和撤销。每次授权验证先保存 operations/<操作标识>/*.intent，再写入对应 *.run。执行清单绑定八个逐项记录及前序摘要。意图无回执显示 unconfirmed，禁止推断结果。连续记录缺失或内容损坏会拒绝对账。没有外部锚点时无法检测完整尾段被整体移除。历史宿主关联仍限定单会话。
+
 > 状态：§1–10 保留 G0 历史设计与当时源码事实；不表示当前实现仍有全部历史缺口。§11 记录独立 G4 持久保留增量，不宣称整个 G4 完成。
 > 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。
 > 相关：[VERIFICATION_MODEL.md](VERIFICATION_MODEL.md)、[SECURITY_MODEL.md](SECURITY_MODEL.md) §9/§10。

@@ -161,18 +161,19 @@ where
         };
         match frame {
             Frame::End => break,
-            Frame::Oversize => {
-                enqueue(
-                    &out_tx,
-                    error(
-                        Value::Null,
-                        -32600,
-                        "Frame exceeds the transport size limit",
-                        Some(serde_json::json!({ "max_bytes": MAX_FRAME_BYTES })),
-                    ),
-                )
-                .await
-            }
+            Frame::Oversize => control_reply(
+                &out_tx,
+                error(
+                    Value::Null,
+                    -32600,
+                    "Frame exceeds the transport size limit",
+                    Some(serde_json::json!({ "max_bytes": MAX_FRAME_BYTES })),
+                ),
+            )
+            .inspect_err(|_| {
+                tasks.abort_all();
+                writer_task.abort();
+            })?,
             Frame::Text(text) => match Request::parse(&text) {
                 Ok(None) => {}
                 Ok(Some(request)) if request.is_notification() => {
@@ -182,20 +183,25 @@ where
                     debug_assert!(response.is_none(), "notifications must not answer");
                 }
                 Ok(Some(request)) => {
-                    spawn_request(request, &handle, &out_tx, &permits, &queued, &mut tasks).await;
+                    spawn_request(request, &handle, &out_tx, &permits, &queued, &mut tasks)
+                        .inspect_err(|_| {
+                            tasks.abort_all();
+                            writer_task.abort();
+                        })?;
                 }
-                Err(failure) => {
-                    enqueue(
-                        &out_tx,
-                        error(
-                            failure.id.unwrap_or(Value::Null),
-                            failure.code,
-                            &failure.details,
-                            None,
-                        ),
-                    )
-                    .await
-                }
+                Err(failure) => control_reply(
+                    &out_tx,
+                    error(
+                        failure.id.unwrap_or(Value::Null),
+                        failure.code,
+                        &failure.details,
+                        None,
+                    ),
+                )
+                .inspect_err(|_| {
+                    tasks.abort_all();
+                    writer_task.abort();
+                })?,
             },
         }
     }
@@ -290,14 +296,15 @@ impl Drop for Queued {
     }
 }
 
-async fn spawn_request<F, Fut>(
+fn spawn_request<F, Fut>(
     request: Request,
     handle: &Arc<F>,
     out_tx: &mpsc::Sender<String>,
     permits: &Arc<Semaphore>,
     queued: &Arc<AtomicUsize>,
     tasks: &mut JoinSet<()>,
-) where
+) -> std::io::Result<()>
+where
     F: Fn(Request) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Option<Value>> + Send + 'static,
 {
@@ -305,7 +312,7 @@ async fn spawn_request<F, Fut>(
     if queued.load(Ordering::Acquire) >= MAX_QUEUED_REQUESTS {
         // Bounded intake: an overflowing client is told to back off instead of
         // growing the queue until the process runs out of memory.
-        enqueue(
+        return control_reply(
             out_tx,
             error(
                 id,
@@ -313,9 +320,7 @@ async fn spawn_request<F, Fut>(
                 "Server busy",
                 Some(serde_json::json!({ "max_queued": MAX_QUEUED_REQUESTS })),
             ),
-        )
-        .await;
-        return;
+        );
     }
     queued.fetch_add(1, Ordering::Release);
     let handle = Arc::clone(handle);
@@ -332,6 +337,19 @@ async fn spawn_request<F, Fut>(
             enqueue(&out, response).await;
         }
     });
+    Ok(())
+}
+
+// The reader must never await a blocked writer while processing a busy or
+// parse error. Bound control traffic too. If the peer cannot take another
+// reply, close the connection and cancel all in-flight tasks.
+fn control_reply(out: &mpsc::Sender<String>, response: Value) -> std::io::Result<()> {
+    out.try_send(response.to_string()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "MCP response queue saturated or closed",
+        )
+    })
 }
 
 async fn enqueue(out: &mpsc::Sender<String>, response: Value) {
@@ -593,6 +611,22 @@ mod tests {
         assert_eq!(served["id"], json!(12));
 
         harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_output_does_not_block_the_notification_reader() {
+        let (client, server) = tokio::io::duplex(32 * 1024);
+        let (mut rx, tx) = tokio::io::split(server);
+        let (_from_server, mut to_server) = tokio::io::split(client);
+        let task =
+            tokio::spawn(async move { run_stream(BufReader::new(&mut rx), tx, scripted).await });
+        // Deliberately withhold reading and fill the control queue.
+        to_server.write_all(&b"bad\n".repeat(1800)).await.unwrap();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     #[tokio::test]

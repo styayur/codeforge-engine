@@ -156,7 +156,20 @@ package_binary() { dpkg -L "$1" | grep -E '^/usr/bin/' | head -n1; }
 [[ "$from_tag" =~ ^v[0-9][0-9A-Za-z.-]+$ && "$to_tag" =~ ^v[0-9][0-9A-Za-z.-]+$ ]]
 [[ "$from_tag" != "$to_tag" ]] || { echo "upgrade requires distinct tags" >&2; exit 1; }
 download "$from_tag"
-if [ -n "${4:-}" ]; then
+if [[ ${4:-} == --readback ]]; then
+  [[ $# == 5 && $to_tag == "$RELEASE_TAG" && $to_tag == v2.0.0 ]] || exit 1
+  # The release job already normalized the DEB. Never repack the read-back.
+  env -u GH_TOKEN python3 "$repo/scripts/verify_release_native.py" "$5"
+  mkdir "$work/$to_tag"
+  for ext in deb AppImage; do
+    name="ergondesu_${to_tag#v}_amd64.$ext"
+    cp "$5/$name" "$work/$to_tag/$name"
+    cmp "$5/$name" "$work/$to_tag/$name"
+    sha=$(sha256sum "$work/$to_tag/$name" | cut -d' ' -f1)
+    step --arg tag "$to_tag" --arg name "$name" --arg sha "$sha" \
+      '{step:"release_readback",tag:$tag,asset:$name,sha256:$sha,checksum_matches_release:true}'
+  done
+elif [ -n "${4:-}" ]; then
   mkdir -p "$work/$to_tag"
   for ext in deb AppImage; do
     files=("$4/${ext,,}/"*_amd64."$ext")
@@ -186,6 +199,7 @@ PY
 else
   download "$to_tag"
 fi
+unset GH_TOKEN
 
 # Use a private GTK bookmark on the clean CI runner. Keep the same config
 # directory throughout install, upgrade, interaction and launch.

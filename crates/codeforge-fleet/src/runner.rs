@@ -5,14 +5,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use codeforge_core::{CodeForgeEngine, ReviewOptions};
 use codeforge_git::GitRepository;
+use codeforge_protocol::policy::{PermissionLevel, PolicyEngine};
 use codeforge_protocol::{
-    FileEdit, FleetRunSummary, Language, Patch, ProjectProfile, RepoRunStatus, RepoRunSummary,
-    RiskLevel, SourceRange, TextEdit, Timestamp, ToolGap, ToolchainSnapshot, Transformation,
-    TransformationClass, VerificationResult, VerificationStatus,
+    CancellationToken, FileEdit, FleetRunSummary, Language, Patch, ProjectProfile, RepoRunStatus,
+    RepoRunSummary, RiskLevel, SourceRange, TextEdit, Timestamp, ToolGap, ToolchainSnapshot,
+    Transformation, TransformationClass, VerificationResult, VerificationStatus,
 };
 use codeforge_transform::{ApplyOptions, PreparedChange, TransactionManager};
 use codeforge_verification::{Authorization, RepositoryPolicy};
-use sha2::Digest;
 use tokio::sync::{Mutex, Semaphore};
 use tracing::Instrument;
 
@@ -107,11 +107,29 @@ pub trait RepoOperationExecutor: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct FleetRunner {
     config: FleetConfig,
+    authorization: Authorization,
+    cancellation: CancellationToken,
 }
 
 impl FleetRunner {
     pub fn new(config: FleetConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            authorization: Authorization::ambient(),
+            cancellation: CancellationToken::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_authorization(mut self, authorization: Authorization) -> Self {
+        self.authorization = authorization;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cancellation(mut self, token: CancellationToken) -> Self {
+        self.cancellation = token;
+        self
     }
 
     pub fn config(&self) -> &FleetConfig {
@@ -122,7 +140,11 @@ impl FleetRunner {
         let tools = Arc::new(ToolRegistry::with_all_builtins(
             &self.config.resolved_workspace_root,
         ));
-        let executor = Arc::new(DefaultRepoExecutor::new(tools));
+        let executor = Arc::new(DefaultRepoExecutor {
+            _tools: tools,
+            authorization: self.authorization.clone(),
+            cancellation: self.cancellation.clone(),
+        });
         self.run_with_executor(options, executor).await
     }
 
@@ -131,13 +153,29 @@ impl FleetRunner {
         options: FleetRunOptions,
         executor: Arc<dyn RepoOperationExecutor>,
     ) -> Result<FleetRunSummary, FleetError> {
+        let workspace = &self.config.resolved_workspace_root;
+        let policy = PolicyEngine::with_authorization(self.authorization.clone());
+        let refuse = |reason: String| FleetError::SafetyRefusal {
+            repository: self.config.fleet.name.clone(),
+            reason,
+        };
+        if self.cancellation.is_cancelled() {
+            return Err(refuse("cancelled".into()));
+        }
+        // Even a dry run publishes report files. Check before tool probes,
+        // creation of directories and any access to cached reports.
+        policy
+            .require(workspace, PermissionLevel::Write, None)
+            .map_err(|e| refuse(e.to_string()))?;
         let repositories = self.config.repositories()?;
+        for repository in &repositories {
+            authorize_repository(&policy, repository, &options)?;
+        }
+        let report_root = report_root(workspace, options.report_dir.as_deref())?;
         let run_id = uuid::Uuid::new_v4().simple().to_string();
-        let report_dir = self
-            .config
-            .report_root(options.report_dir.as_deref())
-            .join(&run_id);
-        std::fs::create_dir_all(&report_dir)?;
+        let report_dir = report_root.join(&run_id);
+        std::fs::create_dir_all(&report_root)?;
+        std::fs::create_dir(&report_dir)?;
         let tools = Arc::new(ToolRegistry::with_all_builtins(
             &self.config.resolved_workspace_root,
         ));
@@ -157,21 +195,22 @@ impl FleetRunner {
         let semaphore = Arc::new(Semaphore::new(concurrency));
         let cache_root = report_dir.parent().unwrap_or(&report_dir).to_path_buf();
         let cache = Arc::new(Mutex::new(FleetCache::load(&cache_root)?));
-        let config_hash =
-            sha2::Sha256::digest(toml::to_string(&self.config).unwrap_or_default().as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
+        let config_hash = crate::cache::sha256(toml::to_string(&self.config).unwrap_or_default());
         let started_at = Timestamp::now();
+        let cache_hits = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         let mut tasks = tokio::task::JoinSet::new();
         let mut task_ids = std::collections::BTreeMap::new();
         for repository in repositories {
-            let cache_key = if options.command == FleetCommand::Audit {
-                let git = GitRepository::discover(&repository.path)?;
-                if git.is_clean().await.unwrap_or(false) {
+            // External tools have their own configuration and version state.
+            // Only reuse built-in audit results for an identified clean revision.
+            let cache_key = if options.command == FleetCommand::Audit && !options.include_external {
+                if let Ok(git) = GitRepository::discover(&repository.path)
+                    && git.is_clean().await.unwrap_or(false)
+                    && let Ok(commit) = git.head_commit().await
+                {
                     Some(CacheKey::new(
-                        repository.name.clone(),
-                        git.head_commit().await.ok(),
+                        repository.path.to_string_lossy().into_owned(),
+                        Some(commit),
                         config_hash.clone(),
                         env!("CARGO_PKG_VERSION"),
                         "rules-v0.2.1",
@@ -210,6 +249,7 @@ impl FleetRunner {
             let executor = executor.clone();
             let semaphore = semaphore.clone();
             let cache = cache.clone();
+            let cache_hits = cache_hits.clone();
             tasks.spawn(
                 async move {
                     let _permit = semaphore
@@ -217,9 +257,14 @@ impl FleetRunner {
                         .await
                         .map_err(|error| FleetError::Join(error.to_string()))?;
                     if let Some(key) = &cache_key
-                        && let Some(mut cached) = cache.lock().await.get(key)
+                        && let Some((mut cached,hash)) = cache.lock().await.checked(key)
+                        && cached.path==context.repository.path
+                        && cached.repository==context.repository.name
                     {
-                        cached.message = format!("cache hit; {}", cached.message);
+                        cache_hits.lock().await.insert(context.repository.name.clone(),serde_json::json!({
+                            "cached":true,"producer":"fleet.audit","content_hash":hash,"key":key.stable_id()
+                        }));
+                        cached.message = format!("cache hit ({hash}); {}", cached.message);
                         return Ok(cached);
                     }
                     let mut summary = executor.execute(context.clone()).await?;
@@ -268,13 +313,93 @@ impl FleetRunner {
             report_dir.clone(),
             summaries,
         );
-        write_run_summary(&report_dir, &summary)?;
-        std::fs::write(
-            report_dir.join("tasks.json"),
-            serde_json::to_vec_pretty(&task_ids)?,
+        crate::evidence::atomic_write(
+            &report_dir.join("cache_hits.json"),
+            &serde_json::to_vec_pretty(&*cache_hits.lock().await)?,
         )?;
+        crate::evidence::atomic_write(
+            &report_dir.join("tasks.json"),
+            &serde_json::to_vec_pretty(&task_ids)?,
+        )?;
+        write_run_summary(&report_dir, &summary)?;
         Ok(summary)
     }
+}
+
+fn report_root(workspace: &Path, requested: Option<&Path>) -> Result<PathBuf, FleetError> {
+    use codeforge_protocol::path::{RelativePath, WorkspacePath};
+    let path = requested.unwrap_or(Path::new(".codeforge/fleet"));
+    let rejected = || FleetError::RepositoryOutsideWorkspace(path.into());
+    let tail = if path.is_absolute() {
+        let prefix: PathBuf = path
+            .components()
+            .take(workspace.components().count())
+            .collect();
+        if prefix.canonicalize()? != workspace {
+            return Err(rejected());
+        }
+        path.strip_prefix(prefix).map_err(|_| rejected())?
+    } else {
+        path
+    };
+    let relative = RelativePath::parse(tail).map_err(|_| rejected())?;
+    let output = WorkspacePath::bind_pending(workspace, &relative).map_err(|_| rejected())?;
+    if crate::evidence::has_symlink_ancestor(output.absolute())
+        || relative
+            .components()
+            .iter()
+            .enumerate()
+            .any(|(index, part)| {
+                part.eq_ignore_ascii_case(".git")
+                    || part.eq_ignore_ascii_case(".codeforge")
+                        && (index != 0 || !relative.to_pathbuf().starts_with(".codeforge/fleet"))
+                    || cfg!(windows) && part.to_string_lossy().ends_with(['.', ' '])
+            })
+    {
+        return Err(rejected());
+    }
+    Ok(output.absolute().to_owned())
+}
+
+fn authorize_repository(
+    policy: &PolicyEngine,
+    repository: &ResolvedRepository,
+    options: &FleetRunOptions,
+) -> Result<(), FleetError> {
+    let require = |level| {
+        policy
+            .require(&repository.path, level, None)
+            .map_err(|error| FleetError::SafetyRefusal {
+                repository: repository.name.clone(),
+                reason: error.to_string(),
+            })
+    };
+    require(PermissionLevel::Read)?;
+    require(PermissionLevel::Analyze)?;
+    if matches!(
+        options.command,
+        FleetCommand::Format | FleetCommand::Refactor
+    ) {
+        require(PermissionLevel::Prepare)?;
+        if options.should_apply() {
+            require(PermissionLevel::Write)?;
+        }
+    }
+    if options.include_external
+        || matches!(
+            options.command,
+            FleetCommand::Format
+                | FleetCommand::Verify
+                | FleetCommand::Optimize
+                | FleetCommand::Review
+        )
+    {
+        require(PermissionLevel::Execute)?;
+    }
+    if options.open_pr {
+        require(PermissionLevel::Publish)?;
+    }
+    Ok(())
 }
 
 fn missing_tool_gaps(context: &RepoExecutionContext, languages: &[Language]) -> Vec<ToolGap> {
@@ -320,6 +445,7 @@ fn missing_tool_gaps(context: &RepoExecutionContext, languages: &[Language]) -> 
 pub struct DefaultRepoExecutor {
     _tools: Arc<ToolRegistry>,
     authorization: Authorization,
+    cancellation: CancellationToken,
 }
 
 impl DefaultRepoExecutor {
@@ -327,34 +453,38 @@ impl DefaultRepoExecutor {
         Self {
             _tools: tools,
             authorization: Authorization::ambient(),
+            cancellation: CancellationToken::new(),
         }
+    }
+
+    fn engine(&self, root: &Path) -> Result<CodeForgeEngine, FleetError> {
+        Ok(CodeForgeEngine::open(root)?.with_authorization(self.authorization.clone()))
+    }
+
+    fn check(&self, context: &RepoExecutionContext) -> Result<(), FleetError> {
+        if self.cancellation.is_cancelled() {
+            return Err(FleetError::SafetyRefusal {
+                repository: context.repository.name.clone(),
+                reason: "cancelled".into(),
+            });
+        }
+        let policy = PolicyEngine::with_authorization(self.authorization.clone());
+        let workspace = &context.config.resolved_workspace_root;
+        policy
+            .require(workspace, PermissionLevel::Write, None)
+            .map_err(|error| FleetError::SafetyRefusal {
+                repository: context.repository.name.clone(),
+                reason: error.to_string(),
+            })?;
+        report_root(workspace, Some(&context.report_dir))?;
+        authorize_repository(&policy, &context.repository, &context.options)
     }
 }
 
 #[async_trait]
 impl RepoOperationExecutor for DefaultRepoExecutor {
     async fn execute(&self, context: RepoExecutionContext) -> Result<RepoRunSummary, FleetError> {
-        use codeforge_protocol::policy::{PermissionLevel, PolicyEngine};
-        let policy = PolicyEngine::with_authorization(self.authorization.clone());
-        let require = |level| {
-            policy
-                .require(&context.repository.path, level, None)
-                .map_err(|error| FleetError::SafetyRefusal {
-                    repository: context.repository.name.clone(),
-                    reason: error.to_string(),
-                })
-        };
-        if context.options.should_apply()
-            && matches!(
-                context.options.command,
-                FleetCommand::Format | FleetCommand::Refactor
-            )
-        {
-            require(PermissionLevel::Write)?;
-        }
-        if context.options.open_pr {
-            require(PermissionLevel::Publish)?;
-        }
+        self.check(&context)?;
         if context.options.open_pr {
             let git = GitRepository::discover(&context.repository.path)?;
             if git
@@ -370,12 +500,12 @@ impl RepoOperationExecutor for DefaultRepoExecutor {
             }
         }
         match context.options.command {
-            FleetCommand::Audit | FleetCommand::Report => audit(context, false).await,
-            FleetCommand::Review => audit(context, true).await,
-            FleetCommand::Format => transform_format(context, &self.authorization).await,
-            FleetCommand::Refactor => transform_refactor(context, &self.authorization).await,
-            FleetCommand::Optimize => optimize(context).await,
-            FleetCommand::Verify => verify(context).await,
+            FleetCommand::Audit | FleetCommand::Report => audit(context, false, self).await,
+            FleetCommand::Review => audit(context, true, self).await,
+            FleetCommand::Format => transform_format(context, self).await,
+            FleetCommand::Refactor => transform_refactor(context, self).await,
+            FleetCommand::Optimize => optimize(context, self).await,
+            FleetCommand::Verify => verify(context, self).await,
         }
     }
 }
@@ -383,16 +513,27 @@ impl RepoOperationExecutor for DefaultRepoExecutor {
 async fn audit(
     context: RepoExecutionContext,
     include_external: bool,
+    executor: &DefaultRepoExecutor,
 ) -> Result<RepoRunSummary, FleetError> {
-    let engine = CodeForgeEngine::open(&context.repository.path)?;
+    let engine = executor.engine(&context.repository.path)?;
     let detected = ProjectDetector::detect(&context.repository.path)?;
     let review = engine
-        .review(ReviewOptions {
-            languages: Vec::new(),
-            changed_only: false,
-            include_external: include_external || context.options.include_external,
-        })
+        .review_with_cancellation(
+            ReviewOptions {
+                languages: Vec::new(),
+                changed_only: false,
+                include_external: include_external || context.options.include_external,
+            },
+            executor.cancellation.clone(),
+        )
         .await?;
+    let failures = review
+        .coverage
+        .external_runs
+        .iter()
+        .filter(|run| run.status != VerificationStatus::Passed)
+        .map(|run| format!("{} {:?} {:?}", run.tool, run.status, run.reason))
+        .collect::<Vec<_>>();
     let diagnostics = filter_unavailable_heuristic_diagnostics(review.diagnostics, &context);
     let branch = codeforge_git::branch_sync(&context.repository.path);
     let commit = codeforge_git::head_sync(&context.repository.path);
@@ -402,7 +543,7 @@ async fn audit(
         diagnostics: diagnostics.len(),
         verification: verification.clone(),
         files: Vec::new(),
-        note: "read-only audit snapshot".to_owned(),
+        note: append_messages("read-only audit snapshot", failures.clone()),
     };
     let written = EvidenceWriter::new(context.report_dir.clone()).write(EvidenceInput {
         id: format!("{}-{}", context.run_id, context.repository.name),
@@ -423,7 +564,9 @@ async fn audit(
     Ok(RepoRunSummary {
         repository: context.repository.name,
         path: context.repository.path,
-        status: if diagnostics.is_empty() {
+        status: if !failures.is_empty() {
+            RepoRunStatus::PartialSuccess
+        } else if diagnostics.is_empty() {
             RepoRunStatus::Success
         } else {
             RepoRunStatus::Findings
@@ -445,7 +588,9 @@ async fn audit(
         verification: Some(verification),
         evidence: Some(written.bundle),
         report_path: Some(written.report_markdown),
-        message: if diagnostics.is_empty() {
+        message: if !failures.is_empty() {
+            append_messages("external audit incomplete", failures)
+        } else if diagnostics.is_empty() {
             "audit completed without findings".to_owned()
         } else {
             format!("audit completed with {} findings", diagnostics.len())
@@ -485,10 +630,16 @@ fn filter_unavailable_heuristic_diagnostics(
         .collect()
 }
 
-async fn verify(context: RepoExecutionContext) -> Result<RepoRunSummary, FleetError> {
-    let engine = CodeForgeEngine::open(&context.repository.path)?;
+async fn verify(
+    context: RepoExecutionContext,
+    executor: &DefaultRepoExecutor,
+) -> Result<RepoRunSummary, FleetError> {
+    let engine = executor.engine(&context.repository.path)?;
     let detected = ProjectDetector::detect(&context.repository.path)?;
-    let verification = engine.verify(true).await?;
+    let verification = engine
+        .verify_with_cancellation(true, executor.cancellation.clone())
+        .await?
+        .into();
     let status = verification_status(&context.config, &verification);
     let snapshot = EvidenceSnapshot {
         repository: context.repository.path.clone(),
@@ -521,10 +672,15 @@ async fn verify(context: RepoExecutionContext) -> Result<RepoRunSummary, FleetEr
     ))
 }
 
-async fn optimize(context: RepoExecutionContext) -> Result<RepoRunSummary, FleetError> {
-    let engine = CodeForgeEngine::open(&context.repository.path)?;
+async fn optimize(
+    context: RepoExecutionContext,
+    executor: &DefaultRepoExecutor,
+) -> Result<RepoRunSummary, FleetError> {
+    let engine = executor.engine(&context.repository.path)?;
     let detected = ProjectDetector::detect(&context.repository.path)?;
-    let report = engine.optimize().await?;
+    let report = engine
+        .optimize_with_cancellation(executor.cancellation.clone())
+        .await?;
     let benchmark = report.benchmark.clone();
     let has_benchmark = benchmark
         .as_ref()
@@ -579,9 +735,9 @@ async fn optimize(context: RepoExecutionContext) -> Result<RepoRunSummary, Fleet
 
 async fn transform_format(
     context: RepoExecutionContext,
-    authorization: &Authorization,
+    executor: &DefaultRepoExecutor,
 ) -> Result<RepoRunSummary, FleetError> {
-    let engine = CodeForgeEngine::open(&context.repository.path)?;
+    let engine = executor.engine(&context.repository.path)?;
     let detected = ProjectDetector::detect(&context.repository.path)?;
     let mut plans = Vec::new();
     for language in &detected.profile.languages {
@@ -620,7 +776,7 @@ async fn transform_format(
             message: "no formatter adapter is available for this repository".to_owned(),
         });
     }
-    let result = run_formatter_pipeline(context, detected.profile, plans, authorization).await?;
+    let result = run_formatter_pipeline(context, detected.profile, plans, executor).await?;
     Ok(result)
 }
 
@@ -641,7 +797,7 @@ async fn run_formatter_pipeline(
     context: RepoExecutionContext,
     profile: ProjectProfile,
     plans: Vec<crate::tools::ToolPlan>,
-    authorization: &Authorization,
+    executor: &DefaultRepoExecutor,
 ) -> Result<RepoRunSummary, FleetError> {
     let sandbox = codeforge_core::Sandbox::create(&context.repository.path)?;
     let sandbox_root = sandbox.root().to_path_buf();
@@ -650,6 +806,10 @@ async fn run_formatter_pipeline(
     // what gets written back (ADR-0017 decision 1).
     let repository_policy = RepositoryPolicy::load(&context.repository.path);
     let runner = ToolRunner::default()
+        .with_session(
+            executor.authorization.clone(),
+            executor.cancellation.clone(),
+        )
         .with_policy_root(sandbox_root.clone())
         .with_repository_policy(repository_policy.clone());
     let mut tool_messages = Vec::new();
@@ -665,6 +825,12 @@ async fn run_formatter_pipeline(
         if !execution.process.success() {
             tool_messages.push(formatter_failure_message(&execution));
         }
+    }
+    if !tool_messages.is_empty() {
+        return Err(FleetError::TransformationFailed {
+            repository: context.repository.name,
+            reason: append_messages("formatter failed", tool_messages),
+        });
     }
     let changed = changed_files(&context.repository.path, &sandbox_root)?;
     let transformations = transformations_for_changed_files(
@@ -723,12 +889,13 @@ async fn run_formatter_pipeline(
         return Ok(policy_refusal(context, profile, path, &reason));
     }
 
-    let baseline = engine_verification(&context.repository.path).await?;
+    let baseline = engine_verification(&context.repository.path, executor).await?;
     let sandbox_verification = verify_sandbox_result(
         &context.repository.name,
         &sandbox_root,
         &source_preview,
         repository_policy,
+        executor,
     )
     .await?;
     let status = if verification_passes(&context.config, &sandbox_verification) {
@@ -736,8 +903,12 @@ async fn run_formatter_pipeline(
     } else {
         RepoRunStatus::VerificationFailure
     };
-    let diagnostics =
-        engine_diagnostics(&context.repository.path, context.options.include_external).await?;
+    let diagnostics = engine_diagnostics(
+        &context.repository.path,
+        context.options.include_external,
+        executor,
+    )
+    .await?;
     let snapshot = EvidenceSnapshot {
         repository: context.repository.path.clone(),
         diagnostics: diagnostics.len(),
@@ -781,11 +952,12 @@ async fn run_formatter_pipeline(
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
-                    authorization,
+                    &executor.authorization,
                 )
                 .await?;
         }
-        source_manager.apply(
+        executor.check(&context)?;
+        source_manager.apply_with_cancellation(
             &source_preview,
             "Verified fleet formatter pass",
             sandbox_verification.clone(),
@@ -793,6 +965,7 @@ async fn run_formatter_pipeline(
             ApplyOptions {
                 force: !context.config.policy.rollback_on_failure,
             },
+            Some(executor.cancellation.clone()),
         )?;
         if let Some(branch) = branch {
             let outcome = PrManager
@@ -808,12 +981,12 @@ async fn run_formatter_pipeline(
                     &PrMode::Open {
                         title: "chore(codeforge): safe refactoring pass".to_owned(),
                         body: format!(
-                            "CodeForge v0.2 fleet formatter report: {}\n\nTransformation class: STYLE_ONLY\nVerification: {:?}\n",
+                            "Ergondesu fleet formatter report: {}\n\nTransformation class: STYLE_ONLY\nVerification: {:?}\n",
                             written.report_markdown.display(),
-                            sandbox_verification.evidence_level()
+                            sandbox_verification.categories()
                         ),
                     },
-                    authorization,
+                    &executor.authorization,
                 )
                 .await?;
             message.push_str(&format!("; PR outcome: {outcome:?}"));
@@ -845,11 +1018,15 @@ async fn run_formatter_pipeline(
 
 async fn transform_refactor(
     context: RepoExecutionContext,
-    authorization: &Authorization,
+    executor: &DefaultRepoExecutor,
 ) -> Result<RepoRunSummary, FleetError> {
     let detected = ProjectDetector::detect(&context.repository.path)?;
-    let diagnostics =
-        engine_diagnostics(&context.repository.path, context.options.include_external).await?;
+    let diagnostics = engine_diagnostics(
+        &context.repository.path,
+        context.options.include_external,
+        executor,
+    )
+    .await?;
     let transformations = transformations_from_diagnostics(&diagnostics, context.options.risk);
     if transformations.is_empty() {
         return Ok(RepoRunSummary {
@@ -913,7 +1090,7 @@ async fn transform_refactor(
         .iter()
         .map(|transformation| transformation.transformation_class)
         .collect::<Vec<_>>();
-    let baseline = engine_verification(&context.repository.path).await?;
+    let baseline = engine_verification(&context.repository.path, executor).await?;
     let sandbox = codeforge_core::Sandbox::create(&context.repository.path)?;
     let sandbox_manager = TransactionManager::new(sandbox.root())?;
     let sandbox_preview = sandbox_manager.preview(&transformations)?;
@@ -924,10 +1101,14 @@ async fn transform_refactor(
         Vec::new(),
         ApplyOptions { force: true },
     )?;
-    let sandbox_verification = CodeForgeEngine::open(sandbox.root())?
-        .with_repository_policy(RepositoryPolicy::load(&context.repository.path))
-        .verify(true)
-        .await?;
+    let sandbox_verification = verify_sandbox_result(
+        &context.repository.name,
+        sandbox.root(),
+        &source_preview,
+        RepositoryPolicy::load(&context.repository.path),
+        executor,
+    )
+    .await?;
     let status = if verification_passes(&context.config, &sandbox_verification) {
         RepoRunStatus::Findings
     } else {
@@ -974,11 +1155,12 @@ async fn transform_refactor(
                     &context.repository.path,
                     branch,
                     context.config.policy.require_clean_tree,
-                    authorization,
+                    &executor.authorization,
                 )
                 .await?;
         }
-        source_manager.apply(
+        executor.check(&context)?;
+        source_manager.apply_with_cancellation(
             &source_preview,
             "Verified fleet refactoring pass",
             sandbox_verification.clone(),
@@ -986,6 +1168,7 @@ async fn transform_refactor(
             ApplyOptions {
                 force: !context.config.policy.rollback_on_failure,
             },
+            Some(executor.cancellation.clone()),
         )?;
         if let Some(branch) = branch {
             let outcome = PrManager
@@ -1001,17 +1184,17 @@ async fn transform_refactor(
                     &PrMode::Open {
                         title: "refactor: verified structural cleanup".to_owned(),
                         body: format!(
-                            "CodeForge v0.2 fleet refactor report: {}\n\nClasses: {}\nVerification: {:?}\n",
+                            "Ergondesu fleet refactor report: {}\n\nClasses: {}\nVerification: {:?}\n",
                             written.report_markdown.display(),
                             classes
                                 .iter()
                                 .map(ToString::to_string)
                                 .collect::<Vec<_>>()
                                 .join(", "),
-                            sandbox_verification.evidence_level()
+                            sandbox_verification.categories()
                         ),
                     },
-                    authorization,
+                    &executor.authorization,
                 )
                 .await?;
             message.push_str(&format!("; PR outcome: {outcome:?}"));
@@ -1109,22 +1292,45 @@ fn policy_refusal(
     }
 }
 
-async fn engine_verification(root: &Path) -> Result<VerificationResult, FleetError> {
-    Ok(CodeForgeEngine::open(root)?.verify(false).await?)
+async fn engine_verification(
+    root: &Path,
+    executor: &DefaultRepoExecutor,
+) -> Result<VerificationResult, FleetError> {
+    Ok(executor
+        .engine(root)?
+        .verify_with_cancellation(false, executor.cancellation.clone())
+        .await?
+        .into())
 }
 
 async fn engine_diagnostics(
     root: &Path,
     include_external: bool,
+    executor: &DefaultRepoExecutor,
 ) -> Result<Vec<codeforge_protocol::Diagnostic>, FleetError> {
-    Ok(CodeForgeEngine::open(root)?
-        .review(ReviewOptions {
-            languages: Vec::new(),
-            changed_only: false,
-            include_external,
-        })
-        .await?
-        .diagnostics)
+    let report = executor
+        .engine(root)?
+        .review_with_cancellation(
+            ReviewOptions {
+                languages: Vec::new(),
+                changed_only: false,
+                include_external,
+            },
+            executor.cancellation.clone(),
+        )
+        .await?;
+    if let Some(failed) = report
+        .coverage
+        .external_runs
+        .iter()
+        .find(|run| run.status != VerificationStatus::Passed)
+    {
+        return Err(FleetError::ToolUnavailable {
+            repository: root.display().to_string(),
+            reason: format!("{} {:?} {:?}", failed.tool, failed.status, failed.reason),
+        });
+    }
+    Ok(report.diagnostics)
 }
 
 /// The sandbox already holds the formatter output, so the previewed edits must not be
@@ -1134,12 +1340,16 @@ async fn verify_sandbox_result(
     sandbox_root: &Path,
     preview: &PreparedChange,
     repository_policy: RepositoryPolicy,
+    executor: &DefaultRepoExecutor,
 ) -> Result<VerificationResult, FleetError> {
     ensure_sandbox_matches_preview(repository, sandbox_root, preview)?;
-    Ok(CodeForgeEngine::open(sandbox_root)?
+    let result = executor
+        .engine(sandbox_root)?
         .with_repository_policy(repository_policy)
-        .verify(true)
-        .await?)
+        .verify_with_cancellation(true, executor.cancellation.clone())
+        .await?;
+    ensure_sandbox_matches_preview(repository, sandbox_root, preview)?;
+    Ok(result.into())
 }
 
 fn ensure_sandbox_matches_preview(
@@ -1177,24 +1387,7 @@ fn ensure_sandbox_matches_preview(
 }
 
 fn verification_passes(config: &FleetConfig, result: &VerificationResult) -> bool {
-    // No explicit failure may be hidden by disabling a required check.
-    if [
-        &result.syntax,
-        &result.typecheck,
-        &result.build,
-        &result.tests,
-        &result.fuzz,
-        &result.differential,
-        &result.equivalence,
-    ]
-    .iter()
-    .any(|check| check.status == VerificationStatus::Failed)
-    {
-        return false;
-    }
-    result.syntax.status == VerificationStatus::Passed
-        && (!config.policy.require_build || result.build.status == VerificationStatus::Passed)
-        && (!config.policy.require_tests || result.tests.status == VerificationStatus::Passed)
+    verification_status(config, result) == RepoRunStatus::Success
 }
 
 fn verification_status(config: &FleetConfig, result: &VerificationResult) -> RepoRunStatus {
@@ -1203,13 +1396,17 @@ fn verification_status(config: &FleetConfig, result: &VerificationResult) -> Rep
         &result.typecheck,
         &result.build,
         &result.tests,
+        &result.fuzz,
+        &result.differential,
         &result.equivalence,
+        &result.benchmark,
     ]
     .iter()
-    .any(|check| check.status == VerificationStatus::Failed)
+    .any(|c| c.status == VerificationStatus::Failed)
     {
         RepoRunStatus::VerificationFailure
-    } else if config.policy.require_tests && result.tests.status != VerificationStatus::Passed
+    } else if result.syntax.status != VerificationStatus::Passed
+        || config.policy.require_tests && result.tests.status != VerificationStatus::Passed
         || config.policy.require_build && result.build.status != VerificationStatus::Passed
     {
         RepoRunStatus::MissingTool
@@ -1486,9 +1683,9 @@ fn write_run_summary(
     std::fs::create_dir_all(root)?;
     let json_path = root.join("run.json");
     let markdown_path = root.join("summary.md");
-    std::fs::write(
+    crate::evidence::atomic_write(
         &json_path,
-        serde_json::to_vec_pretty(&codeforge_protocol::redaction::display_value(summary)?)?,
+        &serde_json::to_vec_pretty(&codeforge_protocol::redaction::display_value(summary)?)?,
     )?;
     let mut markdown = format!(
         "# CodeForge Fleet Run\n\nFleet: {}\n\nRun: {}\n\nStatus: {:?}\n\n",
@@ -1511,9 +1708,9 @@ fn write_run_summary(
             repository.message,
         ));
     }
-    std::fs::write(
-        markdown_path,
-        codeforge_protocol::redaction::display_text(&markdown),
+    crate::evidence::atomic_write(
+        &markdown_path,
+        codeforge_protocol::redaction::display_text(&markdown).as_bytes(),
     )?;
     Ok(())
 }
@@ -1743,7 +1940,12 @@ repositories = ["success", "verification-failure", "missing-tool"]
         .expect("config");
         let config = FleetConfig::load(&config_path).expect("fleet config");
         let executor = Arc::new(FixtureExecutor);
-        let runner = FleetRunner::new(config);
+        let runner = FleetRunner::new(config).with_authorization(Authorization::for_workspace(
+            codeforge_protocol::policy::GrantSource::HostSession,
+            temp.path(),
+            [PermissionLevel::Write, PermissionLevel::Execute],
+            ["fixture"],
+        ));
         let summary = runner
             .run_with_executor(FleetRunOptions::new(FleetCommand::Verify), executor)
             .await

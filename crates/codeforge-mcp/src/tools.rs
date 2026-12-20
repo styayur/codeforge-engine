@@ -25,7 +25,9 @@ use codeforge_workspace::{WorkspaceManager, hash_bytes};
 
 use crate::envelope::{Capability, ErrorKind, EvidenceItem, ToolError, Warning};
 use crate::ledger::TaskLedger;
+mod operation;
 use crate::policy::{Authorization, Grant, GrantSource, PermissionLevel, PolicyEngine};
+use operation::Operation;
 
 const MAX_PREVIEWS: usize = 64;
 const PREVIEW_TTL: Duration = Duration::from_secs(300);
@@ -36,6 +38,7 @@ const PLAN_IDENTITY_TTL: Duration = Duration::from_secs(1800);
 const MAX_GRAPH_FILES: usize = 8192;
 
 struct StoredPreview {
+    operation: Option<uuid::Uuid>,
     root: PathBuf,
     preview: PreparedChange,
     created: Instant,
@@ -126,10 +129,8 @@ impl McpServer {
 
     /// Dispatches one tool call carrying the transport's request id.
     ///
-    /// The request id is the correlation key: `change_preview`, `change_apply`,
-    /// `verification_plan` and `verification_run` record what they did against it,
-    /// and `evidence_export` reads the chain back out of the ledger. Without it an
-    /// export can only report every stage missing.
+    /// Legacy host keys name session records. Explicit work items use a
+    /// reserved namespace and reconstruct durable receipts from history.
     pub async fn handle_tool_with_context(
         &self,
         name: &str,
@@ -161,6 +162,15 @@ impl McpServer {
             Ok(())
         };
         check_cancelled()?;
+        if request_id.is_some_and(|key| key.starts_with("operation:")) {
+            return Err(ToolError::invalid_input(
+                "CF_EVIDENCE_CORRELATION",
+                "reserved work item key",
+            ));
+        }
+        let selected = Operation::select(self, name, arguments, request_id)?;
+        let op = selected.as_ref();
+        let request_id = op.map(|o| o.key.as_str()).or(request_id);
         let result = match name {
             "project_inspect" => self.project_inspect(arguments).await,
             "project_map" => self.project_map(arguments).await,
@@ -168,15 +178,18 @@ impl McpServer {
             "symbol_lookup" => self.symbol_lookup(arguments).await,
             "dependency_trace" => self.dependency_trace(arguments).await,
             "impact_analyze" => self.impact_analyze(arguments).await,
-            "diagnostics_run" => self.diagnostics_run(arguments).await,
-            "change_preview" => self.change_preview(arguments, request_id).await,
-            "change_apply" => self.change_apply(arguments, cancellation, request_id).await,
-            "verification_plan" => self.verification_plan(arguments, request_id).await,
-            "verification_run" => {
-                self.verification_run(arguments, cancellation, request_id)
+            "diagnostics_run" => self.diagnostics_run(arguments, cancellation).await,
+            "change_preview" => self.change_preview(arguments, request_id, op).await,
+            "change_apply" => {
+                self.change_apply(arguments, cancellation, request_id, op)
                     .await
             }
-            "evidence_export" => self.evidence_export(arguments, request_id).await,
+            "verification_plan" => self.verification_plan(arguments, request_id, op).await,
+            "verification_run" => {
+                self.verification_run(arguments, cancellation, request_id, op)
+                    .await
+            }
+            "evidence_export" => self.evidence_export(arguments, request_id, op).await,
             "evidence_retention" => self.evidence_retention(arguments).await,
             _ => Err(ToolError::invalid_input(
                 "CF_INVALID_TOOL",
@@ -188,6 +201,17 @@ impl McpServer {
         match result {
             Ok((mut data, mut capability, mut warnings, mut truncated, mut evidence)) => {
                 check_cancelled()?;
+                if let Some(op) = op {
+                    data["operation_id"] = json!(op.id);
+                    data["operation_state"] = json!(if op.persistent
+                        || matches!(name, "change_apply" | "verification_run")
+                    {
+                        "persistent"
+                    } else {
+                        "memory"
+                    });
+                    data["operation_request_id"] = json!(op.request);
+                }
                 if matches!(
                     name,
                     "symbol_lookup" | "dependency_trace" | "impact_analyze"
@@ -993,6 +1017,7 @@ impl McpServer {
     async fn diagnostics_run(
         &self,
         arguments: &Value,
+        token: Option<codeforge_protocol::CancellationToken>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
         let include_external = bool_arg(arguments, "include_external").unwrap_or(false);
@@ -1010,11 +1035,14 @@ impl McpServer {
 
         let engine = self.engine(&root)?;
         let report = engine
-            .review(ReviewOptions {
-                languages,
-                changed_only: false,
-                include_external,
-            })
+            .review_with_cancellation(
+                ReviewOptions {
+                    languages,
+                    changed_only: false,
+                    include_external,
+                },
+                token.unwrap_or_default(),
+            )
             .await
             .map_err(core_error)?;
         let mut diagnostics = report.diagnostics;
@@ -1034,6 +1062,12 @@ impl McpServer {
             });
         }
         let truncated = diagnostics.len() > max_findings;
+        let partial = truncated
+            || report
+                .coverage
+                .external_runs
+                .iter()
+                .any(|r| r.status != VerificationStatus::Passed);
         diagnostics.truncate(max_findings);
         let findings = diagnostics
             .into_iter()
@@ -1048,6 +1082,8 @@ impl McpServer {
             "findings": findings,
             "truncated": truncated,
             "engines_used": report.engines_used,
+            "coverage": report.coverage,
+            "partial":partial,
         });
         Ok((
             data,
@@ -1059,7 +1095,7 @@ impl McpServer {
                 ],
             ),
             Vec::new(),
-            truncated,
+            partial,
             vec![EvidenceItem::hashed("diagnostics", evidence_hash)],
         ))
     }
@@ -1068,6 +1104,7 @@ impl McpServer {
         &self,
         arguments: &Value,
         request_id: Option<&str>,
+        op: Option<&Operation>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         self.policy
             .require(&root_arg(arguments)?, PermissionLevel::Prepare, None)?;
@@ -1088,11 +1125,11 @@ impl McpServer {
                 ));
             }
         };
-        let preview_id = uuid::Uuid::new_v4().to_string();
+        let preview_id = preview.patch.id.clone();
         if let Some(request_id) = request_id {
             self.ledger.record_preview(request_id, &root, &preview_id);
         }
-        self.store_preview(preview_id.clone(), root, preview.clone());
+        self.store_preview(preview_id.clone(), root, preview.clone(), op.map(|o| o.id));
         let files = preview
             .files
             .iter()
@@ -1201,6 +1238,7 @@ impl McpServer {
         arguments: &Value,
         cancellation: Option<codeforge_protocol::CancellationToken>,
         request_id: Option<&str>,
+        op: Option<&Operation>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
         self.policy.require(&root, PermissionLevel::Write, None)?;
@@ -1212,12 +1250,41 @@ impl McpServer {
             ));
         }
         let preview_id = string_arg(arguments, "preview_id")?;
+        if let Some(op) = op
+            && let Some(tx) = op
+                .transactions(&root)?
+                .into_iter()
+                .find(|t| t.preview_id == preview_id)
+        {
+            if tx.status != "committed" {
+                return Err(ToolError::new(
+                    "CF_CHANGE_STALE_PREVIEW",
+                    ErrorKind::Conflict,
+                    "transaction is not committed",
+                )
+                .with_details(json!({"transaction_id":tx.transaction_id,"status":tx.status})));
+            }
+            return Ok((
+                json!({"transaction_id":tx.transaction_id,"applied":tx.changes,"replayed":true,
+                "evidence_id":tx.evidence_id,"status":tx.status}),
+                Capability::new(
+                    "transaction",
+                    ["Prior commit receipt only. No changes reapplied."],
+                ),
+                vec![],
+                false,
+                vec![EvidenceItem::new("transaction")],
+            ));
+        }
         let stored = self
             .previews
             .read()
             .map(|map| {
                 map.get(&preview_id)
-                    .filter(|stored| stored.created.elapsed() < PREVIEW_TTL)
+                    .filter(|stored| {
+                        stored.created.elapsed() < PREVIEW_TTL
+                            && stored.operation == op.map(|o| o.id)
+                    })
                     .map(|s| (s.preview.clone(), s.root.clone()))
             })
             .ok()
@@ -1232,20 +1299,33 @@ impl McpServer {
             })?;
 
         let engine = self.engine(&root)?;
-        let record = match cancellation {
-            Some(token) => engine
-                .apply_preview_with_cancellation(&stored, "MCP change_apply", false, token)
-                .map_err(core_error)?,
-            None => engine
-                .apply_preview(&stored, "MCP change_apply", false)
-                .map_err(core_error)?,
-        };
+        let record = engine
+            .apply_preview_with_operation(
+                &stored,
+                "MCP change_apply",
+                false,
+                cancellation,
+                op.map(|o| (o.id, o.request)),
+            )
+            .map_err(core_error)?;
         let applied = record
             .files
             .iter()
             .map(|file| json!({ "path": file.path, "before_hash": file.before_hash, "after_hash": file.after_hash }))
             .collect::<Vec<_>>();
-        let data = json!({ "transaction_id": record.id, "applied": applied });
+        let mut data = json!({ "transaction_id": record.id, "applied": applied });
+        if let Some(op) = op {
+            data["status"] = json!("committed");
+            data["replayed"] = json!(false);
+            match op
+                .transactions(&root)
+                .ok()
+                .and_then(|all| all.into_iter().find(|t| t.transaction_id == record.id))
+            {
+                Some(tx) => data["evidence_id"] = json!(tx.evidence_id),
+                None => data["evidence_pending"] = json!(true),
+            }
+        }
         if let Some(request_id) = request_id {
             self.ledger.record_apply(
                 request_id,
@@ -1308,10 +1388,27 @@ impl McpServer {
         Ok(public)
     }
 
+    fn scoped_plan(
+        &self,
+        root: &Path,
+        checks: &[Value],
+        op: Option<&Operation>,
+        full: bool,
+    ) -> Result<String, ToolError> {
+        match op {
+            Some(op) => self.plan_identity(
+                root,
+                &[json!({"operation_id":op.id,"checks":checks,"full":full})],
+            ),
+            None => self.plan_identity(root, checks),
+        }
+    }
+
     async fn verification_plan(
         &self,
         arguments: &Value,
         request_id: Option<&str>,
+        op: Option<&Operation>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         self.policy
             .require(&root_arg(arguments)?, PermissionLevel::Read, None)?;
@@ -1321,7 +1418,7 @@ impl McpServer {
         let plan = engine.build_verification_plan(full);
         let checks = plan_checks(&plan);
         let plan_id = uuid::Uuid::new_v4().to_string();
-        let hash = self.plan_identity(&root, &checks)?;
+        let hash = self.scoped_plan(&root, &checks, op, full)?;
         let data = json!({ "plan_id": plan_id, "plan_hash": hash, "checks": checks,
             "slots": plan_slots(&checks) });
         if let Some(request_id) = request_id {
@@ -1348,6 +1445,7 @@ impl McpServer {
         arguments: &Value,
         cancellation: Option<codeforge_protocol::CancellationToken>,
         request_id: Option<&str>,
+        op: Option<&Operation>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
         self.policy.require(&root, PermissionLevel::Execute, None)?;
@@ -1355,7 +1453,7 @@ impl McpServer {
         let engine = self.engine(&root)?;
         let plan = engine.build_verification_plan(full);
         let checks = plan_checks(&plan);
-        let plan_hash = self.plan_identity(&root, &checks)?;
+        let plan_hash = self.scoped_plan(&root, &checks, op, full)?;
         if let Some(expected) = arguments.get("plan_hash").and_then(Value::as_str)
             && expected != plan_hash
         {
@@ -1365,15 +1463,52 @@ impl McpServer {
                 "verification plan changed since it was produced; re-run verification_plan",
             ));
         }
-        let result = match cancellation {
-            Some(token) => engine
-                .verify_with_cancellation(full, token)
-                .await
-                .map_err(core_error)?,
-            None => engine
-                .verify_with_cancellation(full, codeforge_protocol::CancellationToken::new())
-                .await
-                .map_err(core_error)?,
+        let workspace = if op.is_some() {
+            self.policy.require(&root, PermissionLevel::Write, None)?;
+            if arguments["plan_hash"] != plan_hash
+                || !request_id.is_some_and(|key| self.ledger.issued_plan(key, &plan_hash))
+            {
+                return Err(ToolError::new(
+                    "CF_VERIFY_PLAN_MISMATCH",
+                    ErrorKind::Conflict,
+                    "obtain a plan for this operation in this session",
+                ));
+            }
+            for check in &checks {
+                if let Some(program) = check["command"]["program"].as_str() {
+                    self.policy
+                        .require(&root, PermissionLevel::Execute, Some(program))?;
+                }
+            }
+            Some(WorkspaceManager::open(&root).map_err(workspace_error)?)
+        } else {
+            None
+        };
+        let _guard = workspace
+            .as_ref()
+            .map(|ws| ws.lock_artifacts())
+            .transpose()
+            .map_err(workspace_error)?;
+        let start = op.map(|op| op.prepare_run(&root, &plan_hash)).transpose()?;
+        let token = cancellation.unwrap_or_default();
+        let (result, captures) = if let Some(start) = &start {
+            operation::execute_copy(
+                &root,
+                &engine,
+                plan,
+                token,
+                self.policy.authorization(),
+                start,
+            )
+            .await.map_err(|err|err.with_details(json!({"operation_id":op.map(|o|o.id),"execution_id":start.id,"receipt":"unconfirmed"})))?
+        } else {
+            (
+                engine
+                    .verify_with_cancellation(full, token)
+                    .await
+                    .map_err(core_error)?,
+                Vec::new(),
+            )
         };
         let (results, summary) = verification_results(&result);
         if let Some(request_id) = request_id {
@@ -1381,7 +1516,26 @@ impl McpServer {
                 .record_verification(request_id, &root, &plan_hash, result.clone());
         }
         let truncated = results.iter().any(|row| row["truncated"] == true);
-        let data = json!({ "plan_hash": plan_hash, "results": results, "summary": summary });
+        let mut data = json!({ "plan_hash": plan_hash, "results": results, "summary": summary });
+        if let (Some(op), Some(start)) = (op, start) {
+            let execution_id = start.id;
+            let mut cancelled = 0;
+            if let Some(rows) = data["results"].as_array_mut() {
+                for (row, capture) in rows.iter_mut().zip(captures) {
+                    row["capture"] = capture;
+                    if row["reason"] == "cancelled" {
+                        row["status"] = json!("cancelled");
+                        cancelled += 1;
+                    }
+                }
+            }
+            if cancelled > 0 {
+                data["summary"]["failed"] =
+                    json!(data["summary"]["failed"].as_i64().unwrap_or(0) - cancelled);
+                data["summary"]["cancelled"] = json!(cancelled);
+            }
+            op.finish_run(&root,start,&result,&mut data).map_err(|err|err.with_details(json!({"operation_id":op.id,"execution_id":execution_id,"executed":true,"receipt":"unconfirmed"})))?;
+        }
         Ok((
             data,
             Capability::new(
@@ -1389,7 +1543,7 @@ impl McpServer {
                 [
                     "隔离级别为 process_group",
                     "skipped/unavailable 不计为通过",
-                    "结构化退出码输出哈希待完善",
+                    "显式工作项收据记录实际输出摘要，超限捕获仅覆盖前缀",
                 ],
             ),
             Vec::new(),
@@ -1402,6 +1556,7 @@ impl McpServer {
         &self,
         arguments: &Value,
         request_id: Option<&str>,
+        op: Option<&Operation>,
     ) -> Result<(Value, Capability, Vec<Warning>, bool, Vec<EvidenceItem>), ToolError> {
         let root = root_arg(arguments)?;
         let expires_at = crate::evidence::expiry(arguments)?;
@@ -1452,7 +1607,7 @@ impl McpServer {
         } else {
             self.policy.require(&root, PermissionLevel::Read, None)?;
         }
-        let (correlation, verification) = self
+        let (mut correlation, verification) = self
             .ledger
             .export_snapshot(request_id, &root)
             .ok_or_else(|| {
@@ -1462,6 +1617,9 @@ impl McpServer {
                     "the recorded request spans a different workspace than this export",
                 )
             })?;
+        if let Some(op) = op {
+            op.reconcile(&root, &mut correlation)?;
+        }
         self.require_correlation_is_backed(arguments, request_id, &correlation)?;
 
         let format = string_arg(arguments, "format").unwrap_or_else(|_| "json".to_owned());
@@ -1475,9 +1633,18 @@ impl McpServer {
             .await
             .map_err(core_error)?;
         let diagnostics = report.diagnostics;
-        let categories = verification
-            .map(|result| result.categories())
-            .unwrap_or_else(|| DetailedVerificationResult::default().categories());
+        let categories = if op.is_some() {
+            if correlation["verification"].is_null() {
+                DetailedVerificationResult::default().categories()
+            } else {
+                serde_json::from_value(correlation["verification"]["categories"].clone())
+                    .map_err(|_| ToolError::internal("invalid verification categories"))?
+            }
+        } else {
+            verification
+                .map(|v| v.categories())
+                .unwrap_or_else(|| DetailedVerificationResult::default().categories())
+        };
 
         if share {
             let [hint, info, warning, error] =
@@ -1532,8 +1699,18 @@ impl McpServer {
 
         let mut redactor =
             codeforge_protocol::redaction::CredentialRedactor::from_arguments(arguments);
-        let mut correlation = correlation;
+        let recorded = op.map(|_| correlation.clone());
         redactor.value(&mut correlation);
+        let missing = codeforge_protocol::EvidenceCategory::ALL
+            .into_iter()
+            .filter(|category| {
+                *category != codeforge_protocol::EvidenceCategory::Unverified
+                    && !categories
+                        .iter()
+                        .any(|e| e.category == *category && e.status == VerificationStatus::Passed)
+            })
+            .map(|category| format!("{category:?}"))
+            .collect::<Vec<_>>();
         let mut categories = json!(categories);
         redactor.value(&mut categories);
         let artifacts =
@@ -1587,6 +1764,17 @@ impl McpServer {
                     "pending": artifacts.iter().map(|(name, _)| name).collect::<Vec<_>>(),
                 }))
             })?;
+            if let (Some(op), Some(original)) = (op, recorded) {
+                let mut recheck = original.clone();
+                op.reconcile(&root, &mut recheck)?;
+                if original != recheck {
+                    return Err(ToolError::new(
+                        "CF_EVIDENCE_CORRELATION",
+                        ErrorKind::Conflict,
+                        "operation changed before export",
+                    ));
+                }
+            }
             let evidence_dir = workspace.root().join(".codeforge").join("evidence");
             match std::fs::symlink_metadata(&evidence_dir) {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
@@ -1678,6 +1866,7 @@ impl McpServer {
                 "prev_hash": prev_hash,
                 "correlation": correlation,
                 "categories": categories,
+                "missing":missing,
                 "content_integrity": content_integrity,
                 "integrity_mismatches": mismatches,
                 "provenance": provenance,
@@ -1803,6 +1992,7 @@ impl McpServer {
                     "artifacts": index,
                     "correlation": correlation,
                     "categories": categories,
+                "missing":missing,
                     "content_integrity": content_integrity,
                     "integrity_mismatches": mismatches,
                     "provenance": provenance,
@@ -1852,6 +2042,7 @@ impl McpServer {
                 "redaction": redaction,
                 "correlation": correlation,
                 "categories": categories,
+                "missing":missing,
                 "content_integrity": "unverified",
                 "provenance": provenance,
                 "signature": "absent",
@@ -1965,6 +2156,38 @@ impl McpServer {
                 ),
             )
         };
+        for (key, value) in claimed {
+            if !matches!(key.as_str(), "preview_id" | "transaction_id" | "plan_hash")
+                || !value.is_string()
+            {
+                return Err(unbacked(format!("invalid claim {key}")));
+            }
+        }
+        if correlation["scope"] == "operation"
+            && (claimed.contains_key("transaction_id")
+                || claimed.contains_key("preview_id") && claimed.contains_key("plan_hash"))
+        {
+            let matched = correlation["transactions"]
+                .as_array()
+                .is_some_and(|entries| {
+                    entries.iter().any(|t| {
+                        claimed
+                            .get("preview_id")
+                            .is_none_or(|id| *id == t["preview_id"])
+                            && claimed
+                                .get("transaction_id")
+                                .is_none_or(|id| *id == t["transaction_id"])
+                            && (!claimed.contains_key("plan_hash")
+                                || (t["status"] == "committed"
+                                    && correlation["verification"]["source_state"]["transactions"]
+                                        [t["transaction_id"].as_str().unwrap_or_default()][0]
+                                        == "committed"))
+                    })
+                });
+            if !matched {
+                return Err(unbacked("transaction association".to_owned()));
+            }
+        }
         if let Some(transaction_id) = claimed.get("transaction_id").and_then(Value::as_str)
             && !correlation["transactions"]
                 .as_array()
@@ -1993,7 +2216,13 @@ impl McpServer {
         Ok(())
     }
 
-    fn store_preview(&self, id: String, root: PathBuf, preview: PreparedChange) {
+    fn store_preview(
+        &self,
+        id: String,
+        root: PathBuf,
+        preview: PreparedChange,
+        operation: Option<uuid::Uuid>,
+    ) {
         if let Ok(mut map) = self.previews.write() {
             map.retain(|_, stored| stored.created.elapsed() < PREVIEW_TTL);
             while map.len() >= MAX_PREVIEWS {
@@ -2010,6 +2239,7 @@ impl McpServer {
             map.insert(
                 id,
                 StoredPreview {
+                    operation,
                     root,
                     preview,
                     created: Instant::now(),

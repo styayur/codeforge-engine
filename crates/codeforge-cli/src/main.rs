@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
@@ -466,7 +466,7 @@ async fn main() -> ExitCode {
         Command::Baseline(args) => baseline(args).await,
         Command::Stats(args) => stats(args).await,
         Command::Ci(args) => ci(args).await,
-        Command::Fleet(args) => fleet(args).await,
+        Command::Fleet(args) => fleet(args, cancellation.clone()).await,
         Command::Context(args) => {
             let graph = codeforge_core::context::SourceGraph::build(&args.path, args.max_files);
             graph
@@ -657,6 +657,15 @@ async fn review(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
             report.duration_ms,
             diagnostics.len()
         );
+        for run in &report.coverage.external_runs {
+            display_line!(
+                "External {} {:?} (exit {:?}, reason {:?})",
+                run.tool,
+                run.status,
+                run.exit_code,
+                run.reason
+            );
+        }
         let missing_engines = report
             .coverage
             .engines
@@ -1009,7 +1018,7 @@ async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<(
                 candidate.rule_id
             );
         }
-        display_line!("Evidence: {:?}", report.verification.evidence_level());
+        print_evidence(&report.verification.categories());
         if let Some(benchmark) = report.benchmark {
             if benchmark.has_real_measurements() {
                 display_line!(
@@ -1027,9 +1036,22 @@ async fn optimize(args: CommonArgs, cancellation: CancellationToken) -> Result<(
     Ok(())
 }
 
+fn print_evidence(entries: &[codeforge_protocol::CategoryEvidence]) {
+    for entry in entries {
+        display_line!(
+            "Evidence {:?} ({}): {:?}",
+            entry.category,
+            entry.slot.as_deref().unwrap_or("no producer"),
+            entry.status
+        );
+    }
+}
+
 async fn verify(args: CommonArgs, cancellation: CancellationToken) -> Result<()> {
     let engine = open(&args.path)?;
-    let result = engine.verify_with_cancellation(true, cancellation).await?;
+    let result = engine
+        .verify_with_cancellation(true, cancellation.clone())
+        .await?;
     if args.json {
         print_json(&result)?;
     } else {
@@ -1037,7 +1059,10 @@ async fn verify(args: CommonArgs, cancellation: CancellationToken) -> Result<()>
         display_line!("Typecheck:   {:?}", result.typecheck.status);
         display_line!("Build:       {:?}", result.build.status);
         display_line!("Tests:       {:?}", result.tests.status);
-        display_line!("Evidence:    {:?}", result.evidence_level());
+        print_evidence(&result.categories());
+    }
+    if cancellation.is_cancelled() {
+        anyhow::bail!("verification cancelled");
     }
     Ok(())
 }
@@ -1137,6 +1162,10 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
         }
         BaselineCommand::Prune(args) => {
             let engine = open(&args.path)?;
+            let output = args
+                .apply
+                .then(|| engine.report_target(&args.file))
+                .transpose()?;
             let options = ReviewOptions {
                 languages: Vec::new(),
                 changed_only: false,
@@ -1167,6 +1196,11 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                     coverage.submitted_files, coverage.selected_files
                 ));
             }
+            for run in &coverage.external_runs {
+                if run.status != codeforge_protocol::VerificationStatus::Passed {
+                    scan_reasons.push(format!("{} review incomplete ({:?})", run.tool, run.status));
+                }
+            }
             let missing_lint_engines = coverage
                 .engines
                 .iter()
@@ -1188,11 +1222,16 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
                 complete: scan_reasons.is_empty(),
                 reasons: scan_reasons,
             };
-            let mut store = BaselineStore::load(&args.file)?;
+            let mut store = match &output {
+                Some(target) => BaselineStore::from_file(serde_json::from_slice(
+                    target.original().context("baseline is missing")?,
+                )?)?,
+                None => BaselineStore::load(resolve_cli_path(engine.root(), &args.file))?,
+            };
             let report =
                 store.prune_against(&report.diagnostics, engine.root(), scan, args.apply)?;
-            if args.apply {
-                store.save(&args.file)?;
+            if let Some(target) = output {
+                target.publish(&serde_json::to_vec_pretty(store.file())?)?;
             }
             if args.json {
                 print_json(&report)?;
@@ -1241,8 +1280,10 @@ async fn baseline(args: BaselineArgs) -> Result<()> {
             }
         }
         BaselineCommand::Migrate(args) => {
+            let engine = CodeForgeEngine::open(".")?;
+            let target = engine.report_target(&args.to)?;
             let (store, report) = BaselineStore::migrate_legacy(&args.from)?;
-            store.save(&args.to)?;
+            target.publish(&serde_json::to_vec_pretty(store.file())?)?;
             print_json(&report)?;
         }
     }
@@ -1338,22 +1379,23 @@ async fn show_baseline(args: BaselineShowArgs, review: bool) -> Result<()> {
 }
 
 async fn update_baseline(
-    path: &PathBuf,
-    repository: &PathBuf,
+    path: &Path,
+    repository: &Path,
     finding: &str,
     disposition: FindingDisposition,
     reason: Option<String>,
 ) -> Result<()> {
-    let mut store = if path.exists() {
-        BaselineStore::load(path)?
+    let engine = open(repository)?;
+    let output = engine.report_target(path)?;
+    let mut store = if let Some(bytes) = output.original() {
+        BaselineStore::from_file(serde_json::from_slice(bytes)?)?
     } else {
         BaselineStore::new()
     };
     if !store.set_disposition(finding, disposition, reason.clone())? {
-        let engine = open(repository)?;
         let report = engine
             .review_including_non_production(review_options(&CommonArgs {
-                path: repository.clone(),
+                path: repository.to_path_buf(),
                 json: false,
                 sarif: false,
                 changed: false,
@@ -1362,7 +1404,7 @@ async fn update_baseline(
                 external: true,
                 include_fixtures: true,
                 queue: false,
-                baseline: path.clone(),
+                baseline: path.to_path_buf(),
             }))
             .await?;
         let diagnostic = report
@@ -1377,7 +1419,7 @@ async fn update_baseline(
             .ok_or_else(|| anyhow::anyhow!("finding fingerprint not found: {finding}"))?;
         store.review(&diagnostic, engine.root(), disposition, reason)?;
     }
-    store.save(path)?;
+    output.publish(&serde_json::to_vec_pretty(store.file())?)?;
     display_line!("Updated {finding} to {disposition}.");
     Ok(())
 }
@@ -1446,6 +1488,11 @@ async fn beautify(args: CommonArgs) -> Result<()> {
 async fn ci(args: CiArgs) -> Result<()> {
     let _risk = parse_risk(&args.risk)?;
     let engine = open(&args.path)?;
+    let output = args
+        .sarif
+        .as_deref()
+        .map(|file| engine.report_target(file))
+        .transpose()?;
     let report = engine
         .review(ReviewOptions {
             languages: Vec::new(),
@@ -1471,7 +1518,7 @@ async fn ci(args: CiArgs) -> Result<()> {
     } else {
         Vec::new()
     };
-    if let Some(path) = &args.sarif {
+    if let Some(target) = output {
         let diagnostics = if args.new_only {
             let new_fingerprints = comparison
                 .as_ref()
@@ -1496,15 +1543,13 @@ async fn ci(args: CiArgs) -> Result<()> {
             report.diagnostics.clone()
         };
         let sarif = diagnostics_to_sarif(&diagnostics);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(&display_value(&sarif)?)?)?;
+        target.publish(&serde_json::to_vec_pretty(&display_value(&sarif)?)?)?;
     }
     if args.json {
         print_json(&serde_json::json!({
             "diagnostics": report.diagnostics,
             "assessments": assessments,
+            "coverage": report.coverage,
             "baseline": comparison,
             "verification": verification,
         }))?;
@@ -1546,7 +1591,7 @@ async fn ci(args: CiArgs) -> Result<()> {
     Ok(())
 }
 
-async fn fleet(args: FleetArgs) -> Result<()> {
+async fn fleet(args: FleetArgs, cancellation: CancellationToken) -> Result<()> {
     if let FleetSubcommand::Doctor(args) = &args.command {
         return fleet_doctor(args).await;
     }
@@ -1579,7 +1624,10 @@ async fn fleet(args: FleetArgs) -> Result<()> {
     options.include_external = run_args.external;
     options.benchmark_samples = run_args.samples;
     options.report_dir = run_args.report_dir.clone();
-    let summary = FleetRunner::new(config).run(options).await?;
+    let summary = FleetRunner::new(config)
+        .with_cancellation(cancellation)
+        .run(options)
+        .await?;
     print_fleet_summary(&summary, run_args.json, run_args.sarif)?;
     fleet_exit(&summary)
 }
@@ -1756,7 +1804,7 @@ fn parse_risk(value: &str) -> Result<codeforge_protocol::RiskLevel> {
     }
 }
 
-fn open(path: &PathBuf) -> Result<CodeForgeEngine> {
+fn open(path: &Path) -> Result<CodeForgeEngine> {
     CodeForgeEngine::open(path).with_context(|| format!("cannot open {}", path.display()))
 }
 
@@ -1867,13 +1915,56 @@ mod tests {
         assert_eq!(exit_code_for(&verification_failure), 2);
     }
 
-    // NOTE: "a fired token cancels an in-flight verify" is deliberately not
-    // tested here. The token is only consulted where the pipeline spawns real
-    // work (`run_command` checks it before each spawn); an empty workspace has
-    // no files and no configured verifier, so `verify_with_cancellation`
-    // honestly returns `syntax: Passed` ("0 source files parsed") rather than a
-    // cancellation. That cancellation behavior is proven at its own layer
-    // (`codeforge-verification` `pre_cancelled_token_short_circuits_spawn`,
-    // `codeforge-mcp` `stdio_cancellation`); the CLI's own contribution is the
-    // signal->token wiring above plus the exit-code mapping, both pinned here.
+    #[tokio::test]
+    async fn verify_observes_a_signal_while_the_command_runs() {
+        // Keep explicit grants inside a test subprocess so concurrent CLI
+        // tests retain their own host permissions.
+        let Some(root) = std::env::var_os("ERGONDESU_TEST_VERIFY_SIGNAL") else {
+            let temp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .envs(codeforge_protocol::spawn::inherited_environment_allowlist())
+                .env("ERGONDESU_TEST_VERIFY_SIGNAL", temp.path())
+                .env("ERGONDESU_ALLOW_EXECUTE", "1")
+                .env("ERGONDESU_ALLOW_PROGRAMS", "python")
+                .env("ERGONDESU_GRANT_WORKSPACES", temp.path())
+                .args([
+                    "--exact",
+                    "tests::verify_observes_a_signal_while_the_command_runs",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("\"cancelled\""), "{stdout}");
+            return;
+        };
+        let root = PathBuf::from(root);
+        std::fs::write(
+            root.join(".codeforge.toml"),
+            r#"[commands.test]
+program = "python"
+args = ["-c", "from pathlib import Path; import time; Path('running').touch(); time.sleep(30)"]
+"#,
+        )
+        .unwrap();
+        let Command::Verify(args) =
+            Cli::parse_from(["ergondesu", "verify", root.to_str().unwrap(), "--json"]).command
+        else {
+            unreachable!()
+        };
+        let token = CancellationToken::new();
+        let (result, ()) = tokio::join!(verify(args, token.clone()), async {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while !root.join("running").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("a live verification process");
+            cancel_token_on(token, async { Ok::<(), ()>(()) }).await;
+        });
+        assert_eq!(exit_code_for(&result.unwrap_err()), 7);
+    }
 }

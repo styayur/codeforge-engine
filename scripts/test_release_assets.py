@@ -1,12 +1,16 @@
 """Exercise release-set checks without issuing a tag or network request."""
 import contextlib
 import io
+import json
 from pathlib import Path
+import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
 
 import checksum_release_assets as assets
+import verify_release_download as readback
 
 
 class Inventory(unittest.TestCase):
@@ -104,6 +108,102 @@ class Inventory(unittest.TestCase):
             assets.validate_prerelease(self.root, "v2.0.0", "windows")
         (self.root / "ergondesu_2.0.0_x64_en-US.msi").touch()
         assets.validate_prerelease(self.root, "v2.0.0", "windows")
+
+
+class ReleaseReadback(unittest.TestCase):
+    def setUp(self):
+        self.source = readback.coordinates("v2.0.0", "a" * 40, "421", "2")
+        self.run = dict(id=421, event="push", run_attempt=2, path=readback.WORKFLOW,
+                        head_branch="v2.0.0", head_sha=self.source["commit"],
+                        repository=dict(id=1400085574, full_name="styayur/Ergondesu"))
+        self.asset = dict(name="checksums.txt", state="uploaded", size=12, digest="sha256:" + "b" * 64)
+        self.inventory = {"checksums.txt": dict(size=12, sha256="b" * 64)}
+        self.release = dict(id=9, draft=True, prerelease=False, assets=[self.asset],
+                            name="Ergondesu v2.0.0 — Genesis", tag_name="v2.0.0")
+
+    def test_source_and_sdk_in_actual_archive_must_match_separate_manifest_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for kind in ("cli", "mcp"):
+                for target in ("pc-windows-msvc.zip", "unknown-linux-gnu.tar.gz"):
+                    (directory / f"ergondesu-{kind}-v2.0.0-x86_64-{target}").write_bytes(b"fixture")
+            for suffix in ("x64-setup.exe", "x64_en-US.msi", "amd64.AppImage", "amd64.deb"):
+                (directory / f"ergondesu_2.0.0_{suffix}").write_bytes(b"fixture")
+            (directory / "source.json").write_text(json.dumps(self.source), encoding="utf-8")
+            sbom = dict(spdxVersion="SPDX-2.3", packages=[dict(name="serde"), dict(name="react")])
+            (directory / "sbom.spdx.json").write_text(json.dumps(sbom), encoding="utf-8")
+            manifest = directory / "checksums.txt"
+            for version in ("2.0.0", "2.0.0-rc.5"):
+                with tarfile.open(directory / "ergondesu-sdk-v2.0.0.tar.gz", "w:gz") as archive:
+                    for path, data in (
+                        ("Cargo.toml", f'workspace.package.version = "{version}"'.encode()),
+                        ("crates/ergondesu-sdk/Cargo.toml",
+                         b'package.name = "ergondesu-sdk"\npackage.version.workspace = true'),
+                    ):
+                        item = tarfile.TarInfo("ergondesu-sdk-v2.0.0/" + path)
+                        item.size = len(data)
+                        archive.addfile(item, io.BytesIO(data))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    assets.generate(directory)
+                    pinned = assets.digest(manifest)
+                    if version == "2.0.0":
+                        self.assertEqual(len(readback.verify_local(directory, self.source, pinned)), 12)
+                        with self.assertRaisesRegex(SystemExit, "independent checksum"):
+                            readback.verify_local(directory, self.source, "f" * 64)
+                        with self.assertRaisesRegex(SystemExit, "identity"):
+                            readback.verify_local(directory, dict(self.source, attempt="1"), pinned)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "SDK version"):
+                            readback.verify_local(directory, self.source, pinned)
+                manifest.unlink()
+
+    def check_remote(self, stage="draft", *, commit=None, run=None, pages=None, latest=9):
+        responses = [{"sha": commit or self.source["commit"]}, run or self.run,
+                     pages or [[], [self.release]], {"id": latest}]
+        with mock.patch.object(readback, "api", side_effect=responses):
+            return readback.check_remote(self.source, self.inventory, stage)
+
+    def test_remote_rejects_wrong_source_or_competing_draft(self):
+        self.assertEqual(self.check_remote(), 9)
+        with self.assertRaisesRegex(SystemExit, "live tag"):
+            self.check_remote(commit="d" * 40)
+        for change in (dict(run_attempt=1), dict(path="wrong.yml"), dict(event="workflow_dispatch"),
+                       dict(repository=dict(id=0, full_name=readback.REPO))):
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "workflow identity"):
+                self.check_remote(run=dict(self.run, **change))
+        with self.assertRaisesRegex(SystemExit, "ambiguous release"):
+            self.check_remote(pages=[[self.release], [self.release]])
+
+    def test_rejects_remote_size_digest_and_incomplete_upload(self):
+        for change in (dict(size=13), dict(digest="sha256:" + "c" * 64), dict(state="starter")):
+            release = dict(self.release, assets=[dict(self.asset, **change)])
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "asset mismatch"):
+                self.check_remote(pages=[[release]])
+
+    def test_stable_public_must_be_latest_and_not_a_prerelease(self):
+        with self.assertRaisesRegex(SystemExit, "publication state"):
+            self.check_remote("public")
+        self.release["draft"] = False
+        with self.assertRaisesRegex(SystemExit, "Latest"):
+            self.check_remote("public", latest=8)
+        self.assertEqual(self.check_remote("public"), 9)
+        self.release["prerelease"] = True
+        with self.assertRaisesRegex(SystemExit, "publication state"):
+            self.check_remote("public")
+
+    def test_attestation_required_for_payload_and_checksum_manifest(self):
+        names = ["checksums.txt", "source.json", "ergondesu_2.0.0_x64_en-US.msi"]
+        with mock.patch("subprocess.run") as verify:
+            readback.attest(Path("download"), self.source, dict.fromkeys(names))
+            self.assertEqual([Path(call.args[0][3]).name for call in verify.call_args_list], names)
+            for call in verify.call_args_list:
+                self.assertTrue(call.kwargs["check"])
+                for value in ("refs/tags/v2.0.0", "a" * 40, "styayur/Ergondesu/.github/workflows/release.yml",
+                              "https://slsa.dev/provenance/v1"):
+                    self.assertIn(value, call.args[0])
+            verify.side_effect = subprocess.CalledProcessError(1, "gh")
+            with self.assertRaises(subprocess.CalledProcessError):
+                readback.attest(Path("download"), self.source, self.inventory)
 
 
 if __name__ == "__main__":

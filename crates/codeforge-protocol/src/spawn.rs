@@ -24,6 +24,7 @@ pub fn inherited_environment_allowlist() -> BTreeMap<String, String> {
             "SystemDrive",
             "windir",
             "USERPROFILE",
+            "LOCALAPPDATA", // Windows default toolchain cache (e.g. Go).
             "TEMP",
             "TMP",
             "RUSTUP_HOME",

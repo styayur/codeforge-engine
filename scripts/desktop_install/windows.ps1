@@ -1,10 +1,11 @@
-# Installs the published NSIS desktop installers on a clean Windows runner and records
-# install, upgrade, launch, one UI interaction and uninstall. Signature status is
-# recorded, never asserted: the published assets are unsigned and no key is used here.
+# Exercise an NSIS upgrade on a fresh Windows runner. Genesis distribution jobs
+# also install MSI independently after NSIS removal. Signing is enforced during
+# packaging if configured. Record Authenticode on the actual tested bytes.
 param(
     [Parameter(Mandatory)] [string] $FromTag,
     [Parameter(Mandatory)] [string] $ToTag,
     [string] $CandidateDir,
+    [string] $ReadbackDir,
     [Parameter(Mandatory)] [string] $OutDir
 )
 $ErrorActionPreference = 'Stop'
@@ -106,6 +107,24 @@ function Wait-Until([scriptblock] $Condition, [int] $Seconds, [string] $What) {
 function Get-Installer([string] $Tag) {
     if ($Tag -cnotmatch '^v[0-9][0-9A-Za-z.-]+$') { throw 'unexpected release tag' }
     $dir = Join-Path $Work $Tag
+    if ($ReadbackDir -and $Tag -eq $ToTag) {
+        if ($CandidateDir -or $Tag -cne 'v2.0.0' -or $Tag -cne $env:RELEASE_TAG) {
+            throw 'unexpected release readback request'
+        }
+        $env:GH_TOKEN = $null
+        python -X utf8 scripts/verify_release_native.py $ReadbackDir | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'invalid release inventory' }
+        $setup = Get-Item -LiteralPath (Join-Path $ReadbackDir "ergondesu_$($Tag.Substring(1))_x64-setup.exe")
+        $script:ReadbackMsi = Get-Item -LiteralPath (Join-Path $ReadbackDir "ergondesu_$($Tag.Substring(1))_x64_en-US.msi")
+        foreach ($item in @($setup, $script:ReadbackMsi)) {
+            Step 'release_readback' @{
+                tag = $Tag; asset = $item.Name; checksum_matches_release = $true
+                sha256 = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                authenticode = [string](Get-AuthenticodeSignature -LiteralPath $item.FullName).Status
+            }
+        }
+        return $setup.FullName
+    }
     if ($CandidateDir -and $Tag -eq $ToTag) {
         $items = @(Get-ChildItem -LiteralPath $CandidateDir -Filter '*_x64-setup.exe' -File)
         if ($items.Count -ne 1) { throw 'expected exactly one internal installer' }
@@ -187,7 +206,7 @@ function Stop-App($App) {
     }
 }
 
-function Open-Repository($App, [string] $Path) {
+function Open-Repository($App, [string] $Path, [string] $Screenshot = 'interaction-open-repository') {
     $button = Wait-Until { Find-Named $App.Root 'Open Repository' } 30 'Open Repository button'
     $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     # The dialog is owned by the main window, so UIA exposes it beneath that window rather than at the desktop root.
@@ -214,7 +233,7 @@ function Open-Repository($App, [string] $Path) {
     $null = Wait-Until { -not ([FolderDialogWin32]::IsWindow($hwnd)) } 30 'folder dialog to close'
     $name = Split-Path -Leaf $Path
     $null = Wait-Until { (Find-Named $App.Root $name) -and (Find-Named $App.Root 'Languages') } 90 'workspace summary'
-    Save-Screenshot 'interaction-open-repository'
+    Save-Screenshot $Screenshot
     Step 'interaction' @{ action = 'Open Repository button -> native folder dialog -> open_workspace'; folder_field = "win32:$($script:found.Item2)"; folder_field_read_back_matches = $true; dialog_closed = $true; workspace_heading_rendered = $name; languages_section_rendered = $true }
 }
 
@@ -224,6 +243,57 @@ function Get-TreeDigest([string] $Path) {
     }
     $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
+
+function Test-StandaloneMsi([string] $FixturePath, [string] $ExpectedTree, [string] $ExpectedSentinel,
+                            [string] $PreviousExecutable) {
+    $msi = $script:ReadbackMsi.FullName
+    $dir = Join-Path $Work 'msi-install'
+    # WiX can reuse a previously registered Tauri path. Only accept a new file
+    # in the requested, default or recorded install location on this runner.
+    $exe = $null
+    $locations = @(
+        (Join-Path $dir 'codeforge-desktop.exe'),
+        (Join-Path $env:ProgramFiles 'CodeForge Engine\codeforge-desktop.exe'),
+        $PreviousExecutable
+    ) | Sort-Object -Unique
+    if (Test-Path -LiteralPath $locations | Where-Object { $_ }) { throw 'unexpected pre-existing MSI executable' }
+    $installed = Start-Process -FilePath msiexec.exe -PassThru -Wait -WindowStyle Hidden -ArgumentList @(
+        '/i', ('"{0}"' -f $msi), '/qn', '/norestart', ('INSTALLDIR="{0}"' -f $dir))
+    if ($installed.ExitCode -ne 0) { throw "MSI install failed with $($installed.ExitCode)" }
+    try {
+        $created = @($locations | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+        if ($created.Count -ne 1) { throw "expected one installed MSI binary, found $($created.Count)" }
+        $exe = $created[0]
+        $item = Get-Item -LiteralPath $exe
+        $version = $item.VersionInfo.ProductVersion
+        if ($version -ne $ToTag.Substring(1)) { throw "unexpected MSI executable version $version" }
+        Step 'msi_install' @{
+            product_version = $version; installer_exit = $installed.ExitCode
+            executable_sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            authenticode = [string](Get-AuthenticodeSignature -LiteralPath $exe).Status
+        }
+        $app = Start-App @{ Exe = $exe } 'msi'
+        try {
+            Open-Repository $app $FixturePath 'interaction-open-repository-msi'
+        } finally {
+            Stop-App $app
+        }
+        if ((Get-TreeDigest $FixturePath) -ne $ExpectedTree) { throw 'MSI open modified the fixture' }
+    } finally {
+        $removed = Start-Process -FilePath msiexec.exe -PassThru -Wait -WindowStyle Hidden -ArgumentList @(
+            '/x', ('"{0}"' -f $msi), '/qn', '/norestart')
+        if ($removed.ExitCode -ne 0 -or ($exe -and (Test-Path -LiteralPath $exe))) {
+            throw "MSI removal failed with $($removed.ExitCode)"
+        }
+    }
+    if ((Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash -ne $ExpectedSentinel) {
+        throw 'MSI install or removal changed user data'
+    }
+    Step 'msi_uninstall' @{
+        uninstaller_exit = $removed.ExitCode; executable_removed = $true; sentinel_kept = $true
+        fixture_tree_unchanged_by_open = $true
+    }
 }
 
 try {
@@ -245,6 +315,9 @@ try {
     $modern = $CandidateDir -or ((Split-Path -Leaf $toSetup) -like 'ergondesu_*')
     $Product = if ($modern) { 'Ergondesu' } else { 'CodeForge Engine' }
     $new = Install-Silently $toSetup $ToTag
+    if ($ReadbackDir -and (Get-Item -LiteralPath $new.Exe).VersionInfo.ProductVersion -ne $ToTag.Substring(1)) {
+        throw 'NSIS executable version mismatch'
+    }
     $entries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
         ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -in @('CodeForge Engine', 'Ergondesu') })
     Step 'upgrade' @{ from = $FromTag; to = $ToTag; same_install_dir = ($old.Dir -eq $new.Dir); uninstall_entries = $entries.Count; sentinel_kept = (Test-Path $sentinel) }
@@ -274,6 +347,7 @@ try {
     $null = Wait-Until { -not (Get-UninstallEntry) -and -not (Test-Path $new.Exe) } 120 'uninstall to finish'
     if ((Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash -ne $sentinelHash) { throw 'uninstall changed user data' }
     Step 'uninstall' @{ uninstaller_exit = $process.ExitCode; uninstall_entry_removed = $true; executable_removed = $true; install_dir_remaining = (Test-Path $new.Dir); webview_data_dir_remaining = (Test-Path $dataDir) }
+    if ($ReadbackDir) { Test-StandaloneMsi $fixture $before $sentinelHash $new.Exe }
     $Record.outcome = 'pass'
 }
 catch {

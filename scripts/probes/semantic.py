@@ -71,6 +71,8 @@ def main(binary):
                     raise RuntimeError("semantic acceptance failed: " + repr(value))
                 if not any(x["from"] == path and x["to"] == expected for x in value["edges"]):
                     raise RuntimeError("semantic acceptance failed: " + repr(value))
+                if (root / "Cargo.lock").exists():
+                    raise RuntimeError("semantic provider generated a workspace lock file")
 
 
 if __name__ == "__main__":

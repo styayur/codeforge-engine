@@ -8,7 +8,7 @@ use codeforge_fleet::{FleetCommand, FleetConfig, FleetRunOptions, FleetRunner};
 use codeforge_protocol::redaction::{display_text, display_value};
 use codeforge_protocol::{
     CancellationToken, Diagnostic, EngineStatus, FindingDisposition, Patch, RiskLevel,
-    VerificationResult, WorkspaceSummary,
+    WorkspaceSummary,
 };
 use serde::Serialize;
 use tauri::State;
@@ -206,7 +206,6 @@ async fn run_verification(
     let result = engine.verify_with_cancellation(full, token).await;
     *state.verification.lock().await = None;
     result
-        .map(VerificationResult::from)
         .map_err(|error| display_text(&error.to_string()))
         .and_then(present)
 }
@@ -280,17 +279,23 @@ async fn save_finding_disposition(
     state: State<'_, DesktopState>,
 ) -> Result<serde_json::Value, String> {
     let engine = current_engine(&state).await?;
-    let path = engine.root().join(".codeforge").join("baseline.json");
-    let mut store = if path.exists() {
-        BaselineStore::load(&path).map_err(|error| display_text(&error.to_string()))?
+    let target = engine
+        .report_target(std::path::Path::new(".codeforge/baseline.json"))
+        .map_err(|error| display_text(&error.to_string()))?;
+    let mut store = if let Some(bytes) = target.original() {
+        let file =
+            serde_json::from_slice(bytes).map_err(|error| display_text(&error.to_string()))?;
+        BaselineStore::from_file(file).map_err(|error| display_text(&error.to_string()))?
     } else {
         BaselineStore::new()
     };
     let entry = store
         .review(&diagnostic, engine.root(), disposition, reason)
         .map_err(|error| display_text(&error.to_string()))?;
-    store
-        .save(&path)
+    let bytes = serde_json::to_vec_pretty(store.file())
+        .map_err(|error| display_text(&error.to_string()))?;
+    target
+        .publish(&bytes)
         .map_err(|error| display_text(&error.to_string()))?;
     present(entry)
 }
@@ -327,3 +332,6 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("failed to run CodeForge desktop");
 }
+
+#[cfg(test)]
+mod tests;

@@ -14,6 +14,10 @@ use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 use uuid::Uuid;
 
+mod operation;
+mod replace;
+pub use operation::OperationTransaction;
+
 #[derive(Debug, thiserror::Error)]
 pub enum TransformError {
     #[error("workspace path does not exist: {0}")]
@@ -99,6 +103,7 @@ pub struct ApplyOptions {
 pub struct TransactionManager {
     workspace_root: PathBuf,
     root: WorkspacePath,
+    operation: Option<(Uuid, Uuid)>,
 }
 
 // A failed barrier after a rename is an indeterminate commit. Never remove
@@ -123,6 +128,7 @@ impl TransactionManager {
         Ok(Self {
             workspace_root,
             root,
+            operation: None,
         })
     }
 
@@ -209,6 +215,25 @@ impl TransactionManager {
 
         let _lock = acquire_lock(&self.root)?;
 
+        self.ensure_no_pending()?;
+        let (operation_id, request_id) = self
+            .operation
+            .unwrap_or_else(|| (Uuid::new_v4(), Uuid::new_v4()));
+        let prior = if self.operation.is_some() {
+            // Serialized with the commit. Two processes cannot consume the same preview.
+            let entries = self.operation_history(operation_id)?;
+            if entries
+                .iter()
+                .any(|entry| entry.preview_id == prepared.patch.id)
+            {
+                return Err(TransformError::StalePreview(
+                    prepared.patch.id.clone().into(),
+                ));
+            }
+            entries
+        } else {
+            Vec::new()
+        };
         let mut targets = Vec::with_capacity(prepared.files.len());
         for file in &prepared.files {
             let target = self.resolve_and_validate(&file.relative_path)?;
@@ -247,8 +272,22 @@ impl TransactionManager {
                 prepared.patch.id.clone(),
             ));
         }
-        self.ensure_no_pending()?;
         let mut transaction = StoredTransactionRecord {
+            evidence: Some(codeforge_protocol::TransactionEvidence {
+                sensitivity: "sensitive".into(),
+                sequence: prior.len() as u64,
+                prev_hash: prior
+                    .last()
+                    .map(|e| e.integrity.clone())
+                    .unwrap_or_default(),
+                schema_version: 1,
+                evidence_id: Uuid::new_v4(),
+                operation_id,
+                request_id,
+                workspace_hash: self.workspace_hash(),
+                preview_id: prepared.patch.id.clone(),
+                codeforge_version: env!("CARGO_PKG_VERSION").to_owned(),
+            }),
             id: Uuid::new_v4().to_string(),
             created_at: Timestamp::now(),
             title: title.into(),
@@ -276,6 +315,12 @@ impl TransactionManager {
         }
         let pending = self.history_path(&transaction.id).with_extension("pending");
         self.stage_record(&transaction, &pending)?;
+        #[cfg(test)]
+        if std::env::var_os("ERGONDESU_TEST_PRE_COMMIT").as_deref()
+            == Some(self.workspace_root.as_os_str())
+        {
+            std::process::exit(84);
+        }
         let mut written = Vec::<PathBuf>::new();
         for (file, target) in prepared.files.iter().zip(targets) {
             if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
@@ -316,7 +361,20 @@ impl TransactionManager {
             self.rollback(&transaction.id, prepared, &written);
             return Err(error.into());
         }
-        sync_parent(&history)?;
+        // The commit point includes its operation evidence. No cache or index update
+        // is needed to find it, including after a crash before the reply.
+        sync_parent(&history).map_err(|e| {
+            std::io::Error::other(format!(
+                "transaction {} committed, directory sync unconfirmed: {e}",
+                transaction.id
+            ))
+        })?;
+        #[cfg(test)]
+        if std::env::var_os("ERGONDESU_TEST_POST_COMMIT").as_deref()
+            == Some(self.workspace_root.as_os_str())
+        {
+            std::process::exit(85);
+        }
         Ok(transaction)
     }
 
@@ -374,12 +432,20 @@ impl TransactionManager {
         staged.write_all(content.as_bytes())?;
         staged.as_file().set_permissions(permissions)?;
         staged.as_file().sync_all()?;
+        #[cfg(windows)]
+        let _deny_in_place_writers = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ | FILE_SHARE_DELETE. Deny existing or new
+            // in-place writers while still allowing ReplaceFileW.
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 4)
+                .open(path)?
+        };
         if !self.matches_file(path, expected) {
             return Err(TransformError::StalePreview(relative_form(target)));
         }
-        staged.persist(path).map_err(|error| error.error)?;
-        sync_parent(path)?;
-        Ok(())
+        self.install(staged, path, expected, content)
     }
 
     fn rollback(&self, transaction_id: &str, prepared: &PreparedChange, written: &[PathBuf]) {
@@ -495,6 +561,9 @@ impl TransactionManager {
             fs::rename(source, &finish)?;
             sync_parent(&finish)?;
         }
+        if path.with_extension("revoked").try_exists()? {
+            self.record_revocation(&record)?;
+        }
         Ok(())
     }
 
@@ -548,8 +617,14 @@ impl TransactionManager {
                 return Err(error);
             }
         }
+        for (target, file) in &targets {
+            if !self.matches_file(target.absolute(), &file.before_hash) {
+                return Err(TransformError::UndoConflict(file.path.clone()));
+            }
+        }
         fs::rename(undoing, &revoked)?;
         sync_parent(&revoked)?;
+        self.record_revocation(&transaction)?;
         Ok(transaction)
     }
 
@@ -607,7 +682,7 @@ impl TransactionManager {
     /// is proven. Same algorithm as every other surface (`codeforge-protocol::path`),
     /// and the result is the bound type so `fs::write` has no other source.
     fn resolve_and_validate(&self, path: &Path) -> Result<WorkspacePath, TransformError> {
-        WorkspacePath::bind(&self.workspace_root, path).map_err(|error| {
+        let bound = WorkspacePath::bind(&self.workspace_root, path).map_err(|error| {
             let escaped = |target: &Path| self.workspace_root.join(target);
             match error {
                 // An unresolvable target stays reported as an escape rather than as
@@ -622,7 +697,16 @@ impl TransactionManager {
                     TransformError::from(crate::TransformFailure::ReservedDeviceName { name, path })
                 }
             }
-        })
+        })?;
+        let relative = relative_form(&bound);
+        if relative.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            let name = name.trim_end_matches([' ', '.']);
+            name.eq_ignore_ascii_case(".codeforge") || name.eq_ignore_ascii_case(".git")
+        }) {
+            return Err(TransformError::OutsideWorkspace(relative));
+        }
+        Ok(bound)
     }
 
     #[cfg(test)]
@@ -689,6 +773,17 @@ impl TransactionManager {
     }
 
     fn verify_integrity(&self, record: &StoredTransactionRecord) -> Result<(), TransformError> {
+        if let Some(evidence) = &record.evidence
+            && (evidence.schema_version != 1
+                || evidence.sensitivity != "sensitive"
+                || record.integrity.is_none()
+                || evidence.preview_id != record.patch.id
+                || evidence.preview_id.is_empty()
+                || evidence.codeforge_version.is_empty()
+                || evidence.workspace_hash.len() != 64)
+        {
+            return Err(TransformError::CorruptTransaction(record.id.clone()));
+        }
         if let Some(expected) = &record.integrity
             && (integrity_of(record)? != *expected
                 || record.files.iter().any(|file| {
@@ -900,6 +995,46 @@ mod tests {
     }
 
     #[test]
+    fn external_writer_at_exchange_is_preserved() {
+        const NAME: &str = "tests::external_writer_at_exchange_is_preserved";
+        if let Some(p) = std::env::var_os("ERGONDESU_TEST_RACER") {
+            let path = PathBuf::from(p).with_extension("rs");
+            let mut outsider = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+            outsider.write_all(b"third").unwrap();
+            // An editor may rotate the original object and then publish a
+            // new one even if the original denies write sharing.
+            fs::rename(&path, path.with_extension("editor-saved")).unwrap();
+            outsider.persist_noclobber(path).unwrap();
+            return;
+        }
+        if let Some(p) = std::env::var_os("ERGONDESU_TEST_FINAL_RACE") {
+            let path = PathBuf::from(p);
+            let (manager, change) = two_files(path.parent().unwrap());
+            let err = manager
+                .apply(
+                    &change,
+                    "conflict",
+                    VerificationResult::default(),
+                    vec![],
+                    ApplyOptions { force: true },
+                )
+                .unwrap_err();
+            assert!(matches!(err, TransformError::StalePreview(_)), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), b"third");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().canonicalize().unwrap().join("a.rs");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env("ERGONDESU_TEST_FINAL_RACE", &file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read(file).unwrap(), b"third");
+    }
+
+    #[test]
     fn modified_preview_is_never_executed_even_with_force() {
         let dir = tempfile::tempdir().unwrap();
         let (manager, mut change) = two_files(dir.path());
@@ -973,6 +1108,75 @@ mod tests {
             original
         );
         assert!(manager.history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn durable_operation_at_commit_boundaries() {
+        const OP: &str = "ERGONDESU_TEST_OPERATION";
+        const PRE: &str = "ERGONDESU_TEST_PRE_COMMIT";
+        const POST: &str = "ERGONDESU_TEST_POST_COMMIT";
+        if let Ok(id) = std::env::var(OP) {
+            let root = std::env::var_os(PRE)
+                .or_else(|| std::env::var_os(POST))
+                .unwrap();
+            let (manager, mut change) = two_files(Path::new(&root));
+            change.patch.id = id.clone();
+            manager
+                .with_operation(id.parse().unwrap(), Uuid::new_v4())
+                .apply(
+                    &change,
+                    "crash",
+                    VerificationResult::default(),
+                    vec![],
+                    ApplyOptions { force: true },
+                )
+                .unwrap();
+            panic!("crash point was not reached");
+        }
+        for (var, code, status) in [(PRE, 84, "pending"), (POST, 85, "committed")] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let op = Uuid::new_v4();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::durable_operation_at_commit_boundaries"])
+                .env(var, &root)
+                .env(OP, op.to_string())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            assert_eq!(child.wait().unwrap().code(), Some(code));
+            let manager = TransactionManager::new(&root).unwrap();
+            let history = manager.operation_history(op).unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].status, status);
+            assert_eq!(history[0].preview_id, op.to_string());
+            let lock = root.join(".codeforge/workspace.lock");
+            assert!(
+                fs::read_to_string(&lock)
+                    .unwrap()
+                    .starts_with(&format!("{pid}-"))
+            );
+            fs::rename(lock, root.join("archived-lock")).unwrap();
+            let id = &history[0].transaction_id;
+            if var == PRE {
+                manager.recover(id).unwrap();
+                manager.recover(id).unwrap();
+                assert_eq!(manager.operation_history(op).unwrap()[0].status, "aborted");
+            } else {
+                assert_eq!(fs::read(root.join("a.rs")).unwrap(), b"new");
+                manager.undo(id).unwrap();
+                let receipt = manager.history_path(id).with_extension("revocation");
+                let stored = fs::read(&receipt).unwrap();
+                fs::rename(&receipt, root.join("saved-receipt")).unwrap();
+                assert!(manager.operation_history(op).unwrap()[0].receipt_pending);
+                manager.recover(id).unwrap();
+                assert_eq!(fs::read(&receipt).unwrap(), stored);
+                assert!(!manager.operation_history(op).unwrap()[0].receipt_pending);
+            }
+            for file in ["a.rs", "b.rs"] {
+                assert_eq!(fs::read(root.join(file)).unwrap(), b"old");
+            }
+        }
     }
 
     #[test]

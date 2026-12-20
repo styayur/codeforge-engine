@@ -158,6 +158,24 @@ impl TaskLedger {
         f(record)
     }
 
+    pub(crate) fn live_operation(&self, key: &str, root: &Path) -> bool {
+        self.live_state()
+            .records
+            .get(key)
+            .is_some_and(|r| !r.mixed_workspaces && r.root.as_deref() == Some(root))
+    }
+
+    pub(crate) fn issued_plan(&self, key: &str, hash: &str) -> bool {
+        self.live_state()
+            .records
+            .get(key)
+            .is_some_and(|record| record.plans.iter().any(|plan| plan.plan_hash == hash))
+    }
+
+    pub(crate) fn touch_operation(&self, key: &str, root: &Path) {
+        self.with_record(key, root, |_| {});
+    }
+
     /// Records that a preview was produced for this request and workspace.
     pub fn record_preview(&self, request_id: &str, root: &Path, preview_id: &str) {
         self.with_record(request_id, root, |record| {

@@ -463,29 +463,46 @@ impl ScopedVerificationPlan {
 
 impl VerificationPipeline {
     pub async fn run_detailed(&self, plan: ScopedVerificationPlan) -> DetailedVerificationResult {
-        let syntax = self.run_optional_detailed(plan.syntax).await;
-        let typecheck = self.run_optional_detailed(plan.typecheck).await;
-        let build = self.run_optional_detailed(plan.build).await;
-        let tests = self.run_optional_detailed(plan.tests).await;
-        let fuzz = self.run_optional_detailed(plan.fuzz).await;
-        let differential = self.run_optional_detailed(plan.differential).await;
-        let equivalence = self.run_optional_detailed(plan.equivalence).await;
-        let benchmark = self.run_optional_detailed(plan.benchmark).await;
-        DetailedVerificationResult {
-            syntax,
-            typecheck,
-            build,
-            tests,
-            fuzz,
-            differential,
-            equivalence,
-            benchmark,
+        self.run_with_evidence(plan).await.0
+    }
+
+    /// Capture execution metadata alongside the exact results. Older APIs
+    /// project the same checks and do not need a new public struct field.
+    pub async fn run_with_evidence(
+        &self,
+        plan: ScopedVerificationPlan,
+    ) -> (DetailedVerificationResult, Vec<serde_json::Value>) {
+        let mut results = DetailedVerificationResult::default();
+        let mut receipts = Vec::new();
+        for (command, check) in [
+            (plan.syntax, &mut results.syntax),
+            (plan.typecheck, &mut results.typecheck),
+            (plan.build, &mut results.build),
+            (plan.tests, &mut results.tests),
+            (plan.fuzz, &mut results.fuzz),
+            (plan.differential, &mut results.differential),
+            (plan.equivalence, &mut results.equivalence),
+            (plan.benchmark, &mut results.benchmark),
+        ] {
+            let mut fields = serde_json::json!({"stdout_hash":null,"stderr_hash":null,"env_digest":null,"cwd":null,"redaction":null});
+            *check = self.run_recorded(command, &mut fields).await;
+            receipts.push(fields);
         }
+        (results, receipts)
     }
 
     pub async fn run_optional_detailed(
         &self,
         command: Option<ScopedCommandSpec>,
+    ) -> DetailedVerificationCheck {
+        let mut receipt = serde_json::json!({});
+        self.run_recorded(command, &mut receipt).await
+    }
+
+    async fn run_recorded(
+        &self,
+        command: Option<ScopedCommandSpec>,
+        receipt: &mut serde_json::Value,
     ) -> DetailedVerificationCheck {
         match command {
             None => DetailedVerificationCheck::skipped("no verifier configured"),
@@ -496,7 +513,11 @@ impl VerificationPipeline {
                     &command.env,
                 );
                 let command_line = redactor.command(&raw_command);
-                match self.run_scoped_command(command).await {
+                receipt["env_digest"] = serde_json::json!(digest(
+                    &serde_json::to_vec(&command.env).expect("string environment")
+                ));
+                receipt["cwd"] = serde_json::json!(command.cwd);
+                let check = match self.run_captured(command, receipt).await {
                     Ok(result) if result.success() => {
                         let summary = summarize_process(&result, &mut redactor);
                         DetailedVerificationCheck {
@@ -546,7 +567,9 @@ impl VerificationPipeline {
                             reason: Some(reason.to_owned()),
                         }
                     }
-                }
+                };
+                receipt["redaction"] = redactor.metadata();
+                check
             }
         }
     }
@@ -554,6 +577,15 @@ impl VerificationPipeline {
     pub async fn run_scoped_command(
         &self,
         spec: ScopedCommandSpec,
+    ) -> Result<ProcessResult, VerificationError> {
+        let mut receipt = serde_json::json!({});
+        self.run_captured(spec, &mut receipt).await
+    }
+
+    async fn run_captured(
+        &self,
+        spec: ScopedCommandSpec,
+        receipt: &mut serde_json::Value,
     ) -> Result<ProcessResult, VerificationError> {
         let started = Instant::now();
         let (mut child, tree) = spawn_scoped(&spec, false)?;
@@ -588,7 +620,20 @@ impl VerificationPipeline {
         let (status, stdout, stderr, timed_out, output_truncated) = match outcome {
             Ok(result) => {
                 let (status, (stdout, out_cut), (stderr, err_cut)) = result?;
-                (Some(status), stdout, stderr, false, out_cut || err_cut)
+                receipt["stdout_hash"] = serde_json::json!(digest(&stdout));
+                receipt["stderr_hash"] = serde_json::json!(digest(&stderr));
+                receipt["capture_scope"] = serde_json::json!(if out_cut || err_cut {
+                    "bounded_prefix"
+                } else {
+                    "complete"
+                });
+                (
+                    Some(status),
+                    String::from_utf8_lossy(&stdout).into_owned(),
+                    String::from_utf8_lossy(&stderr).into_owned(),
+                    false,
+                    out_cut || err_cut,
+                )
             }
             Err(_) => {
                 // Also close descendants holding inherited pipes after parent exit.
@@ -612,7 +657,15 @@ impl VerificationPipeline {
     }
 }
 
-async fn read_limited<R>(mut reader: R, limit: usize) -> std::io::Result<(String, bool)>
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+async fn read_limited<R>(mut reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)>
 where
     R: AsyncRead + Unpin,
 {
@@ -632,7 +685,7 @@ where
             truncated = true;
         }
     }
-    Ok((String::from_utf8_lossy(&output).into_owned(), truncated))
+    Ok((output, truncated))
 }
 
 /// Poll the shared flag every ~20 ms. Not an `async` notification primitive,
@@ -857,6 +910,24 @@ fn spawn_scoped(
             },
         ));
     }
+    // Some Windows toolchains cannot create relative files in a verbatim
+    // working directory. Use the short disk spelling only after proving it
+    // round-trips to the already-authorized canonical directory.
+    #[cfg(windows)]
+    let cwd = {
+        use std::path::{Component, Prefix};
+        if matches!(cwd.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+        {
+            cwd.to_str()
+                .and_then(|s| s.get(4..))
+                .filter(|s| s.encode_utf16().count() < 248)
+                .map(PathBuf::from)
+                .filter(|p| p.canonicalize().is_ok_and(|resolved| resolved == cwd))
+                .unwrap_or(cwd)
+        } else {
+            cwd
+        }
+    };
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)

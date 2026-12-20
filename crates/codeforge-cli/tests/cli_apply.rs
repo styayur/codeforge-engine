@@ -117,6 +117,32 @@ fn apply_history_and_undo_round_trip() {
     let records: serde_json::Value = serde_json::from_str(&stdout(&history)).expect("history json");
     assert_eq!(records[0]["id"], transaction_id);
 
+    let record = workspace
+        .path()
+        .join(".codeforge/history")
+        .join(format!("{transaction_id}.json"));
+    let bytes = fs::read(&record).unwrap();
+    let journal: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let evidence = &journal["evidence"];
+    for field in [
+        "request_id",
+        "operation_id",
+        "workspace_hash",
+        "evidence_id",
+        "preview_id",
+    ] {
+        assert!(
+            evidence[field].as_str().is_some_and(|s| !s.is_empty()),
+            "{field}"
+        );
+    }
+    assert_eq!(evidence["preview_id"], journal["patch"]["id"]);
+    assert!(
+        !run(&["undo", &root, "--transaction", &transaction_id])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&record).unwrap(), bytes);
     let undo = authorized(&["undo", &root, "--transaction", &transaction_id, "--json"]);
     assert!(
         undo.status.success(),
@@ -129,6 +155,12 @@ fn apply_history_and_undo_round_trip() {
             .contains("values.len() == 0")
     );
 
+    assert_eq!(fs::read(record.with_extension("revoked")).unwrap(), bytes);
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(record.with_extension("revocation")).unwrap()).unwrap();
+    assert_eq!(receipt["status"], "revoked");
+    assert_eq!(receipt["operation_id"], evidence["operation_id"]);
+    assert_eq!(receipt["prev_hash"], journal["integrity"]);
     let history = run(&["history", &root, "--json"]);
     assert!(history.status.success());
     assert_eq!(stdout(&history), "[]\n");

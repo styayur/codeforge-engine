@@ -2023,3 +2023,246 @@ async fn capped_publication_reserves_space_for_the_staged_manifest() {
     );
     session.close_input().await;
 }
+
+#[tokio::test]
+async fn explicit_operations_survive_restart_and_never_lend_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_fast_command(root);
+    std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+    let mut session = Session::spawn(root).await;
+    session.initialize().await;
+    let start = json!({"root":root,"start_operation":true});
+    let a = session
+        .call_ok("project_inspect", start.clone(), None)
+        .await["operation_id"]
+        .clone();
+    let b = session.call_ok("project_inspect", start, None).await["operation_id"].clone();
+    assert!(a.is_string() && b.is_string() && a != b);
+    let preview = |id: &Value, n: u32| json!({"root":root,"operation_id":id,"source":{"kind":"edits","edits":[{"path":"a.py","replacement":format!("x = {n}\n")}] }});
+    let apply = |id: &Value, p: &Value| json!({"root":root,"operation_id":id,"preview_id":p});
+    let plan = |id: &Value| json!({"root":root,"full":false,"operation_id":id});
+    let run =
+        |id: &Value, h: &Value| json!({"root":root,"full":false,"operation_id":id,"plan_hash":h});
+    let export = |id: &Value| json!({"root":root,"operation_id":id});
+    let first = session
+        .call_ok("change_preview", preview(&a, 2), None)
+        .await;
+    assert_eq!(first["operation_state"], "memory");
+    let p = &first["preview_id"];
+    let bpreview = session
+        .call_ok("change_preview", preview(&b, 99), None)
+        .await;
+    assert_ne!(*p, bpreview["preview_id"]);
+    let hp = session.call_ok("verification_plan", plan(&a), None).await;
+    let hash = &hp["plan_hash"];
+    assert_ne!(
+        *hash,
+        session.call_ok("verification_plan", plan(&b), None).await["plan_hash"]
+    );
+    for (tool, args, meta) in [
+        ("change_apply", apply(&b, p), None),
+        ("change_apply", json!({"root":root,"preview_id":p}), None),
+        ("change_apply", apply(&a, p), Some("competing")),
+        ("verification_run", run(&b, hash), None),
+        (
+            "evidence_export",
+            json!({"root":other.path(),"operation_id":a}),
+            None,
+        ),
+        (
+            "evidence_export",
+            json!({"root":root,"operation_id":"bad"}),
+            None,
+        ),
+    ] {
+        assert_eq!(payload(&session.call(tool, args, meta).await)["ok"], false);
+    }
+    assert!(!root.join(".codeforge").exists());
+    let pre = session
+        .call_ok("verification_run", run(&a, hash), None)
+        .await;
+    assert_eq!(pre["source_unchanged"], true);
+    let committed = session.call_ok("change_apply", apply(&a, p), None).await;
+    assert_eq!(committed["replayed"], false);
+    assert_eq!(std::fs::read(root.join("a.py")).unwrap(), b"x = 2\n");
+    let stale = session.call_ok("evidence_export", export(&a), None).await;
+    assert!(stale["correlation"]["verification"].is_null());
+    assert_eq!(stale["correlation"]["executions"][0]["current"], false);
+    let other_chain = session.call_ok("evidence_export", export(&b), None).await;
+    assert_eq!(other_chain["correlation"]["transactions"], json!([]));
+    assert_eq!(other_chain["correlation"]["executions"], json!([]));
+    let after = session
+        .call_ok("verification_run", run(&a, hash), None)
+        .await;
+    let again = session
+        .call_ok("verification_run", run(&a, hash), None)
+        .await;
+    assert_ne!(after["execution_id"], again["execution_id"]);
+    assert_eq!(again["results"][0]["status"], "passed");
+    session.close_input().await;
+    let mut denied = Session::spawn_with_env(root, &[("CODEFORGE_ALLOW_WRITE", "0")]).await;
+    denied.initialize().await;
+    assert_eq!(
+        payload(&denied.call("change_apply", apply(&a, p), None).await)["ok"],
+        false
+    );
+    denied.close_input().await;
+
+    let mut session = Session::spawn(root).await;
+    session.initialize().await;
+    let replay = session.call_ok("change_apply", apply(&a, p), None).await;
+    assert_eq!(replay["transaction_id"], committed["transaction_id"]);
+    assert_eq!(replay["replayed"], true);
+    let mut to_disk = export(&a);
+    to_disk["destination"] = json!({"kind":"path"});
+    let saved = session.call_ok("evidence_export", to_disk, None).await;
+    let path = Path::new(saved["manifest"]["path"].as_str().unwrap());
+    let disk = verify_manifest_against_disk(path, root);
+    let chain = &disk["correlation"];
+    assert_eq!(chain["missing"], json!([]));
+    assert_eq!(chain["executions"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        chain["executions"][1]["content_hash"],
+        chain["executions"][2]["prev_hash"]
+    );
+    assert_eq!(chain["verification"]["execution_id"], again["execution_id"]);
+    assert_eq!(
+        chain["transactions"][0]["evidence_id"],
+        committed["evidence_id"]
+    );
+    let p2 = session
+        .call_ok("change_preview", preview(&a, 3), None)
+        .await;
+    let second = session
+        .call_ok("change_apply", apply(&a, &p2["preview_id"]), None)
+        .await;
+    let stale = session.call_ok("evidence_export", export(&a), None).await;
+    assert_eq!(
+        stale["correlation"]["transactions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(stale["correlation"]["verification"].is_null());
+    assert_eq!(stale["correlation"]["executions"][2]["current"], false);
+    let tx = second["transaction_id"].as_str().unwrap();
+    let manager = codeforge_transform::TransactionManager::new(root).unwrap();
+    manager.undo(tx).unwrap();
+    assert!(
+        manager
+            .history_path(tx)
+            .with_extension("revocation")
+            .exists()
+    );
+    let undone = session.call_ok("evidence_export", export(&a), None).await;
+    assert!(undone["correlation"]["verification"].is_null());
+    assert!(
+        undone["correlation"]["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["status"] == "revoked")
+    );
+    let receipt_dir = root
+        .join(".codeforge/history/operations")
+        .join(a.as_str().unwrap());
+    let mut receipts: Vec<_> = std::fs::read_dir(receipt_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "run"))
+        .collect();
+    receipts.sort();
+    assert_eq!(receipts.len(), 3);
+    let mut false_pair = export(&a);
+    false_pair["correlation"] = json!({"preview_id":p,"transaction_id":tx});
+    assert_eq!(
+        payload(&session.call("evidence_export", false_pair, None).await)["ok"],
+        false
+    );
+    let tail = std::fs::read(&receipts[2]).unwrap();
+    std::fs::remove_file(&receipts[2]).unwrap();
+    let incomplete = session.call_ok("evidence_export", export(&a), None).await;
+    assert_eq!(
+        incomplete["correlation"]["executions"][2]["receipt"],
+        "unconfirmed"
+    );
+    assert!(incomplete["correlation"]["verification"].is_null());
+    std::fs::write(&receipts[2], tail).unwrap();
+    let original = std::fs::read(&receipts[1]).unwrap();
+    let mut altered: Value = serde_json::from_slice(&original).unwrap();
+    altered["summary"]["passed"] = json!(99);
+    std::fs::write(&receipts[1], serde_json::to_vec(&altered).unwrap()).unwrap();
+    let bad = payload(&session.call("evidence_export", export(&a), None).await);
+    assert_eq!(bad["error"]["code"], "CF_EVIDENCE_CORRUPTED");
+    std::fs::remove_file(&receipts[1]).unwrap();
+    assert_eq!(
+        payload(&session.call("evidence_export", export(&a), None).await)["ok"],
+        false
+    );
+    session.close_input().await;
+}
+
+#[tokio::test]
+async fn operation_cancellation_has_a_durable_non_passing_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    #[cfg(windows)]
+    let args = r#"["-n","21","127.0.0.1"]"#;
+    #[cfg(unix)]
+    let args = r#"["-c","sleep 20"]"#;
+    std::fs::write(
+        root.join(".codeforge.toml"),
+        format!(
+            "[commands.syntax]\nprogram = \"{}\"\nargs = {args}\ncwd = \".\"\ntimeout_secs = 90\n",
+            program_list()
+        ),
+    )
+    .unwrap();
+    let mut session = Session::spawn(root).await;
+    session.initialize().await;
+    let plan = session
+        .call_ok(
+            "verification_plan",
+            json!({"root":root,"start_operation":true,"full":false}),
+            None,
+        )
+        .await;
+    let op = &plan["operation_id"];
+    assert!(!root.join(".codeforge").exists());
+    let id = json!(41);
+    session.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"verification_run","arguments":{
+        "root":root,"operation_id":op,"plan_hash":plan["plan_hash"],"full":false}}})).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    session.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id,"reason":"cancel test"}})).await;
+    let result = unwrap_ok(&session.read_response(&id).await);
+    assert_eq!(result["results"][0]["status"], "cancelled");
+    assert_eq!(result["summary"]["passed"], 0);
+    session.close_input().await;
+    let mut restarted = Session::spawn(root).await;
+    restarted.initialize().await;
+    let export = restarted
+        .call_ok(
+            "evidence_export",
+            json!({"root":root,"operation_id":op}),
+            None,
+        )
+        .await;
+    assert_eq!(
+        export["correlation"]["verification"]["execution_id"],
+        result["execution_id"]
+    );
+    assert_eq!(
+        export["correlation"]["verification"]["summary"]["cancelled"],
+        1
+    );
+    assert!(
+        export["missing"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("TestVerified"))
+    );
+    restarted.close_input().await;
+}

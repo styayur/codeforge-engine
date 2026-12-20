@@ -1,5 +1,7 @@
 # 验收矩阵（ACCEPTANCE_MATRIX）
 
+2.0 复核入口见 [集成说明](INTEGRATION.md)、[真实 stdio 事务及导出](../../crates/codeforge-mcp/tests/stdio_evidence_export.rs)、[入口回归](../../crates/codeforge-core/tests/review_contract.rs) 和 [发行流程](../../.github/workflows/release.yml)。下文保留 rc.4 时的状态。正式包须单独验证，历史运行不能替代。
+
 > 验收必须映射到真实行为。状态：`done`（有可运行证据）/ `impl`（已实现并经 stdio smoke，缺专用单测）/ `in-progress` / `pending` / `blocked`。
 > 证据口径：绑定提交 SHA、锁文件、工具链、平台；不将「测试数变多 / 文档写完」计为通过。
 > 更新于 2026-12-16（分支 `genesis/g1-implementation`，`v2.0.0-rc.4` **已发布预发布**（run `49129538554` 四 job 全绿：Release preflight / Build windows-x64 / Build linux-x64 / Publish and verify release，`gh release` 校验 6 资产含 `checksums.txt` 全过、`_x64-setup.exe` NSIS 安装器在位且无 msi，`make_latest:false` 故 v1.1.1 仍为 Latest）。历史三次空标签：rc.1 挂 Linux clippy 死 import（`5d1590e` 修）、rc.2 挂 Windows WiX msi 拒绝字母 pre-release 版本、rc.3 改用 `--bundles nsis` 但经 bash 环境变量传给默认 PowerShell 的 Windows step 未展开致 `tauri build` 回落 `targets:"all"` 仍挂 msi；rc.4 以 shell 无关的 GitHub expression 直接内联 `--bundles` 令其在每个 runner 生效，按不覆盖标签原则向前切 rc.4。rc.4 与 rc.1 相比除 release.yml 外无 Rust/桌面/CLI 源码差异）。

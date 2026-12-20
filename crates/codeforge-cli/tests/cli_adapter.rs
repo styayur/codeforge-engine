@@ -504,9 +504,9 @@ fn build_fixture(executable: &Path) {
     assert!(build.status.success(), "{build:?}");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
-fn registered_windows_adapter_stays_inert_until_explicit_launch_and_source_grants() {
+fn registered_native_adapter_stays_inert_until_explicit_launch_and_source_grants() {
     let workspace = tempfile::tempdir().unwrap();
     let catalog = tempfile::tempdir().unwrap();
     let install = tempfile::tempdir().unwrap();
@@ -696,9 +696,9 @@ fn explicit_native_probe_runs_only_the_granted_standalone_process() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
-fn windows_diagnose_grants_negotiate_and_publish_only_complete_diagnostics() {
+fn native_diagnose_grants_negotiate_and_publish_only_complete_diagnostics() {
     use std::time::{Duration, Instant};
 
     let install = tempfile::tempdir().unwrap();
@@ -752,7 +752,10 @@ fn windows_diagnose_grants_negotiate_and_publish_only_complete_diagnostics() {
     );
     refused(
         run(Path::new("diag_ok.exe"), &workspace, relative),
+        #[cfg(windows)]
         "absolute local .exe",
+        #[cfg(target_os = "linux")]
+        "absolute executable",
     );
     refused(run(&program, root.path(), relative), "exact workspace");
     let installed_inside = workspace.join("diag_ok.exe");
@@ -765,6 +768,7 @@ fn windows_diagnose_grants_negotiate_and_publish_only_complete_diagnostics() {
     for file in [
         Path::new("../outside.txt"),
         Path::new("sample.txt:stream"),
+        #[cfg(windows)]
         Path::new("NUL.txt"),
         &source,
     ] {
@@ -846,6 +850,7 @@ fn windows_diagnose_grants_negotiate_and_publish_only_complete_diagnostics() {
         ("failed_exit", "adapter exited unsuccessfully"),
         ("tool_error", "adapter tool error: unsupported_source"),
         ("stall", "adapter diagnosis timed out"),
+        ("held_stdout", "adapter diagnosis timed out"),
     ] {
         fs::remove_file(&disclosed).unwrap();
         let variant = install.path().join(format!("diag_{mode}.exe"));
@@ -853,6 +858,12 @@ fn windows_diagnose_grants_negotiate_and_publish_only_complete_diagnostics() {
         let start = Instant::now();
         refused(run(&variant, &workspace, relative), message);
         assert!(disclosed.exists());
+        if mode == "held_stdout" {
+            assert!(install.path().join("adapter-descendant").exists());
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5600).saturating_sub(start.elapsed()));
+            assert!(!install.path().join("descendant-late").exists());
+        }
         if mode == "stall" {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(3400).saturating_sub(start.elapsed()));

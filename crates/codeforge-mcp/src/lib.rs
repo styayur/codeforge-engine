@@ -58,7 +58,7 @@ fn correlation_key(meta: &Value) -> String {
     }
     legacy
         .and_then(valid)
-        .filter(|id| !id.starts_with("mcp-task-"))
+        .filter(|id| !id.starts_with("mcp-task-") && !id.starts_with("operation:"))
         .unwrap_or_else(fresh)
 }
 
@@ -276,7 +276,19 @@ impl Server {
 
         let token = self.register(&id);
         let started = std::time::Instant::now();
-        let outcome = if invalid {
+        let explicit =
+            arguments.get("operation_id").is_some() || arguments["start_operation"] == true;
+        let mixed = explicit
+            && params.get("_meta").is_some_and(|meta| {
+                meta.get("request_id").is_some()
+                    || meta.get("io.modelcontextprotocol/related-task").is_some()
+            });
+        let outcome = if mixed {
+            Err(envelope::ToolError::invalid_input(
+                "CF_EVIDENCE_CORRELATION",
+                "choose either operation_id or host task metadata",
+            ))
+        } else if invalid {
             Err(envelope::ToolError::invalid_input(
                 "CF_INVALID_ARGUMENTS",
                 "Arguments do not match this tool's inputSchema. Check tools/list.",

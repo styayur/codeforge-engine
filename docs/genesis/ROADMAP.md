@@ -1,6 +1,6 @@
 # Genesis 路线图（ROADMAP）
 
-> 当前状态以 rc.5 正式发行及 [验收矩阵](ACCEPTANCE_MATRIX.md) 为准；下列各阶段设计表保留原始目标。
+> 当前接口见 [Genesis 迁移指南](INTEGRATION.md) 及 [验收矩阵](ACCEPTANCE_MATRIX.md) 为准；下列各阶段设计表保留原始目标。
 > 审计基线：远端 `main` @ `9c04c556fea242d70f41719d7bcf816c181525c9`。
 > 相关：[MIGRATION_PLAN.md](MIGRATION_PLAN.md)、[ACCEPTANCE_CRITERIA.md](ACCEPTANCE_CRITERIA.md)、[RISKS.md](RISKS.md)。
 

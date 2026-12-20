@@ -8,7 +8,7 @@ on:
       tag:
         description: Release tag to validate without publishing
         required: true
-        default: v1.0.0
+        default: v2.0.0
         type: string
 
 permissions:
@@ -50,7 +50,10 @@ jobs:
           git merge-base --is-ancestor HEAD origin/main
 
       - name: Validate tag and package metadata
-        run: python3 scripts/check_release_metadata.py --tag "$RELEASE_TAG"
+        run: |
+          set -euo pipefail
+          python3 scripts/check_release_metadata.py --tag "$RELEASE_TAG"
+          python3 scripts/test_release_assets.py
 
       - name: Rust format
         run: cargo fmt --all -- --check
@@ -232,6 +235,9 @@ jobs:
     name: Assemble release inventory
     needs: build
     runs-on: ubuntu-latest
+    outputs:
+      checksum: ${{ steps.inventory.outputs.checksum }}
+      attempt: ${{ steps.inventory.outputs.attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -262,6 +268,7 @@ jobs:
           upload-release-assets: false
           dependency-snapshot: false
       - name: Record source and hash the final bytes
+        id: inventory
         run: |
           set -euo pipefail
           jq -e '(.spdxVersion | startswith("SPDX-")) and
@@ -273,6 +280,9 @@ jobs:
             '{repository:$repo,repository_id:$id,tag:$tag,commit:$commit,run:$run,attempt:$attempt}' > artifacts/source.json
           python3 scripts/checksum_release_assets.py generate artifacts
           python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt artifacts
+          python3 scripts/checksum_release_assets.py validate-payloads artifacts "$RELEASE_TAG" --complete
+          echo "checksum=$(sha256sum artifacts/checksums.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           mkdir sdk-readback
           tar -xzf "artifacts/ergondesu-sdk-$RELEASE_TAG.tar.gz" -C sdk-readback
           cargo test --locked -p ergondesu-sdk --manifest-path "sdk-readback/ergondesu-sdk-$RELEASE_TAG/Cargo.toml"
@@ -304,9 +314,10 @@ jobs:
     permissions:
       contents: write
       attestations: read
+      actions: read
     name: Stage and verify release
     if: github.event_name == 'push'
-    needs: provenance
+    needs: [assemble, provenance]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -317,11 +328,18 @@ jobs:
           name: release-set
           path: artifacts
       - name: Require the exact tag target before staging
+        env:
+          CHECKSUM_SHA256: ${{ needs.assemble.outputs.checksum }}
         run: |
           set -euo pipefail
+          test "$CHECKSUM_SHA256" = "$(sha256sum artifacts/checksums.txt | cut -d' ' -f1)"
           test "$(git rev-parse HEAD)" = "$(jq -r .commit artifacts/source.json)"
           test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
           test "$RELEASE_TAG" = "$(jq -r .tag artifacts/source.json)"
+          test "$GITHUB_RUN_ID" = "$(jq -r .run artifacts/source.json)"
+          test "$GITHUB_RUN_ATTEMPT" = "$(jq -r .attempt artifacts/source.json)"
+          test "$GITHUB_REPOSITORY" = "$(jq -r .repository artifacts/source.json)"
+          test "$GITHUB_REPOSITORY_ID" = "$(jq -r .repository_id artifacts/source.json)"
           python3 scripts/checksum_release_assets.py verify artifacts/checksums.txt artifacts
       - name: Create GitHub release without updating an existing release
         env:
@@ -335,6 +353,10 @@ jobs:
             echo "Cannot establish that the release is absent"
             exit 1
           fi
+          # Drafts may be absent from the by-tag response. Never create a
+          # competing draft for the same tag when recovering a failed run.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -e --arg tag "$RELEASE_TAG" 'all(.[][]; .tag_name != $tag)'
           title="Ergondesu $RELEASE_TAG"
           if [[ "$RELEASE_TAG" == v2.0.0 ]]; then title="Ergondesu v2.0.0 — Genesis"; fi
           flags=(--draft --latest=false)
@@ -354,7 +376,17 @@ jobs:
           gh release download "$RELEASE_TAG" --dir published
           bash scripts/verify_release_set.sh artifacts published
 
+      - name: Pass actual verified Genesis draft bytes to read-only native jobs
+        if: env.RELEASE_TAG == 'v2.0.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-draft
+          path: published/*
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Verify the staged MCP archive from the downloaded copy
+        if: env.RELEASE_TAG != 'v2.0.0'
         run: |
           set -euo pipefail
           archive_root="ergondesu-mcp-$RELEASE_TAG-x86_64-unknown-linux-gnu"
@@ -377,7 +409,62 @@ jobs:
           set -euo pipefail
           gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
           gh release download "$RELEASE_TAG" --dir public-assets
-          bash scripts/verify_release_set.sh artifacts public-assets
+          bash scripts/verify_release_set.sh artifacts public-assets public
           root="ergondesu-mcp-$RELEASE_TAG-x86_64-unknown-linux-gnu"
           python3 scripts/extract_release_archive.py --archive "public-assets/$root.tar.gz" --destination public-mcp
           python3 scripts/verify_mcp_agent_acceptance.py "public-mcp/$root/ergondesu-mcp"
+
+  genesis-readback:
+    name: Genesis ${{ github.event_name == 'push' && 'draft' || 'rehearsal' }} on ${{ matrix.os }}
+    needs: [assemble, publish]
+    # workflow_dispatch never creates a release or an attestation. Run the
+    # same package and installer tests against its pre-publication build.
+    if: >-
+      !cancelled() && needs.assemble.result == 'success' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.tag == 'v2.0.0') ||
+       (github.event_name == 'push' && github.ref == 'refs/tags/v2.0.0' && needs.publish.result == 'success'))
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    env:
+      CHECKSUM_SHA256: ${{ needs.assemble.outputs.checksum }}
+      BUILD_ATTEMPT: ${{ needs.assemble.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ github.event_name == 'push' && 'verified-draft' || 'release-set' }}
+          path: readback
+      - name: Confirm inventory and source before executing the packaged CLI and MCP
+        run: python -X utf8 scripts/verify_release_native.py readback --report acceptance/binaries.json
+      - name: Prepare Linux display tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils xdotool imagemagick tesseract-ocr libfuse2t64 jq
+      - name: Upgrade rc.5 with DEB and launch AppImage
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/desktop_install/linux.sh v2.0.0-rc.5 "$RELEASE_TAG" acceptance --readback readback
+      - name: Upgrade rc.5 with NSIS and test the standalone MSI after uninstall
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/desktop_install/windows.ps1 -FromTag v2.0.0-rc.5 -ToTag $env:RELEASE_TAG -OutDir acceptance -ReadbackDir readback
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: genesis-readback-${{ matrix.os }}
+          path: acceptance
+          if-no-files-found: error

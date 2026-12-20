@@ -1,18 +1,19 @@
 # Changelog
 
-## Unreleased — Ergondesu Genesis
+## v2.0.0 — Genesis
 
 - Introduce Ergondesu CLI, MCP and SDK names with transitional binaries and host grants.
 - Add opt-in language-server definitions and references for Rust and TypeScript.
 - Enforce write authorization for engine edits, stage transactions and retain undo records.
 - See the [migration and recovery guide](docs/genesis/INTEGRATION.md) before upgrading.
 
-## Unreleased
+- Continue changes across MCP calls with explicit, server-issued operation IDs. Bind each verification receipt to its actual source state and preserve prior runs.
+- Drop the optional Chrono resolution through a pinned, independently checked serde_with patch.
 
 - Support MCP 2026-07-28 discovery and per-request metadata alongside legacy stdio. Keep read-only defaults. Add explicit evidence retention status and authorized cleanup.
 - Apply credential filtering to outbound reports, CLI, desktop and MCP views. Reacquire verification plans after restart. Treat displayed diffs as previews only.
 - Exercise adapter v1 on Windows and Linux with separate program and source grants. Close workspaces and discard stale previews. Preserve native Windows paths for I/O.
-- Add draft read-back, payload inventory and provenance verification to the release workflow. [Integration notes and limits](docs/genesis/INTEGRATION.md) describe the pending gates.
+- Add draft read-back, payload inventory and provenance verification to the release workflow. [Integration notes and limits](docs/genesis/INTEGRATION.md) describe upgrade procedures and remaining platform limits.
 
 ## v2.0.0-rc.5 - Prerelease
 

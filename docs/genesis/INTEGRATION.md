@@ -1,4 +1,4 @@
-# Ergondesu v2.0.0 — Genesis 联合开发版
+# Ergondesu v2.0.0 — Genesis 迁移指南
 
 Ergondesu 是 CodeForge Engine 的延续。仓库 ID 保持 `1400085574`。改名前核对旧远端、开放 PR、分支规则、发布历史和治理引用。改名后在原检出中执行 `git remote set-url origin https://github.com/styayur/Ergondesu.git`，核对 `git ls-remote origin HEAD` 和 PR #111，勿重新占用旧名。主仓和治理清单都以原 ID 对账。历史签名、来源证明和历史文档仍指向构建当时的身份。新标签发布只接受上述 ID、完整新仓库名、main 祖先和匹配的标签提交。
 
@@ -17,17 +17,26 @@ Ergondesu 是 CodeForge Engine 的延续。仓库 ID 保持 `1400085574`。改�
 {"mcpServers":{"ergondesu":{"command":"C:/tools/ergondesu-mcp.exe","args":[]}}}
 ```
 
-默认不启动语义服务。宿主单独设置 `ERGONDESU_RUST_ANALYZER` 为可信 rust-analyzer 路径，或 `ERGONDESU_NODE` 和 `ERGONDESU_TS_SERVER` 为可信 Node 与 typescript-language-server 的 cli.mjs 绝对路径。限制 Execute 的程序为对应可执行文件绝对路径，限定工作区。语言服务可读取项目外依赖、执行工具链或写缓存，仅对受信工程授权。每次会话限时 30 秒。Rust 不索引标准库、不运行构建脚本和过程宏。TypeScript 禁用快速语法服务和自动类型下载。
+默认不启动语义服务。宿主单独设置 `ERGONDESU_RUST_ANALYZER` 为可信 rust-analyzer 路径，或 `ERGONDESU_NODE` 和 `ERGONDESU_TS_SERVER` 为可信 Node 与 typescript-language-server 的 cli.mjs 绝对路径。限制 Execute 的程序为对应可执行文件绝对路径，限定工作区。语言服务可读取项目外依赖、执行工具链或写缓存，仅对受信工程授权。每次会话限时 30 秒。Rust 先等待索引就绪，Cargo metadata 使用 `--locked`。项目没有有效锁文件时，跨 crate 解析可能不完整。Rust 不索引标准库、不运行构建脚本和过程宏。TypeScript 禁用快速语法服务和自动类型下载。
 
 对 `symbol_lookup`、`dependency_trace`、`impact_analyze` 在原参数上附加 `"semantic":{"path":"src/lib.rs","line":1,"character":7}`。坐标从零开始，列按 UTF-16 计。指定位置应匹配查询名、起点或目标。仅 `data.semantic` 返回单位置的语言服务定义、引用与引用文件到唯一声明文件的边。原图保留原层级。每类最多 256 个工作区位置，源文件最大 1 MiB。缺工具、无本地定义、超时和工具失败显式降级为 unavailable。拒绝执行返回策略错误。结果不证明全项目覆盖。宿主可在同一连接提供 `_meta["io.modelcontextprotocol/related-task"].taskId`，或沿用 `_meta.request_id`。冲突或缺失时不跨请求关联。
 
 验证计划保留 checks 的已配置命令列表，新增 slots 列出全部结果槽、选择状态和理由。结果的 truncated 表示进程输出捕获不完整，包含超时放弃捕获的情形。超限即使返回退出码 0 亦判失败，原因是 output_truncated。仅缩短展示摘要不代表捕获不完整。
 
+### 跨调用工作项
+
+1. 在 `project_inspect`、`change_preview` 或 `verification_plan` 的原参数中加入 `"start_operation":true`。保存返回的 `data.operation_id`。后续检查、预览、计划以及 `change_apply`、`verification_run`、`evidence_export` 使用同一规范工作区和该 `operation_id`。每次请求仍有独立的响应和取消 ID。不要同时指定宿主关联元数据或再次要求新建。
+2. 核对预览，再用同一工作项的 `preview_id` 申请写入。每次单独验证权限。工作项与计划最多缓存 64 项，闲置 30 分钟失效，未提交的预览最多保留 5 分钟。准备阶段只在内存中保存。重启后重新获取计划和未提交预览。应用响应丢失可重试原句柄，对已提交事务返回原标识和 `replayed`。撤销后不能复用原预览再次应用。
+3. 执行时须有 Execute、程序授权和写回执所需的 Write。传回本会话签发的 `plan_hash` 并保持 `full` 一致。命令在 `.codeforge/verify-*` 临时副本中运行，工作目录随副本迁移，使用相对工程路径。拒绝链接、联接点、非常规文件和超过 2 GiB 的副本。副本包括本地 node_modules，省略 .git、.codeforge、target、dist、.vite 和 __pycache__。源码摘要另排除 node_modules，并核对事务路径和最新提交内容。预先配置的构建目录可能需要在副本中重新生成。子进程组清理不能阻止绝对路径、外部缓存、网络或不可信构建脚本的副作用。
+4. 用 `evidence_export` 读取 `correlation`。每次验证有独立的 `execution_id`，查看 `executions`、源码状态、事务、分类及缺失原因。只有最近一次回执完整、验证前后及当前摘要一致时才提供当前验证结果。失败和取消也有记录。关联完整并不保证测试通过。缺回执时核查外部副作用，再重新申请验证。只读 inline 导出不写磁盘。路径导出另需 Write。
+
 ### 事务恢复
 
-仅在停止所有写入者并核验遗留锁（见下文）后检查 `.codeforge/history/`。备份原件，核对可信来源和每个文件的前后摘要，再授予此工作区 Write，运行 `ergondesu recover . --transaction UUID`。它将指定的 `.pending` 或 `.undoing` 恢复到变更前状态，遇第三种内容即拒绝，新申请的写操作也会拒绝未解决的中断。重复执行不会重写已回滚的文件。单文件替换可能改变文件身份、ACL 或扩展属性，无法消除外部写入者最后一次检查后的竞态。摘要不能抵御可重写所有记录的攻击者。
+仅在停止所有写入者并核验遗留锁（见下文）后检查 `.codeforge/history/`。备份原件，核对可信来源和每个文件的前后摘要，再授予此工作区 Write，运行 `ergondesu recover . --transaction UUID`。它将指定的 `.pending` 或 `.undoing` 恢复到变更前状态，遇第三种内容即拒绝，新申请的写操作也会拒绝未解决的中断。重复执行不会重写已回滚的文件。撤销使用 `ergondesu undo . --transaction UUID`，原记录与撤销回执分别保存。回执缺失时用相同的 recover 命令补齐。
 
-本页描述尚待合并的源码。正式下载仍见 [v1.1.1](https://github.com/styayur/codeforge-engine/releases/tag/v1.1.1) 和 [rc.5](https://github.com/styayur/codeforge-engine/releases/tag/v2.0.0-rc.5)。版本字段沿用 rc.5，内部测试包另加 dev 编号，均不能用作 Stable 发行证据。
+协作写入共用工作区锁。Linux 需要支持 [RENAME_EXCHANGE](https://man7.org/linux/man-pages/man2/rename.2.html) 的文件系统。Windows 使用 [ReplaceFileW](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-replacefilew) 保留被替换文件。交换后核验旧内容，发现第三种内容即保留现场并报冲突。故障可能留下暂存或置换副本，先隔离并逐一核对。锁无法约束外部进程已打开的文件描述符、连续目录替换或交换之后的写入，维护时应停止其他写入者。摘要不能抵御可重写所有记录的攻击者。
+
+见 [Genesis 发行说明](../releases/v2.0.0.md) 和 [最新公开版本](https://github.com/styayur/Ergondesu/releases/latest)。
 
 ## 迁移与权限
 
@@ -35,6 +44,8 @@ Ergondesu 是 CodeForge Engine 的延续。仓库 ID 保持 `1400085574`。改�
 - rc.5 使用者保留旧版本安装包。桌面安装验收对 rc.4 和 rc.5 固定原始校验清单摘要，不声称有来源证明。新包执行前必须通过对应标签、提交及发行工作流的来源验证。正式升级应先核对目标版本、SHA-256 和来源证明，再用同架构 NSIS 覆盖安装、用包管理器升级 DEB，或并存 AppImage。恢复时关闭进程，用对应旧二进制和备份副本核对历史。保留新增审计材料，禁止拿旧快照覆盖新记录。不要混用 NSIS 与 MSI 作为同一升级路线。
 - CLI 和 MCP 是独立归档。替换客户端配置中的 `command` 为已核验的绝对路径，保留 `args: []`，先不给予写入和执行权限。旧协议仍能使用。现代配置见 [ADR-0008](adr/ADR-0008-mcp-protocol-version-support.md)。更换授权后重启服务并重新获取计划。工具元数据不赋予权限。
 - [扩展示例](../../examples/adapters/todo-markers/README.md)使用每次调用的独立授权。只信任已审阅的程序。macOS 没有本轮发布和安装证据。
+
+- 外部 Ruff、Clippy 需要分析及程序执行授权。CLI 写基线或 SARIF 须使用工作区内受授权的 .json 或 .sarif 目标。Fleet 即使预演也会写报告，按根目录授权，应用时再逐仓授权。CMake 默认命令使用事先配置的 `.codeforge/build`。
 
 ## 数据和故障边界
 

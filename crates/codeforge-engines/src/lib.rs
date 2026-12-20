@@ -26,13 +26,21 @@ pub use tools::{
     tool_definitions,
 };
 
+/// Distinguish an unsupported grammar from a parse error even when lint findings
+/// exceed the diagnostic cap. A successful parse covers only the supplied text.
+pub fn syntax_valid(language: Language, path: &Path, source: &str) -> Option<bool> {
+    language::parse(language, path, source)
+        .ok()
+        .map(|tree| !tree.root_node().has_error())
+}
+
 pub fn analyze_source(
     engine: &str,
     language: Language,
     path: &Path,
     source: &str,
 ) -> Vec<Diagnostic> {
-    builtin::analyze_source(engine, language, path, source)
+    builtin::checked_diagnostics(engine, language, path, source)
 }
 
 pub fn transformations_from_source(
@@ -140,16 +148,24 @@ impl BuiltinAdapter {
             language,
             metadata: EngineMetadata {
                 id,
-                name: format!("{} Tree-sitter Adapter", language.display_name()),
+                name: if language.is_code() {
+                    format!("{} Tree-sitter Adapter", language.display_name())
+                } else {
+                    format!("{} text rules", language.display_name())
+                },
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 languages: vec![language],
-                capabilities: vec![
-                    Capability::Parse,
-                    Capability::Lint,
-                    Capability::Fix,
-                    Capability::Refactor,
-                    Capability::Optimize,
-                ],
+                capabilities: if language.is_code() {
+                    vec![
+                        Capability::Parse,
+                        Capability::Lint,
+                        Capability::Fix,
+                        Capability::Refactor,
+                        Capability::Optimize,
+                    ]
+                } else {
+                    vec![Capability::Lint]
+                },
                 executable: None,
                 dependencies: Vec::new(),
                 timeout_ms: Some(100),
@@ -199,7 +215,7 @@ impl AnalysisEngine for BuiltinAdapter {
                     continue;
                 }
             };
-            output.diagnostics.extend(builtin::analyze_source(
+            output.diagnostics.extend(builtin::checked_diagnostics(
                 &self.metadata.id,
                 self.language,
                 &file,
