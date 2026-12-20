@@ -12,7 +12,7 @@ static RULES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?i)\b(?:Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]+".to_owned(),
         r"(?im)\b(?:Cookie|Set-Cookie)[ \t]*:[^\r\n]+".to_owned(),
         r#"(?i)\b[a-z][a-z0-9+.-]*://[^/\s@"']+@"#.to_owned(),
-        format!(r#"(?i)(?:["']?\b(?:[a-z][a-z0-9]*[-_])*(?:{KEYS})["']?[ \t]*[:=][ \t]*|--(?:[a-z][a-z0-9]*[-_])*(?:{KEYS})[ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;"'}}]+)"#),
+        format!(r#"(?im)(?:["']?\b(?:[a-z][a-z0-9]*[-_])*(?:{KEYS})["']?[ \t]*[:=][ \t]*|--(?:[a-z][a-z0-9]*[-_])*(?:{KEYS})[ \t]+)(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|$)|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|$)|[^\s,;"'}}]+)"#),
     ]
     .into_iter()
     .map(|pattern| Regex::new(&pattern).expect("constant credential pattern"))
@@ -24,15 +24,9 @@ fn credential_key(key: &str) -> bool {
         .trim_start_matches('-')
         .to_ascii_lowercase()
         .replace(['-', '_'], "");
-    if [
-        "token",
-        "password",
-        "apikey",
-        "clientsecret",
-        "secretaccesskey",
-    ]
-    .iter()
-    .any(|suffix| normalized.ends_with(suffix))
+    if ["token", "password", "apikey", "secret", "secretaccesskey"]
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
     {
         return true;
     }
@@ -109,6 +103,11 @@ impl CredentialRedactor {
     fn remember(&mut self, value: &str) {
         if !value.is_empty() && value != MASK && !self.known.iter().any(|known| known == value) {
             self.known.push(value.to_owned());
+            let encoded = serde_json::to_string(value).expect("string serialization");
+            let escaped = &encoded[1..encoded.len() - 1];
+            if escaped != value && !self.known.iter().any(|known| known == escaped) {
+                self.known.push(escaped.to_owned());
+            }
             self.known
                 .sort_by_key(|value| std::cmp::Reverse(value.len()));
         }
@@ -133,6 +132,7 @@ impl CredentialRedactor {
     fn remember_value(&mut self, value: &Value) {
         match value {
             Value::String(value) => self.remember(value),
+            Value::Number(value) => self.remember(&value.to_string()),
             Value::Array(values) => values.iter().for_each(|value| self.remember_value(value)),
             Value::Object(values) => values.values().for_each(|value| self.remember_value(value)),
             _ => {}
@@ -253,7 +253,7 @@ impl CredentialRedactor {
             "rules": ["explicit_credential_fields", "credential_argv", "known_credential_values", "authorization_carriers", "url_userinfo", "common_token_prefixes", "private_key_blocks"],
             "scanned_bytes": self.scanned_bytes,
             "replacements": self.replacements,
-            "identity": "new output hashes bind post-redaction bytes; execution plan hashes bind the original plan",
+            "identity": "new output hashes bind post-redaction bytes; internal execution digests and public correlation identities are distinct",
             "note": "bounded credential projection, not all-secret detection; structural identities and paths, raw execution, transactions and historical artifacts are unchanged",
         })
     }
@@ -295,6 +295,63 @@ mod tests {
         assert_eq!(value["message"], "[REDACTED] echoed");
         assert_eq!(value["plan_hash"], "synthetic-key");
         assert_eq!(value["path"], "synthetic-key");
+    }
+
+    #[test]
+    fn redaction_escaped_unicode_nested_credentials_and_request_isolation() {
+        let mut value = json!({
+            "nested": {"custom_secret": "合成\\\"凭据", "password": 7319},
+            "message": "合成\\\"凭据 合成\\\"凭据 7319",
+            "path": "src/7319.rs", "transaction_id": "7319", "sha256": "7319",
+        });
+        let mut redactor = CredentialRedactor::from_arguments(&value);
+        redactor.value(&mut value);
+        assert_eq!(value["nested"]["custom_secret"], MASK);
+        assert_eq!(value["nested"]["password"], MASK);
+        assert_eq!(value["message"], "[REDACTED] [REDACTED] [REDACTED]");
+        assert_eq!(value["path"], "src/7319.rs");
+        assert_eq!(value["transaction_id"], "7319");
+        assert_eq!(value["sha256"], "7319");
+        assert_eq!(CredentialRedactor::default().text("7319"), "7319");
+        let escaped = serde_json::to_string("合成\\\"凭据").unwrap();
+        assert_eq!(redactor.text(&escaped), format!("\"{MASK}\""));
+        for text in [
+            r#"password="synthetic\"tail" useful"#,
+            r#"--api-key='synthetic\'tail' useful"#,
+            "password=\"synthetic unfinished",
+        ] {
+            assert!(!CredentialRedactor::default().text(text).contains("tail"));
+            assert!(
+                !CredentialRedactor::default()
+                    .text(text)
+                    .contains("unfinished")
+            );
+        }
+    }
+
+    #[test]
+    fn redaction_argv_spellings_keep_execution_inputs() {
+        for flag in [
+            "--password",
+            "--api-key",
+            "--custom-secret",
+            "--access_token",
+        ] {
+            let args = vec![
+                "runner".to_owned(),
+                flag.to_owned(),
+                "合成 value".to_owned(),
+            ];
+            let mut redactor = CredentialRedactor::default();
+            assert_eq!(redactor.command(&args), ["runner", flag, MASK]);
+            assert_eq!(
+                redactor.text("合成 value twice 合成 value"),
+                "[REDACTED] twice [REDACTED]"
+            );
+            assert_eq!(args[2], "合成 value");
+            let args = vec!["runner".to_owned(), format!("{flag}=合成 value")];
+            assert_eq!(redactor.command(&args)[1], format!("{flag}={MASK}"));
+        }
     }
 
     #[test]

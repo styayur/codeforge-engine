@@ -29,6 +29,8 @@ use crate::policy::{Authorization, Grant, GrantSource, PermissionLevel, PolicyEn
 
 const MAX_PREVIEWS: usize = 64;
 const PREVIEW_TTL: Duration = Duration::from_secs(300);
+const MAX_PLAN_IDENTITIES: usize = 64;
+const PLAN_IDENTITY_TTL: Duration = Duration::from_secs(1800);
 /// Same file budget `SourceGraph::build` uses, so the two graph surfaces degrade
 /// at the same size instead of one silently scanning less than the other.
 const MAX_GRAPH_FILES: usize = 8192;
@@ -39,9 +41,17 @@ struct StoredPreview {
     created: Instant,
 }
 
+struct PlanIdentity {
+    root: PathBuf,
+    digest: String,
+    public: String,
+    touched: Instant,
+}
+
 pub struct McpServer {
     policy: PolicyEngine,
     previews: RwLock<HashMap<String, StoredPreview>>,
+    plan_identities: RwLock<Vec<PlanIdentity>>,
     /// The server's own record of what it did per request. Evidence correlation
     /// reads this instead of trusting ids supplied by the caller.
     ledger: TaskLedger,
@@ -68,6 +78,7 @@ impl McpServer {
         Self {
             policy: PolicyEngine::with_authorization(authorization),
             previews: RwLock::new(HashMap::new()),
+            plan_identities: RwLock::new(Vec::new()),
             ledger: TaskLedger::default(),
         }
     }
@@ -156,13 +167,13 @@ impl McpServer {
                 if name != "evidence_export" && name != "evidence_retention" {
                     redactor.value(&mut data);
                 }
-                if name == "verification_run" {
+                if matches!(name, "verification_plan" | "verification_run") {
                     let hash = hash_bytes(
                         &serde_json::to_vec(&data)
                             .map_err(|error| ToolError::internal(error.to_string()))?,
                     );
                     for item in &mut evidence {
-                        if item.kind == "verification" {
+                        if matches!(item.kind.as_str(), "plan" | "verification") {
                             item.hash = Some(hash.clone());
                         }
                     }
@@ -1062,6 +1073,47 @@ impl McpServer {
         ))
     }
 
+    fn plan_identity(&self, root: &Path, checks: &[Value]) -> Result<String, ToolError> {
+        let digest = hash_bytes(
+            &serde_json::to_vec(checks).map_err(|error| ToolError::internal(error.to_string()))?,
+        );
+        let mut identities = self
+            .plan_identities
+            .write()
+            .map_err(|_| ToolError::internal("plan identity lock poisoned"))?;
+        let now = Instant::now();
+        identities.retain(|entry| now.duration_since(entry.touched) < PLAN_IDENTITY_TTL);
+        if let Some(entry) = identities
+            .iter_mut()
+            .find(|entry| entry.root == root && entry.digest == digest)
+        {
+            entry.touched = now;
+            return Ok(entry.public.clone());
+        }
+        if identities.len() >= MAX_PLAN_IDENTITIES {
+            let oldest = identities
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.touched)
+                .map(|(index, _)| index)
+                .unwrap();
+            identities.remove(oldest);
+        }
+        // A public raw digest would allow offline guessing of credential arguments.
+        let public = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        identities.push(PlanIdentity {
+            root: root.to_path_buf(),
+            digest,
+            public: public.clone(),
+            touched: now,
+        });
+        Ok(public)
+    }
+
     async fn verification_plan(
         &self,
         arguments: &Value,
@@ -1075,11 +1127,7 @@ impl McpServer {
         let plan = engine.build_verification_plan(full);
         let checks = plan_checks(&plan);
         let plan_id = uuid::Uuid::new_v4().to_string();
-        let hash = hash_bytes(
-            serde_json::to_string(&checks)
-                .unwrap_or_default()
-                .as_bytes(),
-        );
+        let hash = self.plan_identity(&root, &checks)?;
         let data = json!({ "plan_id": plan_id, "plan_hash": hash, "checks": checks });
         if let Some(request_id) = request_id {
             self.ledger
@@ -1096,7 +1144,7 @@ impl McpServer {
             ),
             Vec::new(),
             false,
-            vec![EvidenceItem::hashed("plan", hash)],
+            vec![EvidenceItem::new("plan")],
         ))
     }
 
@@ -1112,11 +1160,7 @@ impl McpServer {
         let engine = self.engine(&root)?;
         let plan = engine.build_verification_plan(full);
         let checks = plan_checks(&plan);
-        let plan_hash = hash_bytes(
-            serde_json::to_string(&checks)
-                .unwrap_or_default()
-                .as_bytes(),
-        );
+        let plan_hash = self.plan_identity(&root, &checks)?;
         if let Some(expected) = arguments.get("plan_hash").and_then(Value::as_str)
             && expected != plan_hash
         {
@@ -3666,12 +3710,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verification_plan_binds_deterministic_plan_hash() {
+    async fn verification_plan_binds_session_stable_identity() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write");
         let server = McpServer::new();
         let arguments = json!({ "root": dir.path().to_str().unwrap(), "full": true });
-        let (data, _cap, _warnings, _truncated, _ev) = server
+        let (data, _cap, _warnings, _truncated, evidence) = server
             .handle_tool("verification_plan", &arguments)
             .await
             .expect("plan");
@@ -3681,9 +3725,11 @@ mod tests {
             "each check must carry an honest PATH-probe availability flag"
         );
         let hash = data["plan_hash"].as_str().expect("plan_hash");
-        assert_eq!(hash.len(), 64, "plan_hash is a sha256 fingerprint");
-        // The random plan_id differs between calls, but the hash depends only on
-        // the checks, so it stays stable — that is what change_apply relies on.
+        assert_eq!(hash.len(), 64);
+        assert_eq!(
+            evidence[0].hash.as_deref(),
+            Some(hash_bytes(&serde_json::to_vec(&data).unwrap()).as_str())
+        );
         let (again, ..) = server
             .handle_tool("verification_plan", &arguments)
             .await
@@ -3693,6 +3739,113 @@ mod tests {
             again["plan_id"].as_str().unwrap(),
             data["plan_id"].as_str().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn redaction_plan_identity_hides_low_entropy_digest_and_is_session_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = "[commands.syntax]\nprogram = \"rustc\"\nargs = [\"--password=q7z-pin\"]\ncwd = \".\"\n";
+        std::fs::write(dir.path().join(".codeforge.toml"), config).unwrap();
+        let server = McpServer::authorized_for(
+            dir.path(),
+            [PermissionLevel::Read, PermissionLevel::Execute],
+            ["rustc"],
+        );
+        let engine = server.engine(dir.path()).unwrap();
+        let raw_checks = plan_checks(&engine.build_verification_plan(false));
+        let raw_digest = hash_bytes(&serde_json::to_vec(&raw_checks).unwrap());
+        let arguments = json!({"root":dir.path(),"full":false});
+        let (data, _, _, _, evidence) = server
+            .handle_tool_with_context("verification_plan", &arguments, None, Some("privacy-plan"))
+            .await
+            .unwrap();
+        assert!(!data.to_string().contains("q7z-pin"));
+        assert!(!data.to_string().contains(&raw_digest));
+        assert_ne!(evidence[0].hash.as_deref(), Some(raw_digest.as_str()));
+        assert_eq!(
+            evidence[0].hash.as_deref(),
+            Some(hash_bytes(&serde_json::to_vec(&data).unwrap()).as_str())
+        );
+        assert!(
+            server
+                .ledger
+                .export_snapshot(Some("privacy-plan"), &dir.path().canonicalize().unwrap())
+                .unwrap()
+                .0
+                .to_string()
+                .contains(data["plan_hash"].as_str().unwrap())
+        );
+        assert_eq!(
+            plan_checks(&engine.build_verification_plan(false)),
+            raw_checks
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".codeforge.toml")).unwrap(),
+            config
+        );
+        let other = McpServer::authorized_for(
+            dir.path(),
+            [PermissionLevel::Read, PermissionLevel::Execute],
+            ["rustc"],
+        );
+        let (other_data, ..) = other
+            .handle_tool("verification_plan", &arguments)
+            .await
+            .unwrap();
+        assert_ne!(data["plan_hash"], other_data["plan_hash"]);
+        for (instance, expected) in [
+            (&server, json!(raw_digest)),
+            (&other, data["plan_hash"].clone()),
+        ] {
+            let error = instance
+                .handle_tool(
+                    "verification_run",
+                    &json!({"root":dir.path(),"full":false,"plan_hash":expected}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "CF_VERIFY_PLAN_MISMATCH");
+        }
+    }
+
+    #[test]
+    fn plan_identity_cache_bounds_expiry_workspace_and_concurrent_reads() {
+        let server = std::sync::Arc::new(McpServer::new());
+        let root = Path::new("fixture");
+        let checks = vec![json!({"command":["runner","--password=7319"]})];
+        let first = server.plan_identity(root, &checks).unwrap();
+        let threads = (0..8)
+            .map(|_| {
+                let server = server.clone();
+                let checks = checks.clone();
+                std::thread::spawn(move || {
+                    server.plan_identity(Path::new("fixture"), &checks).unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), first);
+        }
+        assert_ne!(
+            server.plan_identity(Path::new("other"), &checks).unwrap(),
+            first
+        );
+        for index in 0..MAX_PLAN_IDENTITIES {
+            server
+                .plan_identity(root, &[json!({"index":index})])
+                .unwrap();
+        }
+        assert_eq!(
+            server.plan_identities.read().unwrap().len(),
+            MAX_PLAN_IDENTITIES
+        );
+        let replacement = server.plan_identity(root, &checks).unwrap();
+        assert_ne!(replacement, first);
+        for entry in server.plan_identities.write().unwrap().iter_mut() {
+            entry.touched = Instant::now() - PLAN_IDENTITY_TTL;
+        }
+        assert_ne!(server.plan_identity(root, &checks).unwrap(), replacement);
+        assert_eq!(server.plan_identities.read().unwrap().len(), 1);
     }
 
     #[tokio::test]

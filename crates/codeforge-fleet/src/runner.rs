@@ -603,6 +603,19 @@ async fn transform_format(
     Ok(result)
 }
 
+fn formatter_failure_message(execution: &crate::tools::ToolExecution) -> String {
+    let mut redactor = codeforge_protocol::redaction::CredentialRedactor::from_command(
+        &execution.plan.command,
+        &Default::default(),
+    );
+    format!(
+        "{} exited {:?}: {}",
+        execution.plan.adapter_id,
+        execution.process.exit_code,
+        redactor.text(execution.process.stderr.trim())
+    )
+}
+
 async fn run_formatter_pipeline(
     context: RepoExecutionContext,
     profile: ProjectProfile,
@@ -629,12 +642,7 @@ async fn run_formatter_pipeline(
         );
         let execution = runner.execute(sandbox_plan).await?;
         if !execution.process.success() {
-            tool_messages.push(format!(
-                "{} exited {:?}: {}",
-                execution.plan.adapter_id,
-                execution.process.exit_code,
-                execution.process.stderr.trim()
-            ));
+            tool_messages.push(formatter_failure_message(&execution));
         }
     }
     let changed = changed_files(&context.repository.path, &sandbox_root)?;
@@ -1511,6 +1519,34 @@ mod tests {
     use super::*;
     use codeforge_protocol::{FleetRunStatus, RepoRunStatus};
 
+    #[test]
+    fn redaction_formatter_failure_message_projects_stderr_only() {
+        let execution = crate::tools::ToolExecution {
+            plan: crate::tools::ToolPlan {
+                adapter_id: "fmt".to_owned(),
+                language: codeforge_protocol::Language::Rust,
+                operation: crate::tools::ToolOperation::FormatApply,
+                command: vec!["fmt".into(), "--token".into(), "q7z-argv".into()],
+                cwd: PathBuf::from("."),
+                timeout: std::time::Duration::from_secs(1),
+                description: String::new(),
+            },
+            process: codeforge_verification::ProcessResult {
+                exit_code: Some(2),
+                stdout: String::new(),
+                stderr: "src/a.rs: password=\"q7z-file\" near q7z-argv\n".to_owned(),
+                elapsed: std::time::Duration::ZERO,
+                timed_out: false,
+                output_truncated: false,
+            },
+            diagnostics: Vec::new(),
+        };
+        let message = formatter_failure_message(&execution);
+        assert!(!message.contains("q7z"), "{message}");
+        assert!(message.starts_with("fmt exited Some(2): src/a.rs: "));
+        assert_eq!(execution.plan.command[2], "q7z-argv");
+        assert!(execution.process.stderr.contains("q7z-file"));
+    }
     #[test]
     fn replace_paths_only_rewrites_arguments_inside_the_repository() {
         // Windows reports a bare `/repo` as drive-relative rather than absolute, so
