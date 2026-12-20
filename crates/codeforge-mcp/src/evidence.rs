@@ -370,7 +370,7 @@ pub(crate) fn prepare_publication(
     workspace: &WorkspaceManager,
     planned: &[(PathBuf, &[u8])],
 ) -> Result<(), ToolError> {
-    let snapshot = snapshot(workspace)?;
+    let snapshot = checked_snapshot(workspace)?;
     let dir = directory(workspace)?;
     for (relative, bytes) in planned {
         let name = relative.file_name().and_then(|v| v.to_str());
@@ -544,11 +544,18 @@ fn retention_binding(lease: &Lease) -> Value {
     json!({"observed_at":lease.observed_at, "expires_at":lease.expires_at})
 }
 
-fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
+// The lifecycle parser also supports older standalone records with no
+// predecessor metadata. A public operation must first verify the whole chain.
+fn checked_snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
     let dir = directory(workspace)?;
     crate::tools::manifest_head(&dir, true).map_err(|_| {
         conflict("cannot establish an intact manifest chain; artifacts remain pinned")
     })?;
+    snapshot(workspace)
+}
+
+fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
+    let dir = directory(workspace)?;
     let mut leases = BTreeMap::new();
     let mut journals = Vec::new();
     let mut records = Vec::new();
@@ -750,7 +757,7 @@ fn status(
 }
 
 pub(crate) fn inspect(workspace: &WorkspaceManager) -> Result<Value, ToolError> {
-    let snapshot = snapshot(workspace)?;
+    let snapshot = checked_snapshot(workspace)?;
     let dir = directory(workspace)?;
     let now = now()?;
     let references = snapshot
@@ -806,7 +813,7 @@ pub(crate) fn cleanup(
     workspace: &WorkspaceManager,
     writer: &ArtifactWriter<'_>,
 ) -> Result<Value, ToolError> {
-    let mut snapshot = snapshot(workspace)?;
+    let mut snapshot = checked_snapshot(workspace)?;
     let dir = directory(workspace)?;
     let now = now()?;
     if snapshot.high_water.is_some_and(|v| now < v) {
@@ -968,7 +975,7 @@ pub(crate) fn cleaned(
         .and_then(Path::parent)
         .ok_or_else(|| conflict("invalid evidence directory"))?;
     let workspace = WorkspaceManager::open(root).map_err(workspace_error)?;
-    let snapshot = snapshot(&workspace)?;
+    let snapshot = checked_snapshot(&workspace)?;
     Ok(snapshot.journals.iter().any(|(_, journal)| {
         journal.phase == "removed"
             && journal.artifact.name == name
@@ -1028,6 +1035,8 @@ mod tests {
         assert_invalid(snapshot(&workspace).err().unwrap(), false);
         std::fs::write(dir.join(&manifest), &bytes).unwrap();
         assert!(snapshot(&workspace).is_ok());
+        // An individually parseable legacy lease is insufficient for disposal.
+        assert_invalid(checked_snapshot(&workspace).err().unwrap(), false);
         std::fs::write(dir.join(manifest), b"changed digest").unwrap();
         assert_invalid(snapshot(&workspace).err().unwrap(), false);
     }
