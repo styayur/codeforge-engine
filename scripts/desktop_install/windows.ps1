@@ -121,6 +121,10 @@ function Get-Installer([string] $Tag) {
     $expected = $Matches[1]
     $actual = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
     if ($actual -ne $expected) { throw "$($setup.Name) SHA-256 $actual does not match published $expected" }
+    if ($setup.Name -like 'ergondesu_*') {
+        gh attestation verify $setup.FullName --repo $env:GITHUB_REPOSITORY --source-ref "refs/tags/$Tag" | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "invalid provenance for $Tag" }
+    }
     $signature = Get-AuthenticodeSignature $setup.FullName
     Step 'download' @{ tag = $Tag; asset = $setup.Name; sha256 = $actual; checksum_matches_release = $true; authenticode = "$($signature.Status)" }
     $setup.FullName
@@ -242,6 +246,7 @@ try {
     $sentinel = Join-Path $dataDir 'upgrade-sentinel.txt'
     New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
     Set-Content -Path $sentinel -Value 'kept across upgrade'
+    $sentinelHash = (Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash
 
     $modern = $CandidateDir -or ((Split-Path -Leaf $toSetup) -like 'ergondesu_*')
     $Product = if ($modern) { 'Ergondesu' } else { 'CodeForge Engine' }
@@ -253,6 +258,7 @@ try {
     if ($entries.Count -ne 1) { throw "expected one uninstall entry after upgrade, found $($entries.Count)" }
 
     if (-not (Test-Path -LiteralPath $sentinel)) { throw 'upgrade lost user data' }
+    if ((Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash -ne $sentinelHash) { throw 'upgrade changed user data' }
     $fixture = Join-Path $Work 'cf-desktop-fixture-示例'
     if ($modern) { $fixture = Join-Path $fixture ('工程路径' * 40) }
     New-Item -ItemType Directory -Force -Path (Join-Path $fixture 'src') | Out-Null

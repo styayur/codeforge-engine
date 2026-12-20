@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the published Linux desktop packages on a clean Ubuntu runner under Xvfb and
 # records DEB install, upgrade, launch and removal plus AppImage launch. Provenance is
-# queried and recorded, never asserted; a SHA-256 match is integrity, not a signature.
+# required on Ergondesu releases. Historical packages disclose the attestation query result.
 set -euo pipefail
 
 from_tag=$1
@@ -163,4 +163,8 @@ for asset in "$new_deb" "$appimage"; do
   set -e
   step --arg asset "$(basename "$asset")" --argjson code "$code" --arg first "$(printf '%s\n' "$result" | grep -v '^\s*$' | head -n1)" \
     '{step:"provenance_query", asset:$asset, gh_attestation_verify_exit:$code, first_line:$first}'
+  if [[ "$(basename "$asset")" == ergondesu_* && $code -ne 0 ]]; then
+    echo "missing or invalid release provenance for $(basename "$asset")" >&2
+    exit 1
+  fi
 done

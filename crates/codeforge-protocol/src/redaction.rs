@@ -265,6 +265,22 @@ impl CredentialRedactor {
                         } else {
                             self.project(value);
                         }
+                    } else if key == "status"
+                        && value.as_str().is_some_and(|v| {
+                            matches!(
+                                v,
+                                "passed"
+                                    | "failed"
+                                    | "skipped"
+                                    | "unavailable"
+                                    | "cancelled"
+                                    | "not_run"
+                                    | "timeout"
+                            )
+                        })
+                    {
+                        // Closed protocol states are structural values, never free-form messages.
+                        continue;
                     } else if !identity_key(key) {
                         self.project(value);
                     }
@@ -289,6 +305,14 @@ impl CredentialRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_secrets_cannot_change_verification_states() {
+        let mut v = json!({"args":["--token","passed"],"status":"passed","message":"passed"});
+        CredentialRedactor::default().value(&mut v);
+        assert_eq!(v["status"], "passed");
+        assert_eq!(v["message"], MASK);
+    }
 
     #[test]
     fn masks_are_never_expanded_by_subsequent_known_values() {

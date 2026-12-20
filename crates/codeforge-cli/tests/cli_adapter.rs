@@ -312,6 +312,16 @@ fn registration_publish_window_makes_discovery_refuse_then_recover() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    struct Reap(Option<std::process::Child>);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut guard = Reap(Some(child));
     let deadline = Instant::now() + Duration::from_secs(30);
     while !paused.exists() {
         assert!(
@@ -333,7 +343,7 @@ fn registration_publish_window_makes_discovery_refuse_then_recover() {
         "unlinked regular file",
     );
     fs::write(&gate, b"go").unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = guard.0.take().unwrap().wait_with_output().unwrap();
     assert_eq!(json_output(output), metadata);
     assert_eq!(
         json_output(

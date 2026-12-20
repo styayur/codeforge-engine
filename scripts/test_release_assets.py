@@ -42,6 +42,12 @@ class Inventory(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 assets.parse_checksums(self.manifest)
 
+    def test_rc4_predates_the_separate_mcp_archive(self):
+        for name in ("codeforge-cli-v2.0.0-rc.4-x86_64-pc-windows-msvc.zip",
+                     "CodeForge.Engine_2.0.0-rc.4_x64-setup.exe"):
+            (self.root / name).touch()
+        assets.validate_prerelease(self.root, "v2.0.0-rc.4", "windows")
+
     def test_historical_payloads_keep_their_original_brand(self):
         for name in ("codeforge-cli-v2.0.0-rc.5-x86_64-pc-windows-msvc.zip",
                      "codeforge-mcp-v2.0.0-rc.5-x86_64-pc-windows-msvc.zip",

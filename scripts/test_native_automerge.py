@@ -71,6 +71,11 @@ class AutoMergeTests(unittest.TestCase):
         view['head']['sha'] = '2' * 40
         self.assertFalse(any(c[1:3] == ['pr', 'merge'] for c in self.run_policy(initial=view)))
 
+    def test_too_many_changed_files_for_review_refuses(self):
+        view = pull()
+        view["changed_files"] = 3001
+        self.assertFalse(any(c[1:3] == ["pr", "merge"] for c in self.run_policy(view)))
+
     def test_development_base_never_merges(self):
         view = pull()
         view['base']['ref'] = 'genesis/rc5-post-release'

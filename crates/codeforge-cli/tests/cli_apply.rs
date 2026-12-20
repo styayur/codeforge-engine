@@ -1,11 +1,25 @@
 use std::fs;
 use std::process::{Command, Output};
 
+fn cli() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_codeforge"));
+    for name in [
+        "ALLOW_EXECUTE",
+        "ALLOW_WRITE",
+        "ALLOW_PUBLISH",
+        "ALLOW_PROGRAMS",
+        "GRANT_WORKSPACES",
+        "POLICY_FILE",
+    ] {
+        for prefix in ["ERGONDESU", "CODEFORGE"] {
+            c.env_remove(format!("{prefix}_{name}"));
+        }
+    }
+    c
+}
+
 fn run(arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_codeforge"))
-        .args(arguments)
-        .output()
-        .expect("run codeforge")
+    cli().args(arguments).output().expect("run codeforge")
 }
 
 fn stdout(output: &Output) -> String {
@@ -45,7 +59,7 @@ fn apply_history_and_undo_round_trip() {
     );
 
     let authorized = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_codeforge"))
+        cli()
             .args(arguments)
             .env("ERGONDESU_ALLOW_WRITE", "1")
             .env("ERGONDESU_GRANT_WORKSPACES", &root)

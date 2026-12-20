@@ -44,6 +44,18 @@ impl Session {
 
     async fn spawn_with_env(root: &Path, variables: &[(&str, &str)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_codeforge-mcp"));
+        for name in [
+            "ALLOW_EXECUTE",
+            "ALLOW_WRITE",
+            "ALLOW_PUBLISH",
+            "ALLOW_PROGRAMS",
+            "GRANT_WORKSPACES",
+            "POLICY_FILE",
+        ] {
+            for prefix in ["ERGONDESU", "CODEFORGE"] {
+                command.env_remove(format!("{prefix}_{name}"));
+            }
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1863,5 +1875,60 @@ async fn altered_intermediate_manifest_blocks_further_publication() {
         "CF_EVIDENCE_LIFECYCLE_INVALID"
     );
     assert_eq!(manifests(temp.path()).len(), 2);
+    session.close_input().await;
+}
+
+#[tokio::test]
+async fn a_modified_retention_clock_cannot_shorten_a_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = Session::spawn(temp.path()).await;
+    session.initialize().await;
+    session.call_ok("evidence_export",json!({"root":temp.path(),"destination":{"kind":"path"},"expires_at":"2099-01-01T00:00:00Z"}),None).await;
+    let lease = std::fs::read_dir(evidence_dir(temp.path()))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("retention-")
+        })
+        .unwrap();
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&lease).unwrap()).unwrap();
+    data["expires_at"] = json!("2098-01-01T00:00:00Z");
+    std::fs::write(&lease, serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+    let result = retention_cleanup(&mut session, temp.path()).await;
+    assert_eq!(
+        payload(&result)["error"]["code"],
+        "CF_EVIDENCE_LIFECYCLE_INVALID"
+    );
+    verify_manifest_against_disk(&manifests(temp.path())[0], temp.path());
+    session.close_input().await;
+}
+
+#[tokio::test]
+async fn a_missing_duplicate_export_breaks_manifest_continuity() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = Session::spawn(temp.path()).await;
+    session.initialize().await;
+    let args = json!({"root":temp.path(),"destination":{"kind":"path"}});
+    let mut history = vec![];
+    for _ in 0..3 {
+        history.push(session.call_ok("evidence_export", args.clone(), None).await);
+    }
+    assert_eq!(
+        history[0]["manifest"]["bundle_hash"],
+        history[1]["manifest"]["bundle_hash"]
+    );
+    std::fs::rename(
+        history[1]["manifest"]["path"].as_str().unwrap(),
+        temp.path().join("held.txt"),
+    )
+    .unwrap();
+    let result = session.call("evidence_export", args, None).await;
+    assert_eq!(
+        payload(&result)["error"]["code"],
+        "CF_EVIDENCE_HISTORY_INVALID"
+    );
     session.close_input().await;
 }

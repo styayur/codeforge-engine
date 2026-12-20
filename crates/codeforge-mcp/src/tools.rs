@@ -1602,7 +1602,7 @@ impl McpServer {
             crate::evidence::directory(&workspace)?;
             // Inspect only the chain before recovering. A full retention snapshot
             // must reject the incomplete lease until its manifest is restored.
-            let head = manifest_head(&evidence_dir, true)?;
+            let mut head = manifest_head(&evidence_dir, true)?;
             let predecessor = head
                 .as_ref()
                 .and_then(|(_, _, v, _)| v["bundle_hash"].as_str());
@@ -1610,9 +1610,11 @@ impl McpServer {
                 &workspace,
                 &writer,
                 predecessor,
+                head.as_ref().map(|(_, _, _, digest)| digest.as_str()),
                 head.as_ref().map(|(t, _, _, _)| *t),
                 max_retained_bytes.is_some(),
             )? {
+                head = manifest_head(&evidence_dir, true)?;
                 warnings.push(Warning {
                     code: "CF_EVIDENCE_PUBLICATION_RECOVERED".to_owned(),
                     message: "Completed a previously interrupted retained publication".to_owned(),
@@ -1659,9 +1661,12 @@ impl McpServer {
             }
             let bundle_hash = bundle_hash(&index);
             let generated_at = next_manifest_timestamp(manifest_timestamp(), previous_timestamp)?;
+            let observed = crate::evidence::now()?;
             let manifest = json!({
                 "schema_version": 2,
                 "generated_at": generated_at,
+                "prev_manifest_sha256": head.as_ref().map(|(_,_,_,digest)| digest),
+                "retention_binding": expires_at.map(|expiry| json!({"observed_at": observed,"expires_at": expiry})),
                 "codeforge_version": env!("CARGO_PKG_VERSION"),
                 "repository": root,
                 "format": format,
@@ -1690,7 +1695,7 @@ impl McpServer {
                         &workspace,
                         &manifest_relative,
                         manifest_bytes.as_bytes(),
-                        crate::evidence::now()?,
+                        observed,
                         expires_at,
                     )
                     .and_then(|lease| crate::evidence::lease_bytes(&lease))
@@ -2400,6 +2405,8 @@ pub(crate) fn manifest_head(
                 value["prev_hash"].clone(),
                 value["bundle_hash"].clone(),
                 value["schema_version"] == 2,
+                value.get("prev_manifest_sha256").cloned(),
+                hash_bytes(&content),
             ));
         }
         if latest
@@ -2411,8 +2418,10 @@ pub(crate) fn manifest_head(
     }
     links.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut previous = Value::Null;
-    for (_, name, parent, bundle, versioned) in links {
-        if versioned && parent != previous {
+    let mut previous_manifest = Value::Null;
+    for (_, name, parent, bundle, versioned, predecessor, digest) in links {
+        if versioned && (parent != previous || predecessor.is_some_and(|v| v != previous_manifest))
+        {
             return Err(ToolError::new(
                 "CF_EVIDENCE_HISTORY_INVALID",
                 ErrorKind::Conflict,
@@ -2420,6 +2429,7 @@ pub(crate) fn manifest_head(
             )
             .with_details(json!({"manifest":name,"written":[]})));
         }
+        previous_manifest = Value::String(digest);
         previous = bundle;
     }
     Ok(latest)

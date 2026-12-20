@@ -46,6 +46,8 @@ Ergondesu 是 CodeForge Engine 的延续。仓库 ID 保持 `1400085574`。改�
 
 历史 DEB 在 dpkg 中的版本为 `2.0.0-rc.5`，高于裸版本 `2.0.0`。Genesis 的 DEB 控制字段使用 `2.0.0+genesis.1`，以便在保留原包名的同时覆盖升级。产品、资产文件名和标签仍用原定 SemVer。候选安装测试与正式包验收分别记录。
 
+新增的路径清单保留原有 prev_hash，同时记录前一份清单原始字节的 SHA-256 和本次保留时间。相同内容的重复导出仍然各自关联。旧版清单按原契约读取，无法反推历史保留记录是否曾被修改。校验不提供签名、外部时间锚点或整库替换检测。
+
 ## 验收与发行
 
 原始门禁以[验收标准](ACCEPTANCE_CRITERIA.md)、[矩阵](ACCEPTANCE_MATRIX.md)和各 ADR 为准。记录 PR head、CI 实际 checkout、最终 main 和 tag 解引用。不同提交的通过结果不移作同一候选结论。性能复测使用 `python scripts/probes/compare_mcp.py BASELINE CANDIDATE --pairs 7`，交替启动两个解包后的程序，在同一临时源文件上测旧协议、列举、检查、搜索及采样时进程峰值。除去构建负载后复测异常值，不设任意通过线。

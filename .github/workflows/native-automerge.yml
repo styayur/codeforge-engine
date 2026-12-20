@@ -89,6 +89,8 @@ jobs:
                   return False, "head_changed"
               if (view["head"].get("repo") or {}).get("full_name") != base_repo or view["base"]["repo"]["full_name"] != base_repo:
                   return False, "fork_or_unknown_head"
+              if view.get("changed_files", 0) > 3000:
+                  return False, "incomplete_file_inventory"
               if any(sensitive(path) for path in files):
                   return False, "trust_root"
               author = view["user"]

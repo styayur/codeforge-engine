@@ -38,13 +38,14 @@ def validate_prerelease(directory: Path, tag: str, platform: str, *, complete: b
     version = tag.removeprefix("v")
     legacy = re.fullmatch(r"v2\.0\.0-rc\.[1-5]", tag) is not None
     prefix, product = ("codeforge", "CodeForge.Engine") if legacy else ("ergondesu", "ergondesu")
+    kinds = ("cli",) if tag == "v2.0.0-rc.4" else ("cli", "mcp")
     windows = {
-        f"{prefix}-{kind}-{tag}-x86_64-pc-windows-msvc.zip" for kind in ("cli", "mcp")
+        f"{prefix}-{kind}-{tag}-x86_64-pc-windows-msvc.zip" for kind in kinds
     } | {f"{product}_{version}_x64-setup.exe"}
     if "-" not in tag:
         windows.add(f"{product}_{version}_x64_en-US.msi")
     linux = {
-        f"{prefix}-{kind}-{tag}-x86_64-unknown-linux-gnu.tar.gz" for kind in ("cli", "mcp")
+        f"{prefix}-{kind}-{tag}-x86_64-unknown-linux-gnu.tar.gz" for kind in kinds
     } | {f"{product}_{version}_amd64.{suffix}" for suffix in ("AppImage", "deb")}
     expected = {"windows": windows, "linux": linux, "all": windows | linux}[platform]
     if complete:

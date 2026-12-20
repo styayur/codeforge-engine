@@ -46,6 +46,7 @@ struct Record {
     sha256: String,
     artifacts: Vec<Artifact>,
     expires_at: Option<Timestamp>,
+    binding: Option<Value>,
 }
 
 struct Snapshot {
@@ -428,6 +429,7 @@ pub(crate) fn recover_publication(
     workspace: &WorkspaceManager,
     writer: &ArtifactWriter<'_>,
     previous: Option<&str>,
+    previous_manifest: Option<&str>,
     previous_timestamp: Option<u64>,
     capped: bool,
 ) -> Result<bool, ToolError> {
@@ -467,6 +469,9 @@ pub(crate) fn recover_publication(
             || binding.repository != workspace.root()
             || binding.artifacts != artifacts
             || binding.expires_at <= binding.observed_at
+            || value
+                .get("retention_binding")
+                .is_some_and(|v| *v != retention_binding(&binding))
             || value["schema_version"] != 2
             || value["repository"].as_str() != workspace.root().to_str()
             || value["bundle_hash"]
@@ -486,6 +491,9 @@ pub(crate) fn recover_publication(
         let mut seen = std::collections::BTreeSet::new();
         if ready.is_some()
             || value["prev_hash"] != json!(previous)
+            || value
+                .get("prev_manifest_sha256")
+                .is_some_and(|v| *v != json!(previous_manifest))
             || value["generated_at"]
                 .as_u64()
                 .is_none_or(|t| previous_timestamp.is_some_and(|p| t <= p))
@@ -530,6 +538,10 @@ pub(crate) fn after_lease() -> Result<(), ToolError> {
     #[cfg(debug_assertions)]
     test_barrier("CODEFORGE_TEST_LEASE_BARRIER")?;
     Ok(())
+}
+
+fn retention_binding(lease: &Lease) -> Value {
+    json!({"observed_at":lease.observed_at, "expires_at":lease.expires_at})
 }
 
 fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
@@ -605,15 +617,24 @@ fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
                 sha256: hash_bytes(&bytes),
                 artifacts,
                 expires_at: None,
+                binding: value.get("retention_binding").cloned(),
             });
         }
     }
     for record in &mut records {
         if let Some(lease) = leases.remove(&record.name) {
-            if lease.manifest_sha256 != record.sha256 || lease.artifacts != record.artifacts {
+            if lease.manifest_sha256 != record.sha256
+                || lease.artifacts != record.artifacts
+                || record
+                    .binding
+                    .as_ref()
+                    .is_some_and(|v| *v != retention_binding(&lease))
+            {
                 return Err(conflict("retained manifest was altered"));
             }
             record.expires_at = Some(lease.expires_at);
+        } else if record.binding.as_ref().is_some_and(|v| !v.is_null()) {
+            return Err(conflict("manifest requires a missing retention record"));
         }
     }
     if !leases.is_empty() {
