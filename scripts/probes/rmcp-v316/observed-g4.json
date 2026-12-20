@@ -1,0 +1,36 @@
+{
+  "kind": "sanitized_sdk_probe_summary",
+  "observed_on": "2026-12-19",
+  "source_commit": "6fe301eac9a2aef437d45a5e46de29a3e95a2bc0",
+  "binary_identity": "local Windows GNU G4 candidate snapshot, not a release asset",
+  "binary_sha256": "e8209f5b4c1a44175115966ccaf6c95970f2e0a9168994a2dd70e2a0f074d5a0",
+  "sdk_version": "3.16.0",
+  "sdk_manifest_and_lock": "Original Cargo.toml, Cargo.lock and probe.rs in this directory; original LF byte digests in observed.json. Git checkout may normalize line endings; verify Git blobs or normalized LF bytes.",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "invocation": "cargo +stable-x86_64-pc-windows-gnu run --locked --offline --manifest-path <isolated-probe-directory>/Cargo.toml -- <binary-snapshot> <new-empty-fixture-directory>",
+  "modern_only_jsonrpc_error": -32601,
+  "auto_negotiated_version": "2024-11-05",
+  "listed_tools": 13,
+  "same_connection_success_and_tool_error": true,
+  "concurrent_list_while_request_active": true,
+  "cancelled_request_id": 5,
+  "sent_notification": "notifications/cancelled",
+  "notification_request_id": 5,
+  "received_syntax_reason": "cancelled",
+  "received_summary_passed": 0,
+  "same_connection_inspect_after_cancel": true,
+  "exit_code": 0,
+  "same_binary_programmatic_acceptance": {
+    "legacy_script_checks": {"passed": 42, "failed": 0},
+    "server_side_success_flow_checks": {"passed": 91, "failed": 0},
+    "real_external_agent_conditions": "BLOCKED by design; not counted as passed"
+  },
+  "limits": [
+    "SDK probe, not an autonomous Agent session or native runner evidence",
+    "Does not exercise retention cleanup through the SDK; real subprocess lifecycle tests are separate",
+    "Modern-only rejection is separate from Auto fallback success",
+    "No descendant-process reaping measurement",
+    "No attribution to later binaries or release assets",
+    "No raw captured wire, workspace content or grants committed"
+  ]
+}
