@@ -1,0 +1,68 @@
+name: Desktop install
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_tag:
+        description: Published release installed first
+        default: v2.0.0-rc.4
+      to_tag:
+        description: Published release installed over it
+        default: v2.0.0-rc.5
+  pull_request:
+    paths:
+      - .github/workflows/desktop-install.yml
+      - scripts/desktop_install/**
+
+permissions:
+  contents: read
+  attestations: read
+
+env:
+  FROM_TAG: ${{ inputs.from_tag || 'v2.0.0-rc.4' }}
+  TO_TAG: ${{ inputs.to_tag || 'v2.0.0-rc.5' }}
+
+jobs:
+  windows:
+    name: Windows NSIS install, upgrade and interaction
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
+
+      - name: Install, upgrade, interact and uninstall published installers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/desktop_install/windows.ps1 -FromTag $env:FROM_TAG -ToTag $env:TO_TAG -OutDir desktop-install-windows
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # originally v7, v7.0.2
+        if: always()
+        with:
+          name: desktop-install-windows
+          path: desktop-install-windows
+          if-no-files-found: error
+
+  linux:
+    name: Linux DEB and AppImage install and launch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # originally v7, v7.0.1
+
+      - name: Install display and inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils xdotool imagemagick libfuse2t64 jq
+
+      - name: Install, upgrade, launch and remove published packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/desktop_install/linux.sh "$FROM_TAG" "$TO_TAG" desktop-install-linux
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # originally v7, v7.0.2
+        if: always()
+        with:
+          name: desktop-install-linux
+          path: desktop-install-linux
+          if-no-files-found: error
