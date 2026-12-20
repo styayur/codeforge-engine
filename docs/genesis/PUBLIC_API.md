@@ -34,6 +34,7 @@ JSON 仍规范化为 UTC `Z` 与 0/3/6/9 位精度；`to_rfc3339()` 和真实 CL
 - Windows 上，`codeforge adapter probe --root <manifest-dir> <id> --grant-executable <absolute-local-exe>` 只启动操作者信任且明确指定的 `.exe`，校验 ID、v1 版本和 `diagnostics` 能力声明；不从清单取执行路径，不传工作区源码。
 - Windows 上，`codeforge adapter diagnose --root <manifest-dir> <id> --grant-executable <absolute-local-exe> --workspace <absolute-workspace> --grant-source-workspace <same-workspace> --file <relative-file>` 需要独立的程序与源工作区授权。仓库策略可进一步拒绝执行或读取；适配器须安装在工作区外。只有通过握手才发送单个 UTF-8 文件（最多 64 KiB），并在验证请求 ID、结果长度、诊断条数与 UTF-8 字节区间且进程成功退出后才输出结果。
 - 进程启动目录为受信任程序的安装目录，环境默认清空。诊断会话限时 2 秒，Ctrl+C 进入取消路径，超时或取消时只回收直接子进程，不返回部分结果。不是沙箱，适配器仍以调用者身份运行，诊断消息也是不可信数据；未验收物理 Ctrl+C、后代清理或非 Windows 执行。
+- 独立示例 [`examples/adapters/todo-markers`](../../examples/adapters/todo-markers) 是自带空 `[workspace]`、仅用 std、不链接任何 CodeForge crate 的第三方适配器，报告 `TODO`/`FIXME` 字节区间。`crates/codeforge-cli/tests/cli_adapter_example.rs` 用宿主侧 `adapter_v1` 类型直接校验其握手、乱序转义帧、32 条上限、`unsupported_source` 与错误 hello 拒绝；在任意平台经真实 CLI 注册并由新进程从 catalog 重新发现；在 Windows 经真实 CLI 验证无授权拒绝、显式授权 probe/diagnose、仓库策略拒绝、成功后不留授权且无存活进程。超时与取消仍只由既有 fixture 覆盖，示例未做故障注入；注册不等于授权，发现不等于执行，进程分离不是沙箱。
 
 ## MCP 持久证据保留（依赖 #104 的独立开发增量）
 
