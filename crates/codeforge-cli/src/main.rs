@@ -457,17 +457,7 @@ async fn main() -> ExitCode {
         Command::Refactor(args) => refactor(args, cancellation.clone()).await,
         Command::Apply(args) => apply(args, cancellation.clone()).await,
         Command::Undo(args) => undo(args).await,
-        Command::Recover(args) => {
-            open(&args.path)?.recover_transaction(&args.transaction)?;
-            if args.json {
-                print_json(
-                    &serde_json::json!({"transaction_id":args.transaction,"recovered":true}),
-                )?;
-            } else {
-                display_line!("Recovered transaction {}.", args.transaction);
-            }
-            Ok(())
-        }
+        Command::Recover(args) => recover(args),
         Command::History(args) => history(args).await,
         Command::Optimize(args) => optimize(args, cancellation.clone()).await,
         Command::Verify(args) => verify(args, cancellation.clone()).await,
@@ -931,6 +921,16 @@ async fn apply(args: ApplyArgs, cancellation: CancellationToken) -> Result<()> {
             engine.root().display(),
             transaction.id
         );
+    }
+    Ok(())
+}
+
+fn recover(args: UndoArgs) -> Result<()> {
+    open(&args.path)?.recover_transaction(&args.transaction)?;
+    if args.json {
+        print_json(&serde_json::json!({"transaction_id":args.transaction,"recovered":true}))?;
+    } else {
+        display_line!("Recovered transaction {}.", args.transaction);
     }
     Ok(())
 }
