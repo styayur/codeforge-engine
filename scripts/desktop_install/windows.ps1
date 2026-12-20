@@ -124,8 +124,14 @@ function Stop-App($App) {
 function Open-Repository($App, [string] $Path) {
     $button = Wait-Until { Find-Named $App.Root 'Open Repository' } 30 'Open Repository button'
     $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    $dialogName = [System.Windows.Automation.PropertyCondition]::new($Auto::NameProperty, 'Open repository')
-    $dialog = Wait-Until { $Auto::RootElement.FindFirst($Tree::Children, $dialogName) } 60 'native folder dialog'
+    # The dialog is owned by the main window, so UIA exposes it beneath that window rather than at the desktop root.
+    $dialogCondition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($Auto::NameProperty, 'Open repository'),
+        [System.Windows.Automation.PropertyCondition]::new($Auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window))
+    $dialog = Wait-Until {
+        $owned = $App.Root.FindFirst($Tree::Descendants, $dialogCondition)
+        if ($owned) { $owned } else { $Auto::RootElement.FindFirst($Tree::Children, $dialogCondition) }
+    } 60 'native folder dialog'
     $editCondition = [System.Windows.Automation.PropertyCondition]::new($Auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
     $edits = @($dialog.FindAll($Tree::Descendants, $editCondition))
     $folder = $edits | Where-Object { $_.Current.Name -like 'Folder*' -or $_.Current.AutomationId -eq '1152' } | Select-Object -First 1
