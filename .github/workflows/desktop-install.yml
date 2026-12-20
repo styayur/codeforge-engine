@@ -109,7 +109,7 @@ jobs:
           set -euo pipefail
           pnpm install --frozen-lockfile
           version="$(node -p 'require("./package.json").version')"
-          if [[ $version == *-* ]]; then version="$version.dev.$GITHUB_RUN_NUMBER"; else version="$version-dev.$GITHUB_RUN_NUMBER"; fi
+          if [[ $version == *-* ]]; then version="$version.dev.$GITHUB_RUN_NUMBER"; else version="$version-test.$GITHUB_RUN_NUMBER"; fi
           echo "INTERNAL_VERSION=v$version" >> "$GITHUB_ENV"
           printf '{"version":"%s"}\n' "$version" > internal-version.json
           pnpm tauri build --config internal-version.json --bundles ${{ runner.os == 'Windows' && 'nsis' || 'deb,appimage' }}

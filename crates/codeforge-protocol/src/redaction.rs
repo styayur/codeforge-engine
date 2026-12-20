@@ -281,7 +281,7 @@ impl CredentialRedactor {
                     {
                         // Closed protocol states are structural values, never free-form messages.
                         continue;
-                    } else if !identity_key(key) {
+                    } else if !identity_key(key) || value.is_array() || value.is_object() {
                         self.project(value);
                     }
                 }
@@ -331,6 +331,14 @@ mod tests {
         assert!(!copy.to_string().contains("synthetic-example"));
         assert!(!copy.to_string().contains("sample-only"));
         assert_eq!(raw["command"][2], "synthetic-example");
+    }
+
+    #[test]
+    fn structured_identity_cannot_hide_credential_fields() {
+        let mut data = json!({"path":{"password":"synthetic"},"other_id":[{"token":"synthetic"}]});
+        CredentialRedactor::default().value(&mut data);
+        assert_eq!(data["path"]["password"], MASK);
+        assert_eq!(data["other_id"][0]["token"], MASK);
     }
 
     #[test]

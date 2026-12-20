@@ -61,7 +61,7 @@ class Inventory(unittest.TestCase):
     def test_rejects_invalid_manifest(self):
         prefix = "a" * 64 + "  "
         for bad in ("", "00  file", prefix + "../out", prefix + "checksums.txt",
-                    prefix + "file\\n" + prefix + "file", prefix + "file name"):
+                    prefix + "file\\n" + prefix + "file", prefix + "file\n" + prefix + "file", prefix + "file name"):
             self.manifest.write_text(bad, encoding="utf-8")
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 assets.parse_checksums(self.manifest)

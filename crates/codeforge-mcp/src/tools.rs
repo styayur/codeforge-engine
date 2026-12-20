@@ -1624,7 +1624,7 @@ impl McpServer {
                 prev_hash,
                 mismatches,
                 previous_timestamp,
-            } = recheck_previous_manifest(&evidence_dir)?;
+            } = recheck_head(&evidence_dir, head.as_ref())?;
             let content_integrity = if mismatches.iter().any(|entry| entry["status"] != "cleaned") {
                 "corrupted"
             } else if previous_timestamp.is_none() || !mismatches.is_empty() {
@@ -2386,7 +2386,15 @@ pub(crate) fn manifest_head(
             .get("generated_at")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if validate_chain && value["schema_version"] == 2 {
+        if validate_chain {
+            if value["schema_version"] != 2 || value["generated_at"].as_u64().is_none() {
+                return Err(ToolError::new(
+                    "CF_EVIDENCE_HISTORY_INVALID",
+                    ErrorKind::Conflict,
+                    "cannot verify a manifest with unsupported schema or timestamp",
+                )
+                .with_details(json!({"manifest":name,"written":[]})));
+            }
             let hash = hash_bytes(&content);
             let expected = value["artifacts"]
                 .as_array()
@@ -2410,7 +2418,6 @@ pub(crate) fn manifest_head(
                 name.clone(),
                 value["prev_hash"].clone(),
                 value["bundle_hash"].clone(),
-                value["schema_version"] == 2,
                 value.get("prev_manifest_sha256").cloned(),
                 hash_bytes(&content),
             ));
@@ -2425,9 +2432,8 @@ pub(crate) fn manifest_head(
     links.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut previous = Value::Null;
     let mut previous_manifest = Value::Null;
-    for (_, name, parent, bundle, versioned, predecessor, digest) in links {
-        if versioned && (parent != previous || predecessor.is_some_and(|v| v != previous_manifest))
-        {
+    for (_, name, parent, bundle, predecessor, digest) in links {
+        if parent != previous || predecessor.is_some_and(|v| v != previous_manifest) {
             return Err(ToolError::new(
                 "CF_EVIDENCE_HISTORY_INVALID",
                 ErrorKind::Conflict,
@@ -2441,10 +2447,16 @@ pub(crate) fn manifest_head(
     Ok(latest)
 }
 
+#[cfg(test)]
 fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, ToolError> {
-    let Some((previous_timestamp, _, manifest, manifest_sha256)) =
-        manifest_head(evidence_dir, false)?
-    else {
+    recheck_head(evidence_dir, manifest_head(evidence_dir, false)?.as_ref())
+}
+
+fn recheck_head(
+    evidence_dir: &Path,
+    head: Option<&ManifestHead>,
+) -> Result<HistoryRecheck, ToolError> {
+    let Some(&(previous_timestamp, _, ref manifest, ref manifest_sha256)) = head else {
         return Ok(HistoryRecheck::default());
     };
     let prev_hash = manifest
@@ -2471,7 +2483,7 @@ fn recheck_previous_manifest(evidence_dir: &Path) -> Result<HistoryRecheck, Tool
             mismatches.push(json!({"index": index, "status": "incomplete", "error": "incomplete artifact reference"}));
             continue;
         };
-        if crate::evidence::cleaned(evidence_dir, &manifest_sha256, name, expected)? {
+        if crate::evidence::cleaned(evidence_dir, manifest_sha256, name, expected)? {
             mismatches.push(json!({"artifact": name, "expected": expected, "status": "cleaned"}));
             continue;
         }

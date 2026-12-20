@@ -136,8 +136,18 @@ if [ -n "${4:-}" ]; then
     [ "${#files[@]}" = 1 ] && [ -f "${files[0]}" ] || exit 1
     name=$(basename "${files[0]}")
     name=${name// /.}
-    cp "${files[0]}" "$work/$to_tag/$name"
-    step --arg name "$name" --arg sha "$(sha256sum "${files[0]}" | cut -d' ' -f1)" \
+    [[ "$name" == *"_${to_tag#v}_amd64.$ext" ]] || { echo "unexpected bundle version" >&2; exit 1; }
+    if [[ "$ext" == deb && "$to_tag" == v2.0.0 ]]; then
+      python3 - "${files[0]}" "$work/$to_tag/$name" <<'PY'
+from pathlib import Path
+import sys
+from scripts.package_release_assets import package_genesis_deb
+package_genesis_deb(Path(sys.argv[1]), Path(sys.argv[2]), "2.0.0")
+PY
+    else
+      cp "${files[0]}" "$work/$to_tag/$name"
+    fi
+    step --arg name "$name" --arg sha "$(sha256sum "$work/$to_tag/$name" | cut -d' ' -f1)" \
       '{step:"internal_build",asset:$name,sha256:$sha}'
   done
 else
@@ -153,6 +163,11 @@ old_deb=$(ls "$work/$from_tag"/*_amd64.deb)
 new_deb=$(ls "$work/$to_tag"/*_amd64.deb)
 package=$(dpkg-deb -f "$new_deb" Package)
 
+expected_deb_version() {
+  if [[ "$1" == v2.0.0 ]]; then echo '2.0.0+genesis.1'; else echo "${1#v}"; fi
+}
+test "$(dpkg-deb -f "$old_deb" Version)" = "$(expected_deb_version "$from_tag")"
+test "$(dpkg-deb -f "$new_deb" Version)" = "$(expected_deb_version "$to_tag")"
 test "$package" = "$(dpkg-deb -f "$old_deb" Package)"
 dpkg --compare-versions "$(dpkg-deb -f "$new_deb" Version)" gt "$(dpkg-deb -f "$old_deb" Version)"
 sudo apt-get install -y "$old_deb"

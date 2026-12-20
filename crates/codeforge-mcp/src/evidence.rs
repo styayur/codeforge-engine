@@ -795,7 +795,10 @@ fn live(snapshot: &Snapshot, name: &str, now: Timestamp) -> bool {
     snapshot.records.iter().any(|record| {
         record.expires_at.is_none_or(|expiry| now < expiry)
             && record.artifacts.iter().any(|artifact| {
-                artifact.name == name && !removed(snapshot, &record.sha256, artifact)
+                // A legacy disposal is historical evidence only. If its object
+                // reappears under a shared name, it remains pinned.
+                artifact.name == name
+                    && (record.binding.is_none() || !removed(snapshot, &record.sha256, artifact))
             })
     })
 }
