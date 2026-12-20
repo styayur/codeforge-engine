@@ -4,6 +4,7 @@
 # required on Ergondesu releases. Historical upgrade fixtures use frozen checksums.
 set -euo pipefail
 
+repo=$(cd "$(dirname "$0")/../.." && pwd)
 from_tag=$1
 to_tag=$2
 out=$(realpath -m "$3")
@@ -34,7 +35,7 @@ download() {
   local tag=$1 dir="$work/$1"
   gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$dir" --clobber \
     --pattern '*_amd64.deb' --pattern '*_amd64.AppImage' --pattern 'checksums.txt'
-  python3 scripts/checksum_release_assets.py verify-installers "$dir" "$tag" linux
+  python3 "$repo/scripts/checksum_release_assets.py" verify-installers "$dir" "$tag" linux
   for asset in "$dir"/*_amd64.deb "$dir"/*_amd64.AppImage; do
     local name expected actual
     name=$(basename "$asset")
@@ -90,30 +91,39 @@ launch() {
     app_alive && window_present || exit 1
     step '{step:"interaction",action:"open native repository picker and cancel"}'
     if [ "$title" = Ergondesu ]; then
-      local fixture="$work/GenesisSample"
-      mkdir -p "$fixture/src"
-      printf '[package]\nname = "genesis-sample"\nversion = "0.1.0"\nedition = "2021"\n' > "$fixture/Cargo.toml"
-      printf 'pub fn hello() {}\n' > "$fixture/src/lib.rs"
-      find "$fixture" -type f -exec sha256sum {} + | sort > "$work/files-before"
       xdotool windowfocus "$win" mousemove --window "$win" "$((width - 95))" 28 click 1
       wait_for 20 xdotool search --onlyvisible --name '^Open repository$'
       picker=$(xdotool search --onlyvisible --name '^Open repository$' | head -1)
-      xdotool windowfocus "$picker" key --clearmodifiers ctrl+l
-      sleep 1
-      xdotool key ctrl+a
-      xdotool type --delay 20 "$fixture"
-      sleep 1
-      xdotool key Return
       sleep 2
-      if ! test_picker_closed; then xdotool windowfocus "$picker" key Return; fi
-      wait_for 15 test_picker_closed
+      import -display "$DISPLAY" -window "$picker" "$out/bookmarks.png"
+      # Locate our named GTK bookmark in the sidebar, then explicitly click
+      # Open. Return alone can navigate to a folder without choosing it.
+      local row pw ph
+      convert "$out/bookmarks.png" -crop 150x700+0+0 +repage -resize 300% "$work/places.png"
+      for mode in 11 6; do
+        tesseract "$work/places.png" "$out/places-$mode" -l eng --psm "$mode" tsv
+        row=$(awk -F '\t' 'tolower($12) ~ /genesis/ {print int(($8 + $10 / 2) / 3)}' "$out/places-$mode.tsv")
+        if [[ "$row" =~ ^[0-9]+$ ]]; then break; fi
+      done
+      [[ "$row" =~ ^[0-9]+$ ]] || { echo "Genesis bookmark not found" >&2; exit 1; }
+      xdotool windowfocus "$picker" mousemove --window "$picker" 59 "$row" click 1
+      sleep 2
+      import -display "$DISPLAY" -window "$picker" "$out/selected-folder.png"
+      read -r pw ph < <(identify -format '%w %h\n' "$out/selected-folder.png")
+      xdotool mousemove --window "$picker" "$((pw - 48))" "$((ph - 24))" click 1
+      if ! wait_for 15 test_picker_closed; then
+        import -display "$DISPLAY" -window root "$out/selection-failure.png"
+        exit 1
+      fi
       sleep 8
       app_alive && window_present || exit 1
       import -display "$DISPLAY" -window "$win" "$out/workspace.png"
       convert "$out/workspace.png" -resize 200% "$work/zoom.png"
-      tesseract "$work/zoom.png" "$out/workspace" -l eng --psm 11
-      grep -Eiq 'Genesis[[:space:]]*Sample' "$out/workspace.txt"
-      grep -Fiq 'Languages' "$out/workspace.txt"
+      for mode in 11 6; do
+        tesseract "$work/zoom.png" "$out/workspace-$mode" -l eng --psm "$mode"
+      done
+      grep -Eiq 'Genesis[[:space:]]*Sample' "$out"/workspace-*.txt
+      grep -Fiq 'Languages' "$out"/workspace-*.txt
       find "$fixture" -type f -exec sha256sum {} + | sort > "$work/files-after"
       cmp "$work/files-before" "$work/files-after"
       step '{step:"interaction",action:"opened GenesisSample",languages_rendered:true,files_unchanged:true}'
@@ -138,7 +148,7 @@ if [ -n "${4:-}" ]; then
     name=${name// /.}
     [[ "$name" == *"_${to_tag#v}_amd64.$ext" ]] || { echo "unexpected bundle version" >&2; exit 1; }
     if [[ "$ext" == deb && "$to_tag" == v2.0.0 ]]; then
-      python3 - "${files[0]}" "$work/$to_tag/$name" <<'PY'
+      PYTHONPATH="$repo" python3 - "${files[0]}" "$work/$to_tag/$name" <<'PY'
 from pathlib import Path
 import sys
 from scripts.package_release_assets import package_genesis_deb
@@ -147,12 +157,27 @@ PY
     else
       cp "${files[0]}" "$work/$to_tag/$name"
     fi
-    step --arg name "$name" --arg sha "$(sha256sum "$work/$to_tag/$name" | cut -d' ' -f1)" \
-      '{step:"internal_build",asset:$name,sha256:$sha}'
+    step --arg name "$name" --arg source_sha "$(sha256sum "${files[0]}" | cut -d' ' -f1)" --arg sha "$(sha256sum "$work/$to_tag/$name" | cut -d' ' -f1)" \
+      '{step:"internal_build",asset:$name,source_sha256:$source_sha,sha256:$sha}'
   done
 else
   download "$to_tag"
 fi
+
+# Use a private GTK bookmark on the clean CI runner. Keep the same config
+# directory throughout install, upgrade, interaction and launch.
+export XDG_CONFIG_HOME="$work/config"
+mkdir -p "$XDG_CONFIG_HOME/gtk-3.0"
+fixture="$work/GenesisSample"
+mkdir -p "$fixture/src"
+printf '[package]\nname = "genesis-sample"\nversion = "0.1.0"\nedition = "2021"\n' > "$fixture/Cargo.toml"
+printf 'pub fn hello() {}\n' > "$fixture/src/lib.rs"
+find "$fixture" -type f -exec sha256sum {} + | sort > "$work/files-before"
+python3 - "$fixture" > "$XDG_CONFIG_HOME/gtk-3.0/bookmarks" <<'PY'
+from pathlib import Path
+import sys
+print(Path(sys.argv[1]).resolve().as_uri(), "Genesis")
+PY
 
 export DISPLAY=:99
 Xvfb "$DISPLAY" -screen 0 1600x1000x24 >/dev/null 2>&1 &

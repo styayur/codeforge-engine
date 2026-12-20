@@ -1275,7 +1275,7 @@ async fn path_export_does_not_confuse_unreadable_history_with_an_empty_chain() {
     );
     let mut unsupported: Value = serde_json::from_slice(&bytes).unwrap();
     unsupported["schema_version"] = json!(99);
-    unsupported["generated_at"] = json!(u64::MAX);
+    // Preserve the original valid timestamp to isolate the schema check.
     std::fs::write(&bad, serde_json::to_vec(&unsupported).unwrap()).unwrap();
     let rejected = session.call("evidence_export", args.clone(), None).await;
     assert_eq!(

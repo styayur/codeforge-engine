@@ -21,6 +21,8 @@ Ergondesu 是 CodeForge Engine 的延续。仓库 ID 保持 `1400085574`。改�
 
 对 `symbol_lookup`、`dependency_trace`、`impact_analyze` 在原参数上附加 `"semantic":{"path":"src/lib.rs","line":1,"character":7}`。坐标从零开始，列按 UTF-16 计。指定位置应匹配查询名、起点或目标。仅 `data.semantic` 返回单位置的语言服务定义、引用与引用文件到唯一声明文件的边。原图保留原层级。每类最多 256 个工作区位置，源文件最大 1 MiB。缺工具、无本地定义、超时和工具失败显式降级为 unavailable。拒绝执行返回策略错误。结果不证明全项目覆盖。宿主可在同一连接提供 `_meta["io.modelcontextprotocol/related-task"].taskId`，或沿用 `_meta.request_id`。冲突或缺失时不跨请求关联。
 
+验证计划保留 checks 的已配置命令列表，新增 slots 列出全部结果槽、选择状态和理由。结果的 truncated 表示进程输出捕获不完整，包含超时放弃捕获的情形。超限即使返回退出码 0 亦判失败，原因是 output_truncated。仅缩短展示摘要不代表捕获不完整。
+
 ### 事务恢复
 
 仅在停止所有写入者并核验遗留锁（见下文）后检查 `.codeforge/history/`。备份原件，核对可信来源和每个文件的前后摘要，再授予此工作区 Write，运行 `ergondesu recover . --transaction UUID`。它将指定的 `.pending` 或 `.undoing` 恢复到变更前状态，遇第三种内容即拒绝，新申请的写操作也会拒绝未解决的中断。重复执行不会重写已回滚的文件。单文件替换可能改变文件身份、ACL 或扩展属性，无法消除外部写入者最后一次检查后的竞态。摘要不能抵御可重写所有记录的攻击者。

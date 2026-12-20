@@ -341,7 +341,7 @@ pub struct ProcessResult {
 
 impl ProcessResult {
     pub fn success(&self) -> bool {
-        self.exit_code == Some(0) && !self.timed_out
+        self.exit_code == Some(0) && !self.timed_out && !self.output_truncated
     }
 }
 
@@ -516,7 +516,11 @@ impl VerificationPipeline {
                             duration_ms: Some(result.elapsed.as_millis()),
                             command: Some(command_line),
                             exit_code: result.exit_code,
-                            reason: result.timed_out.then(|| "timeout".to_owned()),
+                            reason: if result.timed_out {
+                                Some("timeout".into())
+                            } else {
+                                result.output_truncated.then(|| "output_truncated".into())
+                            },
                         }
                     }
                     Err(error) => {
@@ -967,6 +971,39 @@ mod tests {
         let value = std::env::var("API_KEY").expect("synthetic key");
         println!("fixture stdout {value}");
         eprintln!("fixture stderr {value}; exit explanation retained");
+    }
+
+    #[tokio::test]
+    async fn successful_exit_with_incomplete_capture_cannot_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let spec = ScopedCommandSpec::new(
+            &exe,
+            [
+                "--exact",
+                "tests::redaction_process_helper",
+                "--ignored",
+                "--nocapture",
+            ],
+            dir.path(),
+        )
+        .with_policy_root(dir.path())
+        .with_authorization(host_grant(dir.path(), &exe))
+        .env("API_KEY", "synthetic-truncation-marker")
+        .max_output_bytes(8);
+        let check = VerificationPipeline.run_optional_detailed(Some(spec)).await;
+        assert_eq!(check.exit_code, Some(0));
+        assert_eq!(check.status, VerificationStatus::Failed);
+        assert_eq!(check.reason.as_deref(), Some("output_truncated"));
+        assert!(
+            !check
+                .message
+                .unwrap()
+                .contains("synthetic-truncation-marker")
+        );
     }
 
     #[tokio::test]

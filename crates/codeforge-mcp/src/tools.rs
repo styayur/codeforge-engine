@@ -1322,7 +1322,8 @@ impl McpServer {
         let checks = plan_checks(&plan);
         let plan_id = uuid::Uuid::new_v4().to_string();
         let hash = self.plan_identity(&root, &checks)?;
-        let data = json!({ "plan_id": plan_id, "plan_hash": hash, "checks": checks });
+        let data = json!({ "plan_id": plan_id, "plan_hash": hash, "checks": checks,
+            "slots": plan_slots(&checks) });
         if let Some(request_id) = request_id {
             self.ledger
                 .record_plan(request_id, &root, &hash, checks.len());
@@ -1379,6 +1380,7 @@ impl McpServer {
             self.ledger
                 .record_verification(request_id, &root, &plan_hash, result.clone());
         }
+        let truncated = results.iter().any(|row| row["truncated"] == true);
         let data = json!({ "plan_hash": plan_hash, "results": results, "summary": summary });
         Ok((
             data,
@@ -1391,7 +1393,7 @@ impl McpServer {
                 ],
             ),
             Vec::new(),
-            false,
+            truncated,
             vec![EvidenceItem::new("verification")],
         ))
     }
@@ -2129,6 +2131,32 @@ fn plan_checks(plan: &ScopedVerificationPlan) -> Vec<Value> {
         .collect()
 }
 
+// Preserve the existing configured-command list. This projection also
+// accounts for excluded categories, in exactly the order of the results.
+fn plan_slots(checks: &[Value]) -> Vec<Value> {
+    [
+        "syntax",
+        "typecheck",
+        "build",
+        "tests",
+        "fuzz",
+        "differential",
+        "equivalence",
+        "benchmark",
+    ]
+    .into_iter()
+    .map(|id| {
+        let check = checks.iter().find(|v| v["id"] == id);
+        let rationale = match check {
+            None => "no verifier selected for this scope",
+            Some(c) if c["available"] == false => "configured executable not found during planning",
+            Some(_) => "verifier selected for this scope, execution still requires authorization",
+        };
+        json!({"id":id,"selected":check.is_some(),"rationale":rationale})
+    })
+    .collect()
+}
+
 fn verification_results(result: &DetailedVerificationResult) -> (Vec<Value>, Value) {
     let checks = [
         ("syntax", &result.syntax),
@@ -2162,6 +2190,13 @@ fn verification_results(result: &DetailedVerificationResult) -> (Vec<Value>, Val
                 "command": check.command,
                 "exit_code": check.exit_code,
                 "reason": check.reason,
+                "truncated": matches!(check.reason.as_deref(), Some("timeout" | "output_truncated")),
+                "rationale": match check.status {
+                    VerificationStatus::NotRun => Some("not run in this verification scope"),
+                    VerificationStatus::Skipped => Some(check.message.as_deref().unwrap_or("no verifier selected")),
+                    VerificationStatus::Unavailable => Some(check.reason.as_deref().unwrap_or("verifier unavailable")),
+                    _ => None,
+                },
             })
         })
         .collect::<Vec<_>>();
@@ -5282,6 +5317,30 @@ mod tests {
                 .any(|warning| warning.code == "CF_ANALYSIS_AMBIGUOUS"),
             "one name matching two files must be reported as ambiguous, not silently picked"
         );
+    }
+
+    #[test]
+    fn planned_slots_match_results_and_explain_exclusions_and_truncation() {
+        let slots = plan_slots(&[json!({"id":"syntax", "available":true})]);
+        let mut result = DetailedVerificationResult::default();
+        result.syntax.status = VerificationStatus::Failed;
+        result.syntax.reason = Some("output_truncated".into());
+        result.syntax.exit_code = Some(0);
+        let (items, summary) = verification_results(&result);
+        assert_eq!(items.len(), slots.len());
+        assert_eq!(summary["passed"], 0);
+        for (slot, item) in slots.iter().zip(&items) {
+            assert_eq!(slot["id"], item["id"]);
+            assert!(slot["rationale"].is_string());
+            if item["id"] == "syntax" {
+                assert_eq!(item["truncated"], true);
+                assert_eq!(item["status"], "failed");
+                assert_eq!(item["exit_code"], 0);
+            } else {
+                assert_eq!(slot["selected"], false);
+                assert!(item["rationale"].is_string());
+            }
+        }
     }
 
     #[test]
