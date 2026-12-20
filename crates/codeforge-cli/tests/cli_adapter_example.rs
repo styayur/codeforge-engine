@@ -13,6 +13,11 @@ use codeforge_protocol::adapter_v1::{
 };
 use serde_json::{Value, json};
 
+// A fork in a sibling test can briefly inherit the writable descriptor for
+// another fixture's executable before exec. Keep installation and the launch
+// in one exclusive test scope to avoid ETXTBSY without retrying a failed run.
+static INSTALL_AND_RUN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const ID: &str = "todo-markers";
 const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
 
@@ -158,6 +163,7 @@ fn findings<'a>(text: &'a str, response: &DiagnosticResponse) -> Vec<(&'a str, V
 
 #[test]
 fn example_adapter_speaks_the_public_v1_contract() {
+    let _fixture = INSTALL_AND_RUN.lock().unwrap();
     let install_dir = tempfile::tempdir().unwrap();
     let program = install(install_dir.path());
 
@@ -232,6 +238,7 @@ fn json_output(output: Output) -> Value {
 
 #[test]
 fn example_adapter_registers_and_is_rediscovered_from_the_catalog() {
+    let _fixture = INSTALL_AND_RUN.lock().unwrap();
     let install_dir = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let catalog = tempfile::tempdir().unwrap();
@@ -279,6 +286,7 @@ fn example_adapter_registers_and_is_rediscovered_from_the_catalog() {
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn example_adapter_runs_through_the_cli_only_with_explicit_grants() {
+    let _fixture = INSTALL_AND_RUN.lock().unwrap();
     let install_dir = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let catalog = tempfile::tempdir().unwrap();

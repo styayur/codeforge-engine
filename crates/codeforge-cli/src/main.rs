@@ -430,6 +430,14 @@ struct FleetRunArgs {
     samples: usize,
 }
 
+// A Tokio main future otherwise contains the largest subcommand's complete
+// state even for commands that never use it. Construct just the chosen future
+// off the main frame, including in unoptimized Windows builds.
+#[inline(never)]
+fn command_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -451,22 +459,24 @@ async fn main() -> ExitCode {
     };
     let cancellation = spawn_ctrl_c_cancellation();
     let result = match cli.command {
-        Command::Scan(args) => scan(args).await,
-        Command::Lint(args) | Command::Review(args) => review(args, cancellation.clone()).await,
-        Command::Beautify(args) => beautify(args).await,
-        Command::Refactor(args) => refactor(args, cancellation.clone()).await,
-        Command::Apply(args) => apply(args, cancellation.clone()).await,
-        Command::Undo(args) => undo(args).await,
+        Command::Scan(args) => command_future(|| scan(args)).await,
+        Command::Lint(args) | Command::Review(args) => {
+            command_future(|| review(args, cancellation.clone())).await
+        }
+        Command::Beautify(args) => command_future(|| beautify(args)).await,
+        Command::Refactor(args) => command_future(|| refactor(args, cancellation.clone())).await,
+        Command::Apply(args) => command_future(|| apply(args, cancellation.clone())).await,
+        Command::Undo(args) => command_future(|| undo(args)).await,
         Command::Recover(args) => recover(args),
-        Command::History(args) => history(args).await,
-        Command::Optimize(args) => optimize(args, cancellation.clone()).await,
-        Command::Verify(args) => verify(args, cancellation.clone()).await,
-        Command::Benchmark(args) => benchmark(args, cancellation.clone()).await,
-        Command::Doctor(args) => doctor(args).await,
-        Command::Baseline(args) => baseline(args).await,
-        Command::Stats(args) => stats(args).await,
-        Command::Ci(args) => ci(args).await,
-        Command::Fleet(args) => fleet(args, cancellation.clone()).await,
+        Command::History(args) => command_future(|| history(args)).await,
+        Command::Optimize(args) => command_future(|| optimize(args, cancellation.clone())).await,
+        Command::Verify(args) => command_future(|| verify(args, cancellation.clone())).await,
+        Command::Benchmark(args) => command_future(|| benchmark(args, cancellation.clone())).await,
+        Command::Doctor(args) => command_future(|| doctor(args)).await,
+        Command::Baseline(args) => command_future(|| baseline(args)).await,
+        Command::Stats(args) => command_future(|| stats(args)).await,
+        Command::Ci(args) => command_future(|| ci(args)).await,
+        Command::Fleet(args) => command_future(|| fleet(args, cancellation.clone())).await,
         Command::Context(args) => {
             let graph = codeforge_core::context::SourceGraph::build(&args.path, args.max_files);
             graph
@@ -476,10 +486,10 @@ async fn main() -> ExitCode {
                 .map_err(anyhow::Error::from)
                 .and_then(|report| print_json(&report))
         }
-        Command::Impact(args) => impact(args).await,
+        Command::Impact(args) => command_future(|| impact(args)).await,
         Command::ImportSarif(args) => import_sarif(args),
-        Command::Codeql(args) => codeql(args).await,
-        Command::Adapter(args) => adapter::run(args).await,
+        Command::Codeql(args) => command_future(|| codeql(args)).await,
+        Command::Adapter(args) => command_future(|| adapter::run(args)).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
