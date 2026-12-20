@@ -1,0 +1,698 @@
+{
+  "kind": "observed_client_era_matrix",
+  "observed_on": "2026-12-20",
+  "sdk": {
+    "crate": "rmcp",
+    "version": "3.16.0",
+    "default_features": false,
+    "features": [
+      "client",
+      "transport-child-process"
+    ],
+    "note": "latest stable on crates.io at observation; upstream describes Rust 2026-07-28 support as beta"
+  },
+  "spec": "MCP 2026-07-28 basic/versioning compatibility matrix",
+  "platform": "local Windows host",
+  "probe_toolchain": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "invocation": "cargo +stable-x86_64-pc-windows-gnu build --locked --offline in an isolated copy outside the Rust workspace; probe <mcp-exe> <empty-fixture-directory>",
+  "source_files_sha256": {
+    "Cargo.toml": "26cbbe83c47ceb96d9a6a13fb4c529aea2a87451a93111fda06a4a880d677dc0",
+    "Cargo.lock": "b6c80d96e5d0ff34d9c045216269ec9d1c1a9ca6c145df4a1cb39644998081ea",
+    "probe.rs": "ff4de7acce07355fdb1c92e8be225bcbbd06970201d1aae6c2e7c7364a81ad70"
+  },
+  "server_grants": {
+    "CODEFORGE_ALLOW_EXECUTE": "0",
+    "CODEFORGE_ALLOW_WRITE": "0",
+    "CODEFORGE_GRANT_WORKSPACES": "<fixture>"
+  },
+  "binaries": [
+    {
+      "identity": "public v2.0.0-rc.5 Windows MSVC MCP (release asset codeforge-mcp-v2.0.0-rc.5-x86_64-pc-windows-msvc.zip)",
+      "archive_sha256": "3494f783b39fe13b22a6368f82997c4654ebace2e32da747259f5208c523c531",
+      "binary_sha256": "201a8ae0b299a39bd5ca0c3e761863ed0b3ffb17a5c0e0eeab3101995c32f978",
+      "rows": [
+        {
+          "initialize_protocol_version": "2024-11-05",
+          "inspect_is_error": false,
+          "listed_tools": 12,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "legacy_initialize_2024_11_05",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "initialize_protocol_version": "2025-11-25",
+          "inspect_is_error": false,
+          "listed_tools": 12,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "legacy_initialize_2025_11_25",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "initialize_protocol_version": "2026-07-28",
+          "inspect_is_error": false,
+          "listed_tools": 12,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "initialize_with_sdk_default_version",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "initialize_protocol_version": "2026-07-28",
+          "inspect_is_error": false,
+          "listed_tools": 12,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "dual_era_auto_legacy_2024_11_05",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "server/discover",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": -32601,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "initialize_protocol_version": "2026-07-28",
+          "inspect_is_error": false,
+          "listed_tools": 12,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "dual_era_auto_sdk_default_legacy",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "server/discover",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": -32601,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "error": "JsonRpcError(ErrorData { code: ErrorCode(-32601), message: \"Method not found\", data: None })",
+          "initialize_protocol_version": "2026-07-28",
+          "outcome": "fails",
+          "row": "modern_only_discover",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "server/discover",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": -32601,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "responses": [
+            {
+              "error_code": null,
+              "has_result": true,
+              "is_error": null,
+              "listed_tools": 12,
+              "method": "tools/list"
+            },
+            {
+              "error_code": null,
+              "has_result": true,
+              "is_error": false,
+              "listed_tools": null,
+              "method": "tools/call"
+            }
+          ],
+          "row": "modern_inline_without_discover"
+        }
+      ]
+    },
+    {
+      "identity": "development candidate: original CI archive from run 50581478026 (source 02db6a0, checkout abccf85 merge into 42907ef); not a release asset",
+      "archive_sha256": "f9652198814cbca439249552004f425e7099ec017841a0cef74080763119a725",
+      "binary_sha256": "976ab109eb10b1b3887d9612fd564727a6b1c57196fd0c7fd94642b3726e23fe",
+      "rows": [
+        {
+          "initialize_protocol_version": "2024-11-05",
+          "inspect_is_error": false,
+          "listed_tools": 13,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "legacy_initialize_2024_11_05",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "initialize_protocol_version": "2025-11-25",
+          "inspect_is_error": false,
+          "listed_tools": 13,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "legacy_initialize_2025_11_25",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "initialize_protocol_version": "2026-07-28",
+          "inspect_is_error": false,
+          "listed_tools": 13,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "initialize_with_sdk_default_version",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "initialize_protocol_version": "2026-07-28",
+          "inspect_is_error": false,
+          "listed_tools": 13,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "dual_era_auto_legacy_2024_11_05",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "server/discover",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": -32601,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "initialize_protocol_version": "2026-07-28",
+          "inspect_is_error": false,
+          "listed_tools": 13,
+          "negotiated": "2024-11-05",
+          "outcome": "works",
+          "row": "dual_era_auto_sdk_default_legacy",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "server/discover",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": -32601,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "initialize",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": "2024-11-05"
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "notifications/initialized",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/list",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            },
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "tools/call",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": null,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "error": "JsonRpcError(ErrorData { code: ErrorCode(-32601), message: \"Method not found\", data: None })",
+          "initialize_protocol_version": "2026-07-28",
+          "outcome": "fails",
+          "row": "modern_only_discover",
+          "wire": [
+            {
+              "direction": "out",
+              "error_code": null,
+              "method": "server/discover",
+              "result_protocol_version": null
+            },
+            {
+              "direction": "in",
+              "error_code": -32601,
+              "method": null,
+              "result_protocol_version": null
+            }
+          ]
+        },
+        {
+          "responses": [
+            {
+              "error_code": null,
+              "has_result": true,
+              "is_error": null,
+              "listed_tools": 13,
+              "method": "tools/list"
+            },
+            {
+              "error_code": null,
+              "has_result": true,
+              "is_error": false,
+              "listed_tools": null,
+              "method": "tools/call"
+            }
+          ],
+          "row": "modern_inline_without_discover"
+        }
+      ]
+    }
+  ],
+  "limits": [
+    "SDK-driven programmatic probe; not an autonomous Agent session and not a new real external client",
+    "Local Windows only; Linux binaries not probed by this matrix",
+    "Modern-only rejection (-32601 to server/discover) is the spec's deterministic Modern x Legacy failure, not modern support",
+    "A modern client that skips server/discover is served under legacy semantics without a version error; this is spec-permitted for a legacy server but is not modern interoperability",
+    "No dual-era server exists in this repository; Modern x Dual-era and Dual-era x Modern rows are not applicable",
+    "Streamable HTTP is not implemented and not probed"
+  ]
+}
