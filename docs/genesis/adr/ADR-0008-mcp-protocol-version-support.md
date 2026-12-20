@@ -115,3 +115,17 @@
 - 只讲 modern 且不回落的真实客户端**是否实际存在、占多少**：仍未调研，故「连不上」的影响面未知。**但已观测到一个反例方向的样本**：Codex CLI 0.174.0 会发 `server/discover` 探测（形似 modern-only）**却会回落**，故它不属于「不回落」那一类；决策 3 的代价声明对它不成立，不得据此推断所有 modern 客户端都能连。
 - **`cacheScope` 越界的影响面只在一个客户端上被观测**：已证实它使 Codex CLI 0.174.0 放弃本服务，但「严格反序列化的客户端都会丢弃整个 `tools/list`」是**由 rmcp 的失败形态推断**的——本机无 `rmcp` 源码可读，未能核对其反序列化是否真把该字段当作强类型枚举。其他客户端是否同样失败未测。**修复后是否还有第二个越界字段：2026-12-16 逐面复核，未发现第二处**——按「字段值越出规格定义的枚举/类型集合」这一判据核查全部五个线协议面：① `tools/list` 信封的 `resultType: "complete"`（§2.1:23 只允许 `complete`/`input_required`，在集合内）与 `ttlMs`（§2.2:39 只要求存在、未定义取值范围，`60000` 为无符号整数），二者连同 `cacheScope` 已由 `tools_list_carries_a_spec_valid_cache_scope` 钉住；② 工具定义（`registry::tool_definitions()`）的 `annotations` 只用 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint` 四个**布尔**提示、`inputSchema` 为合法 2020-12 对象、工具名符合 §2.2:37 的字符与长度规则；③ `tools/call` 结果携带规格要求的 `resultType`/`content[{type:"text",text}]`/`isError`，由 `stdio_cancellation.rs`、`stdio_evidence_export.rs` 端到端读取 `content[0].text`；④ `initialize` 回显的 `protocolVersion` 为 `2024-11-05`（legacy-only 立场的正确回显，见决策 1）；⑤ JSON-RPC error 为 `{code,message,data}` 标准形状，自定义错误经工具结果 `isError` 的 `ToolError` 携带而非占用 JSON-RPC 自定义码区间。**结论：`cacheScope` 是唯一的越界取值字段。** 本结论只覆盖「枚举/类型集合越界」这一缺陷类；legacy 修订正文（上一条）与其他客户端失败形态（本条前半）仍未验证，故仍**不等于**全量线协议合规。
 - 代码签名与公证未接入（同 ADR-0011），MCP 二进制未签名。
+
+## 补记（2026-12-20）：官方 Rust SDK 客户端时代矩阵实测
+
+不改变上述任何决策；服务端仍为 legacy-only `2024-11-05`，未新增 `server/discover`、`_meta` 校验或 SDK 依赖。独立探针 [scripts/probes/rmcp-v316-era-matrix](../../../scripts/probes/rmcp-v316-era-matrix/observed.json) 锁定 `rmcp = "=3.16.0"`（crates.io 当时最新稳定；上游称其 `2026-07-28` 支持为 beta），在 Rust 工作区外的隔离目录以 Windows GNU `--locked --offline` 构建，分别启动正式 rc.5 Windows MSVC MCP（二进制 SHA-256 `201a8ae0…f978`）与 CI 运行 50581478026 的开发候选原始归档（源 `02db6a0`，checkout `abccf85`，二进制 `976ab109…23fe`）。每行用新的空 fixture，宿主授权 execute/write 均为 0。两者结果除工具数（12 / 13）外完全一致：
+
+| 客户端行（rmcp `ClientLifecycleMode`） | 观测 | 规格矩阵归类 |
+|---|---|---|
+| `Initialize`，声明 `2024-11-05` | 服务端答 `2024-11-05`，列工具，`project_inspect` 成功 | Legacy × Legacy：工作 |
+| `Initialize`，声明 `2025-11-25` 或 SDK 默认 `2026-07-28` | 服务端仍答 `2024-11-05`，rmcp 接受并继续，调用成功 | 决策 2 的降级行为在真实 SDK 上成立 |
+| `Auto`（legacy 版本 `2024-11-05` 或 SDK 默认） | `server/discover` → `-32601` → 回落 `initialize` → `2024-11-05`，调用成功 | Dual-era 客户端 × Legacy：工作 |
+| `Discover`（仅 modern `2026-07-28`） | `server/discover` → `-32601`，SDK 返回 JSON-RPC 错误，确定性失败、不挂起 | Modern × Legacy：失败（预期） |
+| 原始帧：带 modern `_meta`、跳过 `server/discover` 直接 `tools/list`/`tools/call` | 两者均返回结果、无版本错误，`isError:false` | 规格允许的「以 legacy 语义处理时代歧义方法」；**不是** modern 互操作 |
+
+边界：这是 SDK 驱动的程序化探针，不是新的自主 Agent 会话；仅本机 Windows，未探测 Linux 二进制；Modern × Dual-era 不适用（本仓没有 dual-era 服务端）；Streamable HTTP 未实现故未测；最后一行同时观测到「未 `initialize` 即可服务工具」，仍只是观测，不升格为契约（见上文未验证第三条）。实现 dual-era 仍是需单独授权、单独提交与测试的工作单元，不进入 rc.5。
