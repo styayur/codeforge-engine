@@ -101,6 +101,16 @@ pub struct TransactionManager {
     root: WorkspacePath,
 }
 
+// A failed barrier after a rename is an indeterminate commit. Never remove
+// the record or assume a rollback is safe on that basis alone.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path; // No portable directory flush on Windows.
+    Ok(())
+}
+
 impl TransactionManager {
     pub fn new(workspace_root: impl AsRef<Path>) -> Result<Self, TransformError> {
         let root = workspace_root.as_ref();
@@ -282,6 +292,12 @@ impl TransactionManager {
                 return Err(error);
             }
             written.push(target.absolute().to_path_buf());
+            #[cfg(test)]
+            if std::env::var_os("ERGONDESU_TEST_INTERRUPTED_APPLY").as_deref()
+                == Some(self.workspace_root.as_os_str())
+            {
+                std::process::exit(86);
+            }
         }
         if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
             self.rollback(&transaction.id, prepared, &written);
@@ -300,6 +316,7 @@ impl TransactionManager {
             self.rollback(&transaction.id, prepared, &written);
             return Err(error.into());
         }
+        sync_parent(&history)?;
         Ok(transaction)
     }
 
@@ -361,6 +378,7 @@ impl TransactionManager {
             return Err(TransformError::StalePreview(relative_form(target)));
         }
         staged.persist(path).map_err(|error| error.error)?;
+        sync_parent(path)?;
         Ok(())
     }
 
@@ -387,7 +405,9 @@ impl TransactionManager {
             .all(|f| self.matches_file(&f.path, &f.before_hash))
         {
             let pending = self.history_path(transaction_id).with_extension("pending");
-            let _ = fs::rename(&pending, pending.with_extension("aborted"));
+            if fs::rename(&pending, pending.with_extension("aborted")).is_ok() {
+                let _ = sync_parent(&pending);
+            }
         }
     }
 
@@ -472,7 +492,8 @@ impl TransactionManager {
                     return Err(TransformError::UndoConflict(file.path.clone()));
                 }
             }
-            fs::rename(source, finish)?;
+            fs::rename(source, &finish)?;
+            sync_parent(&finish)?;
         }
         Ok(())
     }
@@ -511,6 +532,7 @@ impl TransactionManager {
             return Err(TransformError::CorruptTransaction(transaction_id.into()));
         }
         fs::rename(&history, &undoing)?;
+        sync_parent(&undoing)?;
         for (index, (target, file)) in targets.iter().enumerate() {
             if let Err(error) = self.replace(target, &file.after_hash, &file.before) {
                 for (changed, prior) in targets[..index].iter().rev() {
@@ -521,11 +543,13 @@ impl TransactionManager {
                     .all(|(path, f)| self.matches_file(path.absolute(), &f.after_hash))
                 {
                     fs::rename(&undoing, &history)?;
+                    sync_parent(&history)?;
                 }
                 return Err(error);
             }
         }
-        fs::rename(undoing, revoked)?;
+        fs::rename(undoing, &revoked)?;
+        sync_parent(&revoked)?;
         Ok(transaction)
     }
 
@@ -632,12 +656,9 @@ impl TransactionManager {
             return Err(TransformError::CorruptTransaction(transaction.id.clone()));
         }
         fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent()
-            && let Ok(directory) = fs::File::open(parent)
-        {
-            let _ = directory.sync_all();
-        }
+        sync_parent(path)?;
+        sync_parent(&self.history_dir())?;
+        sync_parent(&self.workspace_root.join(".codeforge"))?;
         Ok(())
     }
 
@@ -952,6 +973,61 @@ mod tests {
             original
         );
         assert!(manager.history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn abrupt_exit_during_apply_requires_verified_lock_recovery() {
+        const CHILD: &str = "ERGONDESU_TEST_INTERRUPTED_APPLY";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let (manager, change) = two_files(Path::new(&root));
+            manager
+                .apply(
+                    &change,
+                    "interrupted",
+                    VerificationResult::default(),
+                    vec![],
+                    ApplyOptions { force: true },
+                )
+                .unwrap();
+            panic!("child should have stopped after the first replacement");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TransactionManager::new(dir.path()).unwrap();
+        let root = &manager.workspace_root;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::abrupt_exit_during_apply_requires_verified_lock_recovery",
+            ])
+            .env(CHILD, root)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert_eq!(child.wait().unwrap().code(), Some(86));
+        let lock = root.join(".codeforge/workspace.lock");
+        let token = fs::read_to_string(&lock).unwrap();
+        assert!(token.starts_with(&format!("{pid}-")));
+        let pending = fs::read_dir(manager.history_dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "pending"))
+            .unwrap();
+        let id = pending.file_stem().unwrap().to_str().unwrap();
+        let bytes = fs::read(&pending).unwrap();
+        assert!(manager.recover(id).is_err());
+        assert_eq!(fs::read_to_string(root.join("a.rs")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(root.join("b.rs")).unwrap(), "old");
+        // Exclusive disposable fixture, exact child reaped above. Preserve the lock.
+        let archived = dir.path().join("old-lock");
+        fs::rename(&lock, &archived).unwrap();
+        assert_eq!(fs::read_to_string(&archived).unwrap(), token);
+        for _ in 0..2 {
+            manager.recover(id).unwrap();
+            for file in ["a.rs", "b.rs"] {
+                assert_eq!(fs::read_to_string(root.join(file)).unwrap(), "old");
+            }
+            assert_eq!(fs::read(pending.with_extension("aborted")).unwrap(), bytes);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the published Linux desktop packages on a clean Ubuntu runner under Xvfb and
 # records DEB install, upgrade, launch and removal plus AppImage launch. Provenance is
-# required on Ergondesu releases. Historical packages disclose the attestation query result.
+# required on Ergondesu releases. Historical upgrade fixtures use frozen checksums.
 set -euo pipefail
 
 from_tag=$1
@@ -34,6 +34,7 @@ download() {
   local tag=$1 dir="$work/$1"
   gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$dir" --clobber \
     --pattern '*_amd64.deb' --pattern '*_amd64.AppImage' --pattern 'checksums.txt'
+  python3 scripts/checksum_release_assets.py verify-installers "$dir" "$tag" linux
   for asset in "$dir"/*_amd64.deb "$dir"/*_amd64.AppImage; do
     local name expected actual
     name=$(basename "$asset")
@@ -88,6 +89,35 @@ launch() {
     wait_for 15 test_picker_closed
     app_alive && window_present || exit 1
     step '{step:"interaction",action:"open native repository picker and cancel"}'
+    if [ "$title" = Ergondesu ]; then
+      local fixture="$work/GenesisSample"
+      mkdir -p "$fixture/src"
+      printf '[package]\nname = "genesis-sample"\nversion = "0.1.0"\nedition = "2021"\n' > "$fixture/Cargo.toml"
+      printf 'pub fn hello() {}\n' > "$fixture/src/lib.rs"
+      find "$fixture" -type f -exec sha256sum {} + | sort > "$work/files-before"
+      xdotool windowfocus "$win" mousemove --window "$win" "$((width - 95))" 28 click 1
+      wait_for 20 xdotool search --onlyvisible --name '^Open repository$'
+      picker=$(xdotool search --onlyvisible --name '^Open repository$' | head -1)
+      xdotool windowfocus "$picker" key --clearmodifiers ctrl+l
+      sleep 1
+      xdotool key ctrl+a
+      xdotool type --delay 20 "$fixture"
+      sleep 1
+      xdotool key Return
+      sleep 2
+      if ! test_picker_closed; then xdotool windowfocus "$picker" key Return; fi
+      wait_for 15 test_picker_closed
+      sleep 8
+      app_alive && window_present || exit 1
+      import -display "$DISPLAY" -window "$win" "$out/workspace.png"
+      convert "$out/workspace.png" -resize 200% "$work/zoom.png"
+      tesseract "$work/zoom.png" "$out/workspace" -l eng --psm 11
+      grep -Eiq 'Genesis[[:space:]]*Sample' "$out/workspace.txt"
+      grep -Fiq 'Languages' "$out/workspace.txt"
+      find "$fixture" -type f -exec sha256sum {} + | sort > "$work/files-after"
+      cmp "$work/files-before" "$work/files-after"
+      step '{step:"interaction",action:"opened GenesisSample",languages_rendered:true,files_unchanged:true}'
+    fi
   fi
   kill "$app_pid"
   wait "$app_pid" 2>/dev/null || true
@@ -134,10 +164,11 @@ launch deb-from "$(package_binary "$package")"
 data_dir="$HOME/.local/share/$identifier"
 mkdir -p "$data_dir"
 echo 'kept across upgrade' > "$data_dir/upgrade-sentinel.txt"
+sha256sum "$data_dir/upgrade-sentinel.txt" > "$work/sentinel.sha256"
 
 sudo apt-get install -y "$new_deb"
 test "$(dpkg-query -W -f='${Version}' "$package")" = "$(dpkg-deb -f "$new_deb" Version)"
-grep -Fxq 'kept across upgrade' "$data_dir/upgrade-sentinel.txt"
+sha256sum -c "$work/sentinel.sha256"
 step --arg version "$(dpkg-query -W -f='${Version}' "$package")" --argjson kept "$( [ -f "$data_dir/upgrade-sentinel.txt" ] && echo true || echo false )" \
   '{step:"deb_upgrade", installed_version:$version, sentinel_kept:$kept}'
 if [[ -n "${4:-}" || "$(basename "$new_deb")" == ergondesu_* ]]; then title=Ergondesu; fi
@@ -145,6 +176,7 @@ launch deb-to "$(package_binary "$package")"
 bin=$(package_binary "$package")
 
 sudo apt-get remove -y "$package"
+sha256sum -c "$work/sentinel.sha256"
 step --argjson gone "$( [ -e "$bin" ] && echo false || echo true )" \
   --arg status "$(dpkg-query -W -f='${db:Status-Abbrev}' "$package" 2>/dev/null || echo absent)" \
   --argjson data "$( [ -d "$data_dir" ] && echo true || echo false )" \
@@ -154,17 +186,3 @@ step --argjson gone "$( [ -e "$bin" ] && echo false || echo true )" \
 appimage=$(ls "$work/$to_tag"/*_amd64.AppImage)
 chmod +x "$appimage"
 launch appimage-to "$appimage"
-
-[ -z "${4:-}" ] || exit 0  # Internal bundles have no release identity.
-for asset in "$new_deb" "$appimage"; do
-  set +e
-  result=$(gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY" 2>&1)
-  code=$?
-  set -e
-  step --arg asset "$(basename "$asset")" --argjson code "$code" --arg first "$(printf '%s\n' "$result" | grep -v '^\s*$' | head -n1)" \
-    '{step:"provenance_query", asset:$asset, gh_attestation_verify_exit:$code, first_line:$first}'
-  if [[ "$(basename "$asset")" == ergondesu_* && $code -ne 0 ]]; then
-    echo "missing or invalid release provenance for $(basename "$asset")" >&2
-    exit 1
-  fi
-done

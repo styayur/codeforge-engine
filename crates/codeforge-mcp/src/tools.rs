@@ -1701,6 +1701,8 @@ impl McpServer {
                     .and_then(|lease| crate::evidence::lease_bytes(&lease))
                 })
                 .transpose()?;
+            let stage = format!("publish-{}.pending", hash_bytes(manifest_bytes.as_bytes()));
+            let stage_relative = relative_dir.join(&stage);
             if let Some(limit) = max_retained_bytes {
                 check_evidence_quota(
                     &evidence_dir,
@@ -1712,6 +1714,11 @@ impl McpServer {
                             manifest_relative.as_path(),
                             manifest_bytes.as_bytes(),
                         )))
+                        .chain(
+                            lease
+                                .iter()
+                                .map(|_| (stage_relative.as_path(), manifest_bytes.as_bytes())),
+                        )
                         .chain(
                             lease
                                 .iter()
@@ -1749,12 +1756,11 @@ impl McpServer {
                     "written_as": portable_relative(&written.relative_path),
                 }));
             }
-            let stage = format!("publish-{}.pending", hash_bytes(manifest_bytes.as_bytes()));
             if let Some((relative, bytes)) = &lease {
                 crate::evidence::publish(
                     &writer,
                     &evidence_dir,
-                    &relative_dir.join(&stage),
+                    &stage_relative,
                     manifest_bytes.as_bytes(),
                 )?;
                 crate::evidence::publish(&writer, &evidence_dir, relative, bytes)?;

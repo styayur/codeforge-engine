@@ -61,12 +61,16 @@ def main(binary):
                 ("client.ts", 1, 1, "useIt", "source.ts"),
                 ("src/client.rs", 0, 26, "alias", "src/source.rs")]:
             refused = query(binary, root, "symbol_lookup", path, line, char, symbol, False)
-            assert refused["kind"] == "denied", refused
+            if refused["kind"] != "denied":
+                raise RuntimeError("semantic acceptance failed: " + repr(refused))
             for tool in ["symbol_lookup", "dependency_trace", "impact_analyze"]:
                 value = query(binary, root, tool, path, line, char, symbol)
-                assert value["level"] == "semantic", value
-                assert {x["path"] for x in value["resolution"]["definitions"]} == {expected}
-                assert any(x["from"] == path and x["to"] == expected for x in value["edges"])
+                if value["level"] != "semantic":
+                    raise RuntimeError("semantic acceptance failed: " + repr(value))
+                if {x["path"] for x in value["resolution"]["definitions"]} != {expected}:
+                    raise RuntimeError("semantic acceptance failed: " + repr(value))
+                if not any(x["from"] == path and x["to"] == expected for x in value["edges"]):
+                    raise RuntimeError("semantic acceptance failed: " + repr(value))
 
 
 if __name__ == "__main__":

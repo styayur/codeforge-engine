@@ -1932,3 +1932,85 @@ async fn a_missing_duplicate_export_breaks_manifest_continuity() {
     );
     session.close_input().await;
 }
+
+#[tokio::test]
+async fn retroactive_lease_cannot_expire_a_legacy_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = evidence_dir(root);
+    let mut session = Session::spawn(root).await;
+    session.initialize().await;
+    let export = session
+        .call_ok(
+            "evidence_export",
+            json!({"root":root,"destination":{"kind":"path"},"expires_at":"2099-01-01T00:00:00Z"}),
+            None,
+        )
+        .await;
+    let path = manifests(root).pop().unwrap();
+    let mut original: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    original
+        .as_object_mut()
+        .unwrap()
+        .remove("retention_binding");
+    original
+        .as_object_mut()
+        .unwrap()
+        .remove("prev_manifest_sha256");
+    let bytes = serde_json::to_vec_pretty(&original).unwrap();
+    let digest = sha256_hex(&bytes);
+    let name = format!("manifest-{}.json", &digest[..12]);
+    let sidecar = root.join(export["retention"]["relative_path"].as_str().unwrap());
+    let mut lease: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(dir.join(&name), bytes).unwrap();
+    lease["manifest"] = json!(name);
+    lease["manifest_sha256"] = json!(digest);
+    lease["observed_at"] = json!("2001-01-01T00:00:00Z");
+    lease["expires_at"] = json!("2002-01-01T00:00:00Z");
+    std::fs::write(
+        dir.join(format!("retention-{digest}.json")),
+        serde_json::to_vec_pretty(&lease).unwrap(),
+    )
+    .unwrap();
+    let before = disk_occupancy(root);
+    let cleaned = unwrap_ok(&retention_cleanup(&mut session, root).await);
+    assert_eq!(cleaned["released_bytes"], 0);
+    assert_eq!(disk_occupancy(root), before);
+    verify_manifest_against_disk(&dir.join(name), root);
+    session.close_input().await;
+}
+
+#[tokio::test]
+async fn capped_publication_reserves_space_for_the_staged_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let clock = temp.path().join("clock");
+    std::fs::write(&clock, "2026-12-19T00:00:00Z").unwrap();
+    let mut session = Session::spawn_with_env(
+        &root,
+        &[(
+            "CODEFORGE_TEST_EVIDENCE_CLOCK_FILE",
+            clock.to_str().unwrap(),
+        )],
+    )
+    .await;
+    session.initialize().await;
+    let mut args = json!({"root":root,"destination":{"kind":"path"},"expires_at":"2099-01-01T00:00:00Z","max_retained_bytes":0});
+    let failed = payload(&session.call("evidence_export", args.clone(), None).await);
+    assert_eq!(failed["error"]["code"], "CF_EVIDENCE_QUOTA_EXCEEDED");
+    assert!(!evidence_dir(&root).exists());
+    let projected = failed["error"]["details"]["projected_bytes"]
+        .as_u64()
+        .unwrap();
+    args["max_retained_bytes"] = json!(projected);
+    session.call_ok("evidence_export", args, None).await;
+    let manifest = manifests(&root).pop().unwrap();
+    assert_eq!(
+        projected,
+        disk_occupancy(&root) + std::fs::metadata(manifest).unwrap().len()
+    );
+    session.close_input().await;
+}

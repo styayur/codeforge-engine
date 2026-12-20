@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import checksum_release_assets as assets
 
@@ -14,6 +15,29 @@ class Inventory(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         self.manifest = self.root / "checksums.txt"
+
+    def test_installer_trust_follows_the_tag_and_checks_the_manifest(self):
+        old = self.root / "CodeForge.Engine_2.0.0_x64-setup.exe"
+        old.write_bytes(b"sample")
+        assets.generate(self.root)
+        with self.assertRaises(SystemExit):
+            assets.verify_installers(self.root, "v2.0.0", "windows")
+        self.manifest.unlink()
+        candidate = old.rename(self.root / "ergondesu_2.0.0_x64-setup.exe")
+        assets.generate(self.root)
+        with mock.patch("subprocess.check_output", return_value="a"*40), mock.patch("subprocess.run") as run:
+            assets.verify_installers(self.root, "v2.0.0", "windows")
+            self.assertEqual({call.args[0][3] for call in run.call_args_list},
+                             {str(self.manifest), str(candidate)})
+            for call in run.call_args_list:
+                self.assertTrue(call.kwargs["check"])
+                for value in ("refs/tags/v2.0.0", "a"*40, "styayur/Ergondesu/.github/workflows/release.yml"):
+                    self.assertIn(value, call.args[0])
+        self.manifest.unlink()
+        candidate.rename(self.root / "CodeForge.Engine_2.0.0-rc.5_x64-setup.exe")
+        assets.generate(self.root)
+        with self.assertRaises(SystemExit):
+            assets.verify_installers(self.root, "v2.0.0-rc.5", "windows")
 
     def test_inventory_and_readback(self):
         for name in ("codeforge.zip", "source.json", "sbom.spdx.json"):

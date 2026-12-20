@@ -104,6 +104,7 @@ function Wait-Until([scriptblock] $Condition, [int] $Seconds, [string] $What) {
 }
 
 function Get-Installer([string] $Tag) {
+    if ($Tag -cnotmatch '^v[0-9][0-9A-Za-z.-]+$') { throw 'unexpected release tag' }
     $dir = Join-Path $Work $Tag
     if ($CandidateDir -and $Tag -eq $ToTag) {
         $items = @(Get-ChildItem -LiteralPath $CandidateDir -Filter '*_x64-setup.exe' -File)
@@ -114,17 +115,10 @@ function Get-Installer([string] $Tag) {
     }
     gh release download $Tag --repo $env:GITHUB_REPOSITORY --pattern '*_x64-setup.exe' --pattern 'checksums.txt' --dir $dir --clobber
     if ($LASTEXITCODE -ne 0) { throw "download $Tag failed" }
-    $setup = Get-ChildItem $dir -Filter '*_x64-setup.exe' | Select-Object -First 1
-    $pattern = "^([0-9a-f]{64})\s+\*?$([regex]::Escape($setup.Name))$"
-    $line = Get-Content (Join-Path $dir 'checksums.txt') | Where-Object { $_ -match $pattern } | Select-Object -First 1
-    if (-not $line -or $line -notmatch $pattern) { throw "$($setup.Name) missing from $Tag checksums.txt" }
-    $expected = $Matches[1]
+    python scripts/checksum_release_assets.py verify-installers $dir $Tag windows | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "invalid installer or provenance for $Tag" }
+    $setup = Get-ChildItem -LiteralPath $dir -Filter '*_x64-setup.exe' -File
     $actual = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
-    if ($actual -ne $expected) { throw "$($setup.Name) SHA-256 $actual does not match published $expected" }
-    if ($setup.Name -like 'ergondesu_*') {
-        gh attestation verify $setup.FullName --repo $env:GITHUB_REPOSITORY --source-ref "refs/tags/$Tag" | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "invalid provenance for $Tag" }
-    }
     $signature = Get-AuthenticodeSignature $setup.FullName
     Step 'download' @{ tag = $Tag; asset = $setup.Name; sha256 = $actual; checksum_matches_release = $true; authenticode = "$($signature.Status)" }
     $setup.FullName
@@ -278,6 +272,7 @@ try {
     $process = Start-Process -FilePath $new.Uninstaller -ArgumentList '/S' -PassThru -Wait
     if ($process.ExitCode -ne 0) { throw "uninstaller exited with $($process.ExitCode)" }
     $null = Wait-Until { -not (Get-UninstallEntry) -and -not (Test-Path $new.Exe) } 120 'uninstall to finish'
+    if ((Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash -ne $sentinelHash) { throw 'uninstall changed user data' }
     Step 'uninstall' @{ uninstaller_exit = $process.ExitCode; uninstall_entry_removed = $true; executable_removed = $true; install_dir_remaining = (Test-Path $new.Dir); webview_data_dir_remaining = (Test-Path $dataDir) }
     $Record.outcome = 'pass'
 }

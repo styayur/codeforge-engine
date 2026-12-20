@@ -551,7 +551,15 @@ fn checked_snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError>
     crate::tools::manifest_head(&dir, true).map_err(|_| {
         conflict("cannot establish an intact manifest chain; artifacts remain pinned")
     })?;
-    snapshot(workspace)
+    let mut state = snapshot(workspace)?;
+    // Validate historical disposal journals against their original clocks
+    // first. An unbound sidecar cannot confer new authority to delete.
+    for record in &mut state.records {
+        if record.binding.is_none() {
+            record.expires_at = None;
+        }
+    }
+    Ok(state)
 }
 
 fn snapshot(workspace: &WorkspaceManager) -> Result<Snapshot, ToolError> {
