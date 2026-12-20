@@ -1917,7 +1917,8 @@ impl McpServer {
                         ),
                 )?;
             }
-            if lease.is_some() || crate::evidence::has_lifecycle(&evidence_dir)? {
+            let managed = lease.is_some() || crate::evidence::has_lifecycle(&evidence_dir)?;
+            if managed {
                 crate::evidence::prepare_publication(&workspace, &planned)?;
                 crate::evidence::check_publication(
                     &evidence_dir,
@@ -1933,7 +1934,39 @@ impl McpServer {
             let mut hashes = Vec::new();
             let mut duplicate = true;
             for (position, (relative, bytes)) in planned.into_iter().enumerate() {
-                let written = writer.publish_immutable(&relative, bytes).map_err(|error| {
+                // Legacy uncapped exports repair a damaged artifact named by
+                // their predecessor. Preserve the exact displaced bytes first.
+                // Never repair a new collision, a leased or a quota-bound item.
+                let repair = mismatches.iter().find(|m| {
+                    !managed
+                        && max_retained_bytes.is_none()
+                        && m["status"] == "hash_mismatch"
+                        && m["artifact"] == index[position]["name"]
+                        && m["expected"] == index[position]["sha256"]
+                });
+                let publication = if let Some(m) = repair {
+                    let original = crate::evidence::read(
+                        &evidence_dir,
+                        m["artifact"].as_str().unwrap_or_default(),
+                    )?
+                    .filter(|v| m["found"] == hash_bytes(v))
+                    .ok_or_else(|| {
+                        ToolError::new(
+                            "CF_EVIDENCE_PUBLICATION_CONFLICT",
+                            ErrorKind::Conflict,
+                            "damaged artifact changed during repair",
+                        )
+                    })?;
+                    let backup =
+                        relative_dir.join(format!("quarantine-{}.bin", hash_bytes(&original)));
+                    writer
+                        .publish_immutable(&backup, &original)
+                        .map_err(workspace_error)?;
+                    writer.write_if_unchanged(&relative, Some(&original), bytes)
+                } else {
+                    writer.publish_immutable(&relative, bytes)
+                };
+                let written = publication.map_err(|error| {
                     workspace_error(error).with_details(json!({
                         "written": index[..position],
                         "pending": artifacts[position..].iter().map(|(name, _)| name).collect::<Vec<_>>(),
@@ -4997,6 +5030,11 @@ mod tests {
             hash_bytes(&std::fs::read(evidence_dir.join(&tampered_name)).expect("read back")),
             third["artifacts"][0]["sha256"].as_str().expect("sha256"),
             "the export rewrites the artifact from the content it was given"
+        );
+        let saved = format!("quarantine-{}.bin", hash_bytes(b"tampered"));
+        assert_eq!(
+            std::fs::read(evidence_dir.join(saved)).unwrap(),
+            b"tampered"
         );
         assert_eq!(third["signature"], "absent");
     }

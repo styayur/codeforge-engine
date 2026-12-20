@@ -201,7 +201,7 @@ fn open_entry(dir: &Path, name: &str) -> Result<Option<std::fs::File>, ToolError
     Ok(Some(file))
 }
 
-fn read(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ToolError> {
+pub(crate) fn read(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, ToolError> {
     let Some(mut file) = open_entry(dir, name)? else {
         return Ok(None);
     };
